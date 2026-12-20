@@ -10,7 +10,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-namespace sonos {
+namespace sonos_core {
 
 namespace {
 
@@ -346,4 +346,4 @@ int HttpServer::poll(int timeout_ms, const Handler &handler) {
   }
 }
 
-}  // namespace sonos
+}  // namespace sonos_core

@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace sonos {
+namespace sonos_core {
 
 struct Room {
   std::string uuid;  // RINCON_...
@@ -37,4 +37,4 @@ struct Topology {
 // (the second speaker of a stereo pair) or IsZoneBridge="1" are hidden.
 bool parse_zone_group_state(const std::string &xml, Topology &out);
 
-}  // namespace sonos
+}  // namespace sonos_core

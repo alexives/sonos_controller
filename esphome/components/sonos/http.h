@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace sonos {
+namespace sonos_core {
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
@@ -67,4 +67,4 @@ class HttpServer {
   uint16_t port_ = 0;
 };
 
-}  // namespace sonos
+}  // namespace sonos_core

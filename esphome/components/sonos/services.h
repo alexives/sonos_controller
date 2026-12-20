@@ -9,7 +9,7 @@
 #include "soap.h"
 #include "topology.h"
 
-namespace sonos {
+namespace sonos_core {
 
 // ---- Read calls ----
 
@@ -123,4 +123,4 @@ bool set_eq(const std::string &ip, const std::string &eq_type, int value, std::s
 // The URI that play_favorite() queues for a favorite (exposed for tests).
 std::string favorite_queue_uri(const DidlItem &fav);
 
-}  // namespace sonos
+}  // namespace sonos_core
