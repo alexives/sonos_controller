@@ -196,7 +196,7 @@ void PanelSettings::setup() {
 
 #ifdef USE_WIFI
   if (this->wifi_ap_ && wifi::global_wifi_component != nullptr) {
-    // The setup AP: the panel's own name and password (on the back label).
+    // The setup AP: the panel's own name and password.
     wifi::WiFiAP ap = wifi::global_wifi_component->get_ap();
     ap.set_ssid(this->ap_name());
     ap.set_password(this->password());

@@ -66,7 +66,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
 
   // The password made at first boot: 12 characters ("k7m2p9qx4rtv").
   std::string password() const;
-  // As on the back of the panel: "k7m2 p9qx 4rtv".
+  // In groups of four, as on the setup page: "k7m2 p9qx 4rtv".
   std::string password_grouped() const;
   bool check_password(const std::string &p) const;
   // The sign-in token in the settings QR code. A new password makes a new one.
