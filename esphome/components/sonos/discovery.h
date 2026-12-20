@@ -23,6 +23,38 @@ std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error =
 // mDNS, then SSDP if mDNS found nothing. Merged by IP.
 std::vector<DiscoveredPlayer> discover(int timeout_ms, std::string *error = nullptr);
 
+// SSDP NOTIFY from a player: ssdp:alive or ssdp:byebye. Returns false for
+// other messages (M-SEARCH, non-Sonos devices).
+struct SsdpNotify {
+  std::string uuid;  // RINCON_...
+  std::string ip;    // from LOCATION
+  std::string household;
+  bool alive = true;  // false: ssdp:byebye
+};
+bool parse_ssdp_notify(const std::string &msg, SsdpNotify &out);
+
+// Listens for SSDP NOTIFY messages on 239.255.255.250:1900, so a speaker
+// that leaves (byebye) goes offline at once.
+class SsdpListener {
+ public:
+  ~SsdpListener() { this->stop(); }
+  bool start(std::string *error = nullptr);
+  void stop();
+  bool running() const { return this->fd_ >= 0; }
+  // Reads the waiting messages (no wait) and calls `on_notify` for each.
+  template<typename F> void poll(F on_notify) {
+    std::string msg;
+    SsdpNotify n;
+    while (this->read_(msg))
+      if (parse_ssdp_notify(msg, n))
+        on_notify(n);
+  }
+
+ private:
+  bool read_(std::string &msg);
+  int fd_ = -1;
+};
+
 struct DeviceInfo {
   std::string ip;
   std::string uuid;  // RINCON_... (UDN without "uuid:")

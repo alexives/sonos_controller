@@ -1,0 +1,1079 @@
+#include "controller.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+
+namespace sonos_core {
+
+namespace {
+
+int64_t now_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+DidlItem first_didl(const std::string &didl) {
+  if (didl.empty() || didl == "NOT_IMPLEMENTED")
+    return {};
+  auto items = parse_didl(didl);
+  return items.empty() ? DidlItem{} : items.front();
+}
+
+// Now-playing fields from the track and the source (radio station or
+// queue) metadata.
+void apply_track(GroupState &g, const DidlItem &track, const DidlItem &source, const std::string &ip) {
+  bool stream = classify_source(g.av_transport_uri) == Source::STREAM;
+  g.title = track.title;
+  g.artist = track.creator;
+  g.album = track.album;
+  g.art_url = absolute_art_url(!track.album_art.empty() ? track.album_art : source.album_art, ip);
+  g.station = source.title;
+  // Radio: the track title is often the stream file name, and the song is
+  // in streamContent ("Artist - Title").
+  if (!track.stream_content.empty()) {
+    g.title = track.stream_content;
+    g.artist.clear();
+  } else if (g.title.empty() || (track.creator.empty() && !source.title.empty() && (track.uri.empty() || stream))) {
+    // A stream with no song info: the track title is the stream file name
+    // (it can hold the household location), so show the station.
+    g.title = source.title;
+  }
+}
+
+std::string room_names(const Topology &t) {
+  std::string s;
+  for (const auto &g : t.groups) {
+    s += g.coordinator + ":";
+    for (const auto &m : g.members) {
+      const Room *r = t.room(m);
+      s += m + "=" + (r ? r->name + "@" + r->ip : "") + ",";
+    }
+    s += ";";
+  }
+  return s;
+}
+
+}  // namespace
+
+const char *change_name(Change c) {
+  switch (c) {
+    case Change::TOPOLOGY:
+      return "topology";
+    case Change::GROUP:
+      return "group";
+    case Change::ROOM_VOLUME:
+      return "room_volume";
+    case Change::FAVORITES:
+      return "favorites";
+    case Change::ALARM_STARTED:
+      return "alarm_started";
+    case Change::ALARM_ENDED:
+      return "alarm_ended";
+    case Change::COMMAND_FAILED:
+      return "command_failed";
+  }
+  return "?";
+}
+
+void Controller::log_(LogLevel level, const char *fmt, ...) {
+  char buf[320];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (this->log_fn_)
+    this->log_fn_(level, buf);
+  else
+    fprintf(stderr, "[sonos] %s\n", buf);
+}
+
+void Controller::note_(Change kind, const std::string &id, const std::string &text) {
+  this->state_.version++;
+  if (kind != Change::COMMAND_FAILED) {
+    for (const auto &c : this->changes_)
+      if (c.kind == kind && c.id == id)
+        return;
+  }
+  this->changes_.push_back({kind, id, text});
+}
+
+// ---- Any thread ----
+
+State Controller::snapshot() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->state_;
+}
+
+uint32_t Controller::version() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->state_.version;
+}
+
+std::vector<ChangeEvent> Controller::take_changes() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  std::vector<ChangeEvent> out;
+  out.swap(this->changes_);
+  return out;
+}
+
+void Controller::set_room_hidden(const std::string &uuid, bool hidden) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  if (hidden ? !this->hidden_.insert(uuid).second : this->hidden_.erase(uuid) == 0)
+    return;
+  this->rebuild_layout_();
+}
+
+void Controller::set_default_room(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  if (this->state_.default_room == uuid)
+    return;
+  this->state_.default_room = uuid;
+  this->note_(Change::TOPOLOGY, "");
+}
+
+void Controller::enqueue_(Command cmd) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->queue_.push_back(std::move(cmd));
+}
+
+void Controller::play(const std::string &c) {
+  this->enqueue_({"Play", c, [this, c](std::string &e) { return sonos_core::play(this->ip_of_(c), &e); }});
+}
+
+void Controller::pause(const std::string &c) {
+  this->enqueue_({"Pause", c, [this, c](std::string &e) { return sonos_core::pause(this->ip_of_(c), &e); }});
+}
+
+void Controller::stop_playback(const std::string &c) {
+  this->enqueue_({"Stop", c, [this, c](std::string &e) { return sonos_core::stop(this->ip_of_(c), &e); }});
+}
+
+void Controller::next(const std::string &c) {
+  this->enqueue_({"Next", c, [this, c](std::string &e) { return next_track(this->ip_of_(c), &e); }});
+}
+
+void Controller::previous(const std::string &c) {
+  this->enqueue_({"Previous", c, [this, c](std::string &e) { return previous_track(this->ip_of_(c), &e); }});
+}
+
+void Controller::begin_group_volume(const std::string &c) {
+  this->enqueue_({"SnapshotGroupVolume", c,
+                  [this, c](std::string &e) { return snapshot_group_volume(this->ip_of_(c), &e); }});
+}
+
+void Controller::set_group_volume(const std::string &c, int volume) {
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    bool queued = this->pending_group_volume_.count(c) != 0;
+    this->pending_group_volume_[c] = volume;
+    if (queued)
+      return;  // the queued command sends the newest value
+  }
+  this->enqueue_({"SetGroupVolume", c, [this, c](std::string &e) {
+                    int v;
+                    {
+                      std::lock_guard<std::mutex> g(this->lock_);
+                      auto it = this->pending_group_volume_.find(c);
+                      if (it == this->pending_group_volume_.end())
+                        return true;
+                      v = it->second;
+                      this->pending_group_volume_.erase(it);
+                    }
+                    return sonos_core::set_group_volume(this->ip_of_(c), v, &e);
+                  }});
+}
+
+void Controller::set_room_volume(const std::string &r, int volume) {
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    const RoomState *room = this->state_.room(r);
+    if (room != nullptr && room->fixed_volume) {
+      this->note_(Change::COMMAND_FAILED, r, "SetVolume: " + room->label + " has fixed volume");
+      return;
+    }
+    bool queued = this->pending_room_volume_.count(r) != 0;
+    this->pending_room_volume_[r] = volume;
+    if (queued)
+      return;
+  }
+  this->enqueue_({"SetVolume", r, [this, r](std::string &e) {
+                    int v;
+                    {
+                      std::lock_guard<std::mutex> g(this->lock_);
+                      auto it = this->pending_room_volume_.find(r);
+                      if (it == this->pending_room_volume_.end())
+                        return true;
+                      v = it->second;
+                      this->pending_room_volume_.erase(it);
+                    }
+                    return sonos_core::set_volume(this->ip_of_(r), v, &e);
+                  }});
+}
+
+void Controller::set_play_mode(const std::string &c, bool shuffle, Repeat repeat) {
+  std::string mode = make_play_mode(shuffle, repeat);
+  this->enqueue_({"SetPlayMode " + mode, c,
+                  [this, c, mode](std::string &e) { return sonos_core::set_play_mode(this->ip_of_(c), mode, &e); }});
+}
+
+void Controller::set_crossfade(const std::string &c, bool on) {
+  this->enqueue_({"SetCrossfadeMode", c,
+                  [this, c, on](std::string &e) { return set_crossfade_mode(this->ip_of_(c), on, &e); }});
+}
+
+void Controller::join(const std::string &room, const std::string &c) {
+  this->enqueue_({"Join", room, [this, room, c](std::string &e) { return join_group(this->ip_of_(room), c, &e); }});
+}
+
+void Controller::leave(const std::string &room) {
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    const GroupState *gs = this->state_.group(room);
+    if (gs != nullptr && gs->members.size() > 1) {
+      this->note_(Change::COMMAND_FAILED, room, "Leave: the coordinator cannot leave its own group");
+      return;
+    }
+  }
+  this->enqueue_({"Leave", room, [this, room](std::string &e) { return leave_group(this->ip_of_(room), &e); }});
+}
+
+void Controller::group_all(const std::string &c) {
+  State s = this->snapshot();
+  for (const auto &r : s.rooms)
+    if (s.eligibility(r.uuid, c).can_join)
+      this->join(r.uuid, c);
+}
+
+void Controller::play_favorite(const std::string &c, const std::string &fav_id) {
+  this->enqueue_({"PlayFavorite " + fav_id, c, [this, c, fav_id](std::string &e) {
+                    DidlItem item;
+                    {
+                      std::lock_guard<std::mutex> g(this->lock_);
+                      auto it = this->favorites_raw_.find(this->household_of_(c));
+                      if (it != this->favorites_raw_.end())
+                        for (const auto &f : it->second)
+                          if (f.id == fav_id)
+                            item = f;
+                    }
+                    if (item.id.empty()) {
+                      e = "no favorite " + fav_id + " in this household";
+                      return false;
+                    }
+                    return sonos_core::play_favorite(this->ip_of_(c), c, item, &e);
+                  }});
+}
+
+void Controller::snooze_alarm(const std::string &c, int minutes) {
+  char dur[16];
+  snprintf(dur, sizeof(dur), "%02d:%02d:00", minutes / 60, minutes % 60);
+  std::string d = dur;
+  this->enqueue_({"SnoozeAlarm", c, [this, c, d](std::string &e) { return sonos_core::snooze_alarm(this->ip_of_(c), d, &e); }});
+}
+
+void Controller::stop_alarm(const std::string &c) {
+  this->enqueue_({"StopAlarm", c, [this, c](std::string &e) { return sonos_core::stop(this->ip_of_(c), &e); }});
+}
+
+// ---- Worker thread ----
+
+void Controller::start() {
+  if (this->started_)
+    return;
+  if (!this->gena_.start(this->cfg_.event_port))
+    this->log_(LogLevel::ERROR, "Could not open the event server on port %u; state is polled", this->cfg_.event_port);
+  else
+    this->log_(LogLevel::INFO, "Event server on port %u", this->gena_.port());
+  if (this->cfg_.listen_ssdp) {
+    std::string err;
+    if (!this->ssdp_.start(&err))
+      this->log_(LogLevel::WARN, "%s; offline rooms are found by timeout only", err.c_str());
+  }
+  int64_t now = now_ms();
+  this->last_poll_ = this->last_resubscribe_ = this->last_liveness_ = now;
+  this->started_ = true;
+}
+
+void Controller::stop() {
+  this->gena_.stop();
+  this->ssdp_.stop();
+  this->started_ = false;
+}
+
+void Controller::step() {
+  if (!this->started_)
+    this->start();
+  int64_t now = now_ms();
+  if (!this->discovered_ || this->household_ip_.empty() ||
+      now - this->last_discovery_ >= static_cast<int64_t>(this->cfg_.discovery_interval_ms)) {
+    this->discover_();
+    this->sync_subscriptions_();
+    this->log_state();
+    this->last_discovery_ = now_ms();
+    this->discovered_ = !this->household_ip_.empty();
+    if (!this->discovered_)
+      this->last_discovery_ = now_ms() - this->cfg_.discovery_interval_ms + 10000;  // retry in 10 s
+  }
+
+  this->run_commands_();
+
+  this->gena_.poll(
+      200, [this](const GenaEvent &ev) { this->handle_event_(ev); },
+      [this](const std::string &ip, Service svc) {
+        this->log_(LogLevel::WARN, "Lost the %s subscription on %s; polling", service_info(svc).name, ip.c_str());
+        std::string coord = this->coordinator_of_ip_(ip);
+        std::lock_guard<std::mutex> g(this->lock_);
+        for (auto &gs : this->state_.groups)
+          if (gs.coordinator == coord)
+            gs.subscribed = false;
+        if (svc == Service::RENDERING_CONTROL)
+          for (const auto &hk : this->topology_)
+            for (const auto &r : hk.second.rooms)
+              if (r.ip == ip)
+                this->room_subscribed_.erase(r.uuid);
+      });
+  this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
+
+  now = now_ms();
+  if (now - this->last_poll_ >= static_cast<int64_t>(this->cfg_.poll_interval_ms)) {
+    this->poll_unsubscribed_();
+    this->last_poll_ = now_ms();
+  }
+  if (now - this->last_resubscribe_ >= 60000) {
+    this->sync_subscriptions_();
+    this->last_resubscribe_ = now_ms();
+  }
+  if (now - this->last_liveness_ >= 30000) {
+    this->check_liveness_();
+    this->last_liveness_ = now_ms();
+  }
+}
+
+void Controller::run_commands_() {
+  while (true) {
+    Command cmd;
+    {
+      std::lock_guard<std::mutex> g(this->lock_);
+      if (this->queue_.empty())
+        return;
+      cmd = std::move(this->queue_.front());
+      this->queue_.pop_front();
+    }
+    std::string err;
+    bool ok = !this->ip_of_(cmd.target).empty();
+    if (!ok)
+      err = "unknown speaker";
+    else
+      ok = cmd.run(err);
+    if (ok) {
+      this->log_(LogLevel::DEBUG, "%s on %s: OK", cmd.label.c_str(), cmd.target.c_str());
+      // A group without events shows the result at once.
+      std::string ip = this->ip_of_(cmd.target);
+      bool polled = false;
+      {
+        std::lock_guard<std::mutex> g(this->lock_);
+        const GroupState *gs = this->state_.group(cmd.target);
+        polled = gs != nullptr && !gs->subscribed;
+      }
+      if (polled)
+        this->read_group_(cmd.target, ip);
+    } else {
+      this->log_(LogLevel::WARN, "%s on %s failed: %s", cmd.label.c_str(), cmd.target.c_str(), err.c_str());
+      std::lock_guard<std::mutex> g(this->lock_);
+      this->note_(Change::COMMAND_FAILED, cmd.target, cmd.label + ": " + err);
+    }
+  }
+}
+
+void Controller::discover_() {
+  std::string err;
+  int64_t t0 = now_ms();
+  auto players = mdns_discover(2000, &err);
+  const char *how = "mDNS";
+  if (players.empty()) {
+    players = ssdp_discover(2000, &err);
+    how = "SSDP";
+  }
+  this->log_(LogLevel::INFO, "Discovery: %u players by %s in %d ms%s%s", (unsigned) players.size(), how,
+             (int) (now_ms() - t0), err.empty() ? "" : ", ", err.c_str());
+  if (players.empty())
+    return;
+
+  std::map<std::string, std::string> found;  // household -> ip
+  for (const auto &p : players) {
+    this->seen_(p.ip);
+    std::string hh = p.household;
+    if (hh.empty() && !p.uuid.empty()) {
+      auto it = this->household_of_uuid_.find(p.uuid);
+      if (it != this->household_of_uuid_.end())
+        hh = it->second;
+    }
+    if (hh.empty() && !get_household_id(p.ip, hh, &err)) {
+      this->log_(LogLevel::WARN, "%s: %s", p.ip.c_str(), err.c_str());
+      continue;
+    }
+    if (!p.uuid.empty())
+      this->household_of_uuid_[p.uuid] = hh;
+    auto prev = this->household_ip_.find(hh);
+    if (prev != this->household_ip_.end() && prev->second == p.ip)
+      found[hh] = p.ip;
+    else if (!found.count(hh))
+      found[hh] = p.ip;
+  }
+  this->household_ip_ = found;
+  for (const auto &kv : this->household_ip_)
+    this->read_household_(kv.first, kv.second);
+}
+
+void Controller::read_household_(const std::string &household, const std::string &ip) {
+  this->refresh_topology_(household, ip);
+  this->read_alarms_(household, ip);
+  this->read_favorites_(household, ip);
+  auto topo = this->topology_.find(household);
+  if (topo == this->topology_.end())
+    return;
+  for (const auto &g : topo->second.groups) {
+    const Room *c = topo->second.room(g.coordinator);
+    if (c != nullptr)
+      this->read_group_(c->uuid, c->ip);
+  }
+}
+
+bool Controller::refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed) {
+  Topology topo;
+  if (parsed != nullptr) {
+    topo = *parsed;
+  } else {
+    std::string err;
+    if (!get_zone_group_state(ip, topo, &err)) {
+      this->log_(LogLevel::WARN, "Topology from %s: %s", ip.c_str(), err.c_str());
+      return false;
+    }
+    this->seen_(ip);
+  }
+  auto old = this->topology_.find(household);
+  bool same = old != this->topology_.end() && room_names(old->second) == room_names(topo);
+  std::set<std::string> known;
+  if (old != this->topology_.end())
+    for (const auto &r : old->second.rooms)
+      known.insert(r.uuid);
+  this->topology_[household] = topo;
+  for (const auto &r : topo.rooms) {
+    this->household_of_uuid_[r.uuid] = household;
+    if (!this->last_seen_.count(r.uuid))
+      this->last_seen_[r.uuid] = now_ms();
+  }
+  if (!same) {
+    std::lock_guard<std::mutex> g(this->lock_);
+    this->rebuild_layout_();
+  }
+  // Volume and fixed volume of rooms seen for the first time.
+  for (const auto &r : topo.rooms)
+    if (!known.count(r.uuid))
+      this->read_room_(r.uuid, r.ip, true);
+  return !same;
+}
+
+void Controller::rebuild_layout_() {
+  std::map<std::string, RoomState> old_rooms;
+  for (auto &r : this->state_.rooms)
+    old_rooms[r.uuid] = r;
+  std::map<std::string, GroupState> old_groups;
+  for (auto &g : this->state_.groups)
+    old_groups[g.coordinator] = g;
+
+  std::vector<RoomState> rooms;
+  std::vector<GroupState> groups;
+  for (const auto &hk : this->topology_) {
+    for (const auto &r : hk.second.rooms) {
+      RoomState rs;
+      auto it = old_rooms.find(r.uuid);
+      if (it != old_rooms.end())
+        rs = it->second;
+      rs.uuid = r.uuid;
+      rs.name = r.name;
+      rs.label = strip_emoji(r.name);
+      rs.ip = r.ip;
+      rs.household_id = hk.first;
+      rs.group_id = r.group_id;
+      rs.coordinator = r.coordinator;
+      rs.is_coordinator = r.is_coordinator();
+      rs.hidden = this->hidden_.count(r.uuid) != 0;
+      rooms.push_back(std::move(rs));
+    }
+  }
+  std::sort(rooms.begin(), rooms.end(), [](const RoomState &a, const RoomState &b) {
+    return a.label != b.label ? a.label < b.label : a.uuid < b.uuid;
+  });
+  for (const auto &hk : this->topology_) {
+    for (const auto &gr : hk.second.groups) {
+      GroupState gs;
+      auto it = old_groups.find(gr.coordinator);
+      if (it != old_groups.end())
+        gs = it->second;
+      gs.coordinator = gr.coordinator;
+      gs.id = gr.id;
+      gs.household_id = hk.first;
+      gs.members = gr.members;
+      order_members(gs, rooms);
+      gs.hidden = true;
+      for (const auto &m : gs.members)
+        gs.hidden &= this->hidden_.count(m) != 0;
+      groups.push_back(std::move(gs));
+    }
+  }
+  std::sort(groups.begin(), groups.end(), [](const GroupState &a, const GroupState &b) {
+    return a.display_name != b.display_name ? a.display_name < b.display_name : a.coordinator < b.coordinator;
+  });
+  for (auto it = this->raw_.begin(); it != this->raw_.end();) {
+    bool exists = false;
+    for (const auto &g : groups)
+      exists |= g.coordinator == it->first;
+    it = exists ? std::next(it) : this->raw_.erase(it);
+  }
+  this->state_.rooms = std::move(rooms);
+  this->state_.groups = std::move(groups);
+  this->note_(Change::TOPOLOGY, "");
+}
+
+void Controller::read_room_(const std::string &uuid, const std::string &ip, bool first) {
+  int vol = -1;
+  bool mute = false, fixed = false;
+  std::string err;
+  bool vol_ok = get_volume(ip, vol, &err);
+  if (vol_ok)
+    this->seen_(ip);
+  get_mute(ip, mute, nullptr);
+  bool fixed_ok = !first || get_output_fixed(ip, fixed, nullptr);
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (auto &r : this->state_.rooms) {
+    if (r.uuid != uuid)
+      continue;
+    bool changed = r.volume != vol || r.mute != mute || r.volume_available != vol_ok;
+    r.volume = vol;
+    r.mute = mute;
+    r.volume_available = vol_ok;
+    if (first) {
+      changed |= r.fixed_volume != (fixed_ok && fixed);
+      r.fixed_volume = fixed_ok && fixed;  // probe rule: an error means "no fixed output"
+    }
+    if (changed)
+      this->note_(Change::ROOM_VOLUME, uuid);
+  }
+}
+
+void Controller::read_group_(const std::string &coord, const std::string &ip) {
+  std::string err;
+  TransportInfo ti;
+  PositionInfo pi;
+  MediaInfo mi;
+  int vol = -1;
+  bool mute = false, xfade = false;
+  std::string mode, actions;
+  RunningAlarm ra;
+  bool ok = get_transport_info(ip, ti, &err);
+  ok &= get_position_info(ip, pi, &err);
+  ok &= get_media_info(ip, mi, &err);
+  ok &= get_group_volume(ip, vol, &err);
+  get_group_mute(ip, mute, nullptr);
+  get_play_mode(ip, mode, nullptr);
+  get_crossfade_mode(ip, xfade, nullptr);
+  get_transport_actions(ip, actions, nullptr);
+  bool ra_ok = get_running_alarm(ip, ra, nullptr);
+  if (!ok) {
+    this->log_(LogLevel::WARN, "Group %s (%s): %s", coord.c_str(), ip.c_str(), err.c_str());
+    return;
+  }
+  this->seen_(ip);
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    for (auto &gs : this->state_.groups) {
+      if (gs.coordinator != coord)
+        continue;
+      gs.transport_state = ti.state;
+      gs.av_transport_uri = mi.uri;
+      apply_track(gs, pi.meta, mi.meta, ip);
+      gs.actions = parse_transport_actions(actions);
+      parse_play_mode(mode, gs.shuffle, gs.repeat);
+      gs.crossfade = xfade;
+      gs.group_volume = vol;
+      gs.group_mute = mute;
+      this->derive_group_(gs, this->raw_[coord]);
+      this->note_(Change::GROUP, coord);
+    }
+  }
+  if (ra_ok)
+    this->set_alarm_running_(coord, ip, ra.running, false);
+}
+
+void Controller::derive_group_(GroupState &g, const GroupRaw &raw) {
+  g.play_state = parse_play_state(g.transport_state);
+  g.source = classify_source(g.av_transport_uri);
+  g.play_modes = raw.valid_play_modes_known ? parse_valid_play_modes(raw.valid_play_modes)
+                                            : play_mode_support_for(g.source);
+  g.playing_favorite = match_favorite(this->favorite_items_(g.household_id), g.av_transport_uri, raw.enqueued_uri);
+}
+
+std::vector<DidlItem> Controller::favorite_items_(const std::string &household) {
+  auto it = this->favorites_raw_.find(household);
+  return it == this->favorites_raw_.end() ? std::vector<DidlItem>{} : it->second;
+}
+
+void Controller::read_favorites_(const std::string &household, const std::string &ip) {
+  Favorites favs;
+  std::string err;
+  if (!browse_favorites(ip, favs, &err)) {
+    this->log_(LogLevel::WARN, "Favorites from %s: %s", ip.c_str(), err.c_str());
+    return;
+  }
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->favorites_raw_[household] = favs.items;
+  std::vector<Favorite> all;
+  for (const auto &f : this->state_.favorites)
+    if (f.household_id != household)
+      all.push_back(f);
+  for (const auto &item : favs.items) {
+    if (!favorite_is_playable(item))
+      continue;
+    Favorite f;
+    f.id = item.id;
+    f.household_id = household;
+    f.title = item.title;
+    f.description = item.description;
+    f.album_art_uri = item.album_art;
+    f.type = item.type;
+    f.uri = item.uri;
+    f.res_md = item.res_md;
+    f.plays_direct = favorite_plays_direct(item);
+    all.push_back(std::move(f));
+  }
+  this->state_.favorites = std::move(all);
+  for (auto &gs : this->state_.groups) {
+    if (gs.household_id != household)
+      continue;
+    std::string before = gs.playing_favorite;
+    this->derive_group_(gs, this->raw_[gs.coordinator]);
+    if (gs.playing_favorite != before)
+      this->note_(Change::GROUP, gs.coordinator);
+  }
+  this->note_(Change::FAVORITES, household);
+}
+
+void Controller::read_alarms_(const std::string &household, const std::string &ip) {
+  Alarms alarms;
+  std::string err;
+  if (!list_alarms(ip, alarms, &err)) {
+    this->log_(LogLevel::WARN, "Alarms from %s: %s", ip.c_str(), err.c_str());
+    return;
+  }
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->alarms_[household] = std::move(alarms);
+}
+
+void Controller::set_alarm_running_(const std::string &coord, const std::string &ip, bool running, bool snooze) {
+  bool was;
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    const GroupState *gs = this->state_.group(coord);
+    if (gs == nullptr)
+      return;
+    was = gs->alarm_running;
+  }
+  AlarmInfo info;
+  if (running && !was) {
+    // Which alarm: GetRunningAlarmProperties gives its id, the alarm list
+    // its time and room.
+    RunningAlarm ra;
+    std::string err;
+    if (get_running_alarm(ip, ra, &err) && ra.running) {
+      info.id = ra.alarm_id;
+    } else if (!err.empty()) {
+      this->log_(LogLevel::WARN, "Running alarm on %s: %s", ip.c_str(), err.c_str());
+    }
+  }
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (auto &gs : this->state_.groups) {
+    if (gs.coordinator != coord)
+      continue;
+    gs.snooze_running = snooze;
+    if (running == was)
+      return;
+    gs.alarm_running = running;
+    if (running) {
+      auto al = this->alarms_.find(gs.household_id);
+      if (al != this->alarms_.end()) {
+        for (const auto &a : al->second.items) {
+          if (a.id == info.id) {
+            info.start_time = a.start_time;
+            info.room_uuid = a.room_uuid;
+          }
+        }
+      }
+      if (info.room_uuid.empty())
+        info.room_uuid = coord;
+      const RoomState *r = this->state_.room(info.room_uuid);
+      info.room_label = r != nullptr ? r->label : gs.display_name;
+      gs.alarm = info;
+      this->note_(Change::ALARM_STARTED, coord);
+    } else {
+      gs.alarm = AlarmInfo{};
+      this->note_(Change::ALARM_ENDED, coord);
+    }
+    this->note_(Change::GROUP, coord);
+  }
+  this->log_(LogLevel::INFO, "Alarm %s on %s (alarm %s)", running ? "started" : "ended", coord.c_str(),
+             info.id.c_str());
+}
+
+void Controller::sync_subscriptions_() {
+  if (this->gena_.port() == 0)
+    return;
+  std::vector<std::pair<std::string, Service>> want;
+  for (const auto &hk : this->topology_) {
+    for (const auto &g : hk.second.groups) {
+      const Room *c = hk.second.room(g.coordinator);
+      if (c == nullptr)
+        continue;
+      want.emplace_back(c->ip, Service::AV_TRANSPORT);
+      want.emplace_back(c->ip, Service::GROUP_RENDERING_CONTROL);
+    }
+    for (const auto &r : hk.second.rooms)
+      want.emplace_back(r.ip, Service::RENDERING_CONTROL);
+    auto ip = this->household_ip_.find(hk.first);
+    if (ip != this->household_ip_.end()) {
+      want.emplace_back(ip->second, Service::ZONE_GROUP_TOPOLOGY);
+      want.emplace_back(ip->second, Service::ALARM_CLOCK);
+      want.emplace_back(ip->second, Service::CONTENT_DIRECTORY);
+    }
+  }
+  for (const auto &have : this->gena_.subscriptions()) {
+    if (std::find(want.begin(), want.end(), have) == want.end())
+      this->gena_.unsubscribe(have.first, have.second);
+  }
+  int failed = 0;
+  std::string first_err;
+  for (const auto &w : want) {
+    if (this->gena_.is_subscribed(w.first, w.second))
+      continue;
+    std::string err;
+    if (!this->gena_.subscribe(w.first, w.second, &err)) {
+      if (failed++ == 0)
+        first_err = std::string(service_info(w.second).name) + " on " + w.first + ": " + err;
+    }
+  }
+  if (failed > 0)
+    this->log_(LogLevel::WARN, "%d subscriptions failed; first: %s", failed, first_err.c_str());
+
+  std::set<std::string> rooms_sub;
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (const auto &hk : this->topology_) {
+    for (const auto &r : hk.second.rooms)
+      if (this->gena_.is_subscribed(r.ip, Service::RENDERING_CONTROL))
+        rooms_sub.insert(r.uuid);
+    for (const auto &gr : hk.second.groups) {
+      const Room *c = hk.second.room(gr.coordinator);
+      if (c == nullptr)
+        continue;
+      bool ok = this->gena_.is_subscribed(c->ip, Service::AV_TRANSPORT) &&
+                this->gena_.is_subscribed(c->ip, Service::GROUP_RENDERING_CONTROL);
+      for (auto &gs : this->state_.groups)
+        if (gs.coordinator == gr.coordinator)
+          gs.subscribed = ok;
+    }
+  }
+  this->room_subscribed_ = rooms_sub;
+}
+
+void Controller::handle_event_(const GenaEvent &ev) {
+  this->seen_(ev.ip);
+  switch (ev.service) {
+    case Service::AV_TRANSPORT: {
+      std::string coord = this->coordinator_of_ip_(ev.ip);
+      if (coord.empty())
+        return;
+      DidlItem track = first_didl(ev.change("CurrentTrackMetaData"));
+      DidlItem source = first_didl(ev.change("AVTransportURIMetaData"));
+      if (source.title.empty())
+        source = first_didl(ev.change("EnqueuedTransportURIMetaData"));
+      bool has_alarm = false, alarm = false, snooze = false;
+      for (const auto &c : ev.last_change) {
+        if (c.name == "AlarmRunning") {
+          has_alarm = true;
+          alarm = c.val == "1";
+        } else if (c.name == "SnoozeRunning") {
+          snooze = c.val == "1";
+        }
+      }
+      {
+        std::lock_guard<std::mutex> g(this->lock_);
+        GroupRaw &raw = this->raw_[coord];
+        for (auto &gs : this->state_.groups) {
+          if (gs.coordinator != coord)
+            continue;
+          for (const auto &c : ev.last_change) {
+            if (c.name == "TransportState")
+              gs.transport_state = c.val;
+            else if (c.name == "CurrentPlayMode")
+              parse_play_mode(c.val, gs.shuffle, gs.repeat);
+            else if (c.name == "CurrentCrossfadeMode")
+              gs.crossfade = c.val == "1";
+            else if (c.name == "AVTransportURI")
+              gs.av_transport_uri = c.val;
+            else if (c.name == "EnqueuedTransportURI")
+              raw.enqueued_uri = c.val;
+            else if (c.name == "CurrentTransportActions")
+              gs.actions = parse_transport_actions(c.val);
+            else if (c.name == "CurrentValidPlayModes") {
+              raw.valid_play_modes = c.val;
+              raw.valid_play_modes_known = true;
+            }
+          }
+          for (const auto &c : ev.last_change) {
+            if (c.name == "CurrentTrackMetaData") {
+              apply_track(gs, track, source, ev.ip);
+              break;
+            }
+          }
+          this->derive_group_(gs, raw);
+          this->note_(Change::GROUP, coord);
+          this->log_(LogLevel::DEBUG, "%s: %s %s  %s%s%s", gs.display_name.c_str(), play_state_name(gs.play_state),
+                     source_name(gs.source), gs.title.c_str(), gs.artist.empty() ? "" : " - ", gs.artist.c_str());
+        }
+      }
+      if (has_alarm)
+        this->set_alarm_running_(coord, ev.ip, alarm, snooze);
+      break;
+    }
+    case Service::GROUP_RENDERING_CONTROL: {
+      std::string coord = this->coordinator_of_ip_(ev.ip);
+      if (coord.empty())
+        return;
+      std::lock_guard<std::mutex> g(this->lock_);
+      for (auto &gs : this->state_.groups) {
+        if (gs.coordinator != coord)
+          continue;
+        std::string v;
+        if (!(v = ev.property("GroupVolume")).empty())
+          gs.group_volume = atoi(v.c_str());
+        if (!(v = ev.property("GroupMute")).empty())
+          gs.group_mute = v == "1";
+        if (!(v = ev.property("GroupVolumeChangeable")).empty())
+          gs.group_volume_changeable = v == "1";
+        this->note_(Change::GROUP, coord);
+      }
+      break;
+    }
+    case Service::RENDERING_CONTROL: {
+      std::lock_guard<std::mutex> g(this->lock_);
+      for (auto &r : this->state_.rooms) {
+        if (r.ip != ev.ip)
+          continue;
+        bool changed = false;
+        std::string v;
+        if (!(v = ev.change("Volume", "Master")).empty()) {
+          changed |= r.volume != atoi(v.c_str());
+          r.volume = atoi(v.c_str());
+          r.volume_available = true;
+        }
+        if (!(v = ev.change("Mute", "Master")).empty()) {
+          changed |= r.mute != (v == "1");
+          r.mute = v == "1";
+        }
+        if (!(v = ev.change("OutputFixed")).empty()) {
+          changed |= r.fixed_volume != (v == "1");
+          r.fixed_volume = v == "1";
+        }
+        if (changed)
+          this->note_(Change::ROOM_VOLUME, r.uuid);
+      }
+      break;
+    }
+    case Service::ZONE_GROUP_TOPOLOGY: {
+      std::string zgs = ev.property("ZoneGroupState");
+      std::string hh = this->household_of_ip_(ev.ip);
+      Topology topo;
+      if (zgs.empty() || hh.empty() || !parse_zone_group_state(zgs, topo))
+        return;
+      if (!this->refresh_topology_(hh, ev.ip, &topo))
+        return;
+      this->log_(LogLevel::INFO, "Group layout changed: %u groups", (unsigned) topo.groups.size());
+      this->sync_subscriptions_();
+      for (const auto &g : topo.groups) {
+        const Room *c = topo.room(g.coordinator);
+        if (c == nullptr)
+          continue;
+        bool known;
+        {
+          std::lock_guard<std::mutex> l(this->lock_);
+          const GroupState *gs = this->state_.group(c->uuid);
+          known = gs != nullptr && !gs->transport_state.empty();
+        }
+        if (!known)
+          this->read_group_(c->uuid, c->ip);
+      }
+      break;
+    }
+    case Service::ALARM_CLOCK: {
+      std::string ver = ev.property("AlarmListVersion");
+      std::string hh = this->household_of_ip_(ev.ip);
+      if (ver.empty() || hh.empty())
+        return;
+      std::string have;
+      {
+        std::lock_guard<std::mutex> g(this->lock_);
+        auto it = this->alarms_.find(hh);
+        if (it != this->alarms_.end())
+          have = it->second.version;
+      }
+      if (ver != have)
+        this->read_alarms_(hh, ev.ip);
+      break;
+    }
+    case Service::CONTENT_DIRECTORY: {
+      std::string ver = ev.property("FavoritesUpdateID");
+      std::string hh = this->household_of_ip_(ev.ip);
+      if (ver.empty() || hh.empty())
+        return;
+      // FavoritesUpdateID ("RINCON_...,1175") differs in form from the
+      // Browse UpdateID, so compare event values only; the first event
+      // just records it.
+      auto it = this->favorites_update_.find(hh);
+      if (it != this->favorites_update_.end() && it->second != ver) {
+        this->log_(LogLevel::INFO, "Favorites changed (%s)", ver.c_str());
+        this->read_favorites_(hh, ev.ip);
+      }
+      this->favorites_update_[hh] = ver;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+void Controller::handle_ssdp_(const SsdpNotify &n) {
+  if (n.alive) {
+    if (!n.ip.empty())
+      this->seen_(n.ip);
+    return;
+  }
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (auto &r : this->state_.rooms) {
+    if (r.uuid == n.uuid && r.online) {
+      r.online = false;
+      this->log_(LogLevel::INFO, "%s said byebye; offline", r.label.c_str());
+      this->note_(Change::TOPOLOGY, "");
+    }
+  }
+  this->last_seen_[n.uuid] = 0;
+}
+
+void Controller::seen_(const std::string &ip) {
+  int64_t now = now_ms();
+  std::vector<std::string> uuids;
+  for (const auto &hk : this->topology_)
+    for (const auto &r : hk.second.rooms)
+      if (r.ip == ip)
+        uuids.push_back(r.uuid);
+  if (uuids.empty())
+    return;
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (const auto &u : uuids) {
+    this->last_seen_[u] = now;
+    for (auto &r : this->state_.rooms) {
+      if (r.uuid == u && !r.online) {
+        r.online = true;
+        this->log_(LogLevel::INFO, "%s is online again", r.label.c_str());
+        this->note_(Change::TOPOLOGY, "");
+      }
+    }
+  }
+}
+
+void Controller::check_liveness_() {
+  int64_t now = now_ms();
+  std::vector<std::pair<std::string, std::string>> probe;  // uuid, ip
+  for (const auto &hk : this->topology_) {
+    for (const auto &r : hk.second.rooms) {
+      int64_t seen = this->last_seen_[r.uuid];
+      bool unsubscribed = !this->room_subscribed_.count(r.uuid);
+      if (now - seen >= static_cast<int64_t>(this->cfg_.probe_after_ms) || unsubscribed)
+        probe.emplace_back(r.uuid, r.ip);
+    }
+  }
+  for (const auto &p : probe)
+    this->read_room_(p.first, p.second, false);
+  now = now_ms();
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (auto &r : this->state_.rooms) {
+    if (r.online && now - this->last_seen_[r.uuid] >= static_cast<int64_t>(this->cfg_.offline_after_ms)) {
+      r.online = false;
+      this->log_(LogLevel::INFO, "%s: no activity for %u s; offline", r.label.c_str(),
+                 (unsigned) (this->cfg_.offline_after_ms / 1000));
+      this->note_(Change::TOPOLOGY, "");
+    }
+  }
+}
+
+void Controller::poll_unsubscribed_() {
+  std::vector<std::string> coords;
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    for (const auto &gs : this->state_.groups)
+      if (!gs.subscribed)
+        coords.push_back(gs.coordinator);
+  }
+  for (const auto &uuid : coords) {
+    std::string ip = this->ip_of_(uuid);
+    if (!ip.empty())
+      this->read_group_(uuid, ip);
+  }
+}
+
+void Controller::log_state() {
+  State s = this->snapshot();
+  this->log_(LogLevel::INFO, "%u households, %u rooms, %u groups, %u favorites, %u subscriptions",
+             (unsigned) this->household_ip_.size(), (unsigned) s.rooms.size(), (unsigned) s.groups.size(),
+             (unsigned) s.favorites.size(), (unsigned) this->gena_.count());
+  for (const auto &g : s.groups) {
+    this->log_(LogLevel::INFO, "  [%s] %s %s vol %d%s  %s%s%s", g.display_name.c_str(), play_state_name(g.play_state),
+               source_name(g.source), g.group_volume, g.subscribed ? "" : " (polled)", g.title.c_str(),
+               g.artist.empty() ? "" : " - ", g.artist.c_str());
+  }
+}
+
+std::string Controller::household_of_ip_(const std::string &ip) const {
+  for (const auto &kv : this->household_ip_)
+    if (kv.second == ip)
+      return kv.first;
+  for (const auto &hk : this->topology_)
+    for (const auto &r : hk.second.rooms)
+      if (r.ip == ip)
+        return hk.first;
+  return "";
+}
+
+std::string Controller::coordinator_of_ip_(const std::string &ip) const {
+  for (const auto &hk : this->topology_)
+    for (const auto &r : hk.second.rooms)
+      if (r.ip == ip && r.is_coordinator())
+        return r.uuid;
+  return "";
+}
+
+std::string Controller::ip_of_(const std::string &uuid) const {
+  for (const auto &hk : this->topology_) {
+    const Room *r = hk.second.room(uuid);
+    if (r != nullptr)
+      return r->ip;
+  }
+  return "";
+}
+
+std::string Controller::household_of_(const std::string &uuid) const {
+  auto it = this->household_of_uuid_.find(uuid);
+  return it == this->household_of_uuid_.end() ? "" : it->second;
+}
+
+}  // namespace sonos_core

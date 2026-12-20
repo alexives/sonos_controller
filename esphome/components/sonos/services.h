@@ -74,6 +74,10 @@ bool get_group_volume(const std::string &coordinator_ip, int &volume, std::strin
 bool get_group_mute(const std::string &coordinator_ip, bool &muted, std::string *error = nullptr);
 bool get_volume(const std::string &ip, int &volume, std::string *error = nullptr);
 bool get_mute(const std::string &ip, bool &muted, std::string *error = nullptr);
+// GetOutputFixed: 1 on a speaker with fixed line-out volume (a Port).
+bool get_output_fixed(const std::string &ip, bool &fixed, std::string *error = nullptr);
+// GetCurrentTransportActions: "Set, Stop, Pause, Play, Next, ..."
+bool get_transport_actions(const std::string &coordinator_ip, std::string &actions, std::string *error = nullptr);
 bool get_crossfade_mode(const std::string &ip, bool &on, std::string *error = nullptr);
 bool get_play_mode(const std::string &ip, std::string &mode, std::string *error = nullptr);
 bool get_sleep_timer(const std::string &ip, std::string &remaining, std::string *error = nullptr);
@@ -102,8 +106,9 @@ bool stop(const std::string &coordinator_ip, std::string *error = nullptr);
 bool next_track(const std::string &coordinator_ip, std::string *error = nullptr);
 bool previous_track(const std::string &coordinator_ip, std::string *error = nullptr);
 bool seek(const std::string &coordinator_ip, const std::string &rel_time, std::string *error = nullptr);
-// Takes a group volume snapshot first, as the Sonos app does, so the room
-// volumes keep their ratios.
+// Call once when a group volume drag starts: SetGroupVolume then changes
+// each member in proportion to this snapshot, so members keep their ratio.
+bool snapshot_group_volume(const std::string &coordinator_ip, std::string *error = nullptr);
 bool set_group_volume(const std::string &coordinator_ip, int volume, std::string *error = nullptr);
 bool set_group_mute(const std::string &coordinator_ip, bool muted, std::string *error = nullptr);
 bool set_volume(const std::string &ip, int volume, std::string *error = nullptr);

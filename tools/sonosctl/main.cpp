@@ -7,7 +7,10 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
+#include <atomic>
 
+#include "controller.h"
 #include "discovery.h"
 #include "gena.h"
 #include "services.h"
@@ -30,6 +33,7 @@ void usage() {
           "  alarms [ip]                alarms and the running alarm\n"
           "  actions <ip> <Service>     actions the speaker's SCPD lists\n"
           "  events <seconds> [ip]      subscribe and print decoded events\n"
+          "  watch <seconds>            run the controller; print changes and the UI state\n"
           "  call <ip> <Service> <Action> [Name=Value...]   raw SOAP call\n"
           "With no ip, the first player that mDNS finds is used.\n");
 }
@@ -283,6 +287,114 @@ int cmd_events(int seconds, const std::string &ip) {
   return 0;
 }
 
+void print_group(const State &s, const GroupState &g) {
+  printf("  group %-24s %-13s %-7s vol %3d%s%s%s\n", g.display_name.c_str(), play_state_name(g.play_state),
+         source_name(g.source), g.group_volume, g.group_mute ? " muted" : "", g.group_volume_changeable ? "" : " fixed",
+         g.subscribed ? "" : " (polled)");
+  if (!g.title.empty() || !g.station.empty())
+    printf("        %s%s%s%s%s\n", g.title.c_str(), g.artist.empty() ? "" : " - ", g.artist.c_str(),
+           g.station.empty() ? "" : "  | station: ", g.station.c_str());
+  if (!g.art_url.empty())
+    printf("        art: %.70s\n", g.art_url.c_str());
+  printf("        actions:%s%s%s%s%s%s  shuffle %s repeat %s crossfade %s  applies:%s%s%s%s\n",
+         g.actions.play ? " play" : "", g.actions.pause ? " pause" : "", g.actions.stop ? " stop" : "",
+         g.actions.next ? " next" : "", g.actions.previous ? " previous" : "", g.actions.seek ? " seek" : "",
+         g.shuffle ? "on" : "off", repeat_name(g.repeat), g.crossfade ? "on" : "off",
+         g.play_modes.shuffle ? " shuffle" : "", g.play_modes.repeat ? " repeat" : "",
+         g.play_modes.repeat_one ? " repeat-one" : "", g.play_modes.crossfade ? " crossfade" : "");
+  if (!g.playing_favorite.empty()) {
+    const Favorite *f = s.favorite(g.playing_favorite);
+    printf("        playing favorite: %s\n", f ? f->title.c_str() : g.playing_favorite.c_str());
+  }
+  if (g.alarm_running)
+    printf("        ALARM %s at %s in %s%s\n", g.alarm.id.c_str(), g.alarm.start_time.c_str(),
+           g.alarm.room_label.c_str(), g.snooze_running ? " (snoozed)" : "");
+  for (const auto &m : g.members) {
+    const RoomState *r = s.room(m);
+    if (r == nullptr)
+      continue;
+    printf("        - %-22s vol %3d%s%s%s%s\n", r->label.c_str(), r->volume, r->mute ? " muted" : "",
+           r->fixed_volume ? " FIXED VOLUME" : "", r->volume_available ? "" : " (no volume)",
+           r->online ? "" : " OFFLINE");
+  }
+}
+
+void print_state(const State &s) {
+  printf("%zu rooms, %zu groups, %zu playable favorites, default room %s\n", s.rooms.size(), s.groups.size(),
+         s.favorites.size(), s.default_room.empty() ? "(none)" : s.default_room.c_str());
+  for (const auto &g : s.groups)
+    print_group(s, g);
+  if (!s.groups.empty()) {
+    const GroupState &sel = s.groups.front();
+    printf("  add speakers to %s:\n", sel.display_name.c_str());
+    for (const auto &r : s.rooms) {
+      Eligibility e = s.eligibility(r.uuid, sel.coordinator);
+      if (e.listed)
+        printf("        %-22s %s\n", r.label.c_str(), e.can_join ? "+ Add" : e.text.c_str());
+    }
+  }
+  printf("  favorites:\n");
+  for (const auto &f : s.favorites)
+    printf("        %-6s %-36s %-12s %s\n", f.id.substr(f.id.find('/') + 1).c_str(), f.title.c_str(),
+           f.description.c_str(), f.plays_direct ? "direct" : "queue");
+}
+
+int cmd_watch(int seconds) {
+  ControllerConfig cfg;
+  cfg.event_port = 0;
+  Controller ctl(cfg);
+  ctl.set_log([](LogLevel l, const char *msg) {
+    static const char *names[] = {"E", "W", "I", "D"};
+    if (l != LogLevel::DEBUG)
+      printf("[%s] %s\n", names[static_cast<int>(l)], msg);
+  });
+  std::atomic<bool> run{true};
+  std::thread worker([&] {
+    ctl.start();
+    while (run)
+      ctl.step();
+    ctl.stop();
+  });
+  signal(SIGINT, [](int) { g_stop = 1; });
+  auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+  std::map<std::string, int> counts;
+  while (!g_stop && std::chrono::steady_clock::now() < end) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto changes = ctl.take_changes();
+    if (changes.empty())
+      continue;
+    State s = ctl.snapshot();
+    for (const auto &c : changes) {
+      counts[change_name(c.kind)]++;
+      std::string what = c.id;
+      if (c.kind == Change::GROUP || c.kind == Change::ALARM_STARTED || c.kind == Change::ALARM_ENDED) {
+        const GroupState *g = s.group(c.id);
+        if (g)
+          what = g->display_name + ": " + play_state_name(g->play_state) + " " + source_name(g->source) + " vol " +
+                 std::to_string(g->group_volume) + "  " + g->title;
+      } else if (c.kind == Change::ROOM_VOLUME) {
+        const RoomState *r = s.room(c.id);
+        if (r)
+          what = r->label + " vol " + std::to_string(r->volume) + (r->fixed_volume ? " fixed" : "");
+      } else if (c.kind == Change::TOPOLOGY) {
+        what = std::to_string(s.groups.size()) + " groups, " + std::to_string(s.rooms.size()) + " rooms";
+      } else if (c.kind == Change::FAVORITES) {
+        what = std::to_string(s.favorites.size()) + " playable favorites";
+      }
+      printf("change %-14s %s%s%s\n", change_name(c.kind), what.c_str(), c.text.empty() ? "" : "  ", c.text.c_str());
+    }
+    fflush(stdout);
+  }
+  printf("\nchange counts:");
+  for (const auto &kv : counts)
+    printf(" %s=%d", kv.first.c_str(), kv.second);
+  printf("\n%u subscriptions\n", (unsigned) ctl.subscription_count());
+  print_state(ctl.snapshot());
+  run = false;
+  worker.join();
+  return 0;
+}
+
 int cmd_call(int argc, char **argv) {
   if (argc < 5) {
     usage();
@@ -332,6 +444,8 @@ int main(int argc, char **argv) {
     return cmd_actions(argv[2], argv[3]);
   if (cmd == "events" && argc >= 3)
     return cmd_events(atoi(argv[2]), any_player(argc > 3 ? argv[3] : ""));
+  if (cmd == "watch" && argc >= 3)
+    return cmd_watch(atoi(argv[2]));
   if (cmd == "call")
     return cmd_call(argc, argv);
   usage();

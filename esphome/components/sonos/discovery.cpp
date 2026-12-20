@@ -308,6 +308,106 @@ std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) 
   return out;
 }
 
+bool parse_ssdp_notify(const std::string &msg, SsdpNotify &out) {
+  out = SsdpNotify{};
+  if (msg.compare(0, 6, "NOTIFY") != 0)
+    return false;
+  std::string nts;
+  size_t pos = msg.find("\r\n");
+  while (pos != std::string::npos && pos + 2 < msg.size()) {
+    size_t start = pos + 2;
+    size_t end = msg.find("\r\n", start);
+    std::string line = msg.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    pos = end;
+    size_t colon = line.find(':');
+    if (colon == std::string::npos)
+      continue;
+    std::string key = line.substr(0, colon);
+    for (auto &c : key)
+      c = static_cast<char>(toupper(c));
+    std::string val = line.substr(colon + 1);
+    val.erase(0, val.find_first_not_of(' '));
+    if (key == "NTS") {
+      nts = val;
+    } else if (key == "USN") {
+      size_t a = val.find("uuid:");
+      size_t b = val.find("::");
+      if (a != std::string::npos)
+        out.uuid = val.substr(a + 5, b == std::string::npos ? std::string::npos : b - a - 5);
+    } else if (key == "LOCATION") {
+      std::string host, path;
+      uint16_t port;
+      if (parse_url(val, host, port, path))
+        out.ip = host;
+    } else if (key == "X-RINCON-HOUSEHOLD") {
+      out.household = val;
+    }
+  }
+  if (out.uuid.compare(0, 7, "RINCON_") != 0)
+    return false;
+  if (nts == "ssdp:byebye")
+    out.alive = false;
+  else if (nts != "ssdp:alive")
+    return false;
+  return true;
+}
+
+bool SsdpListener::start(std::string *error) {
+  this->stop();
+  int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) {
+    set_error(error, "SSDP listener: socket failed");
+    return false;
+  }
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+  setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(1900);
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+    set_error(error, "SSDP listener: bind to port 1900 failed");
+    ::close(fd);
+    return false;
+  }
+  ip_mreq mreq{};
+  inet_pton(AF_INET, "239.255.255.250", &mreq.imr_multiaddr);
+  mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+  if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
+    set_error(error, "SSDP listener: multicast join failed");
+    ::close(fd);
+    return false;
+  }
+  this->fd_ = fd;
+  return true;
+}
+
+void SsdpListener::stop() {
+  if (this->fd_ >= 0)
+    ::close(this->fd_);
+  this->fd_ = -1;
+}
+
+bool SsdpListener::read_(std::string &msg) {
+  if (this->fd_ < 0)
+    return false;
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(this->fd_, &rfds);
+  timeval tv{0, 0};
+  if (select(this->fd_ + 1, &rfds, nullptr, nullptr, &tv) <= 0)
+    return false;
+  char buf[2048];
+  ssize_t n = recv(this->fd_, buf, sizeof(buf), 0);
+  if (n <= 0)
+    return false;
+  msg.assign(buf, static_cast<size_t>(n));
+  return true;
+}
+
 std::vector<DiscoveredPlayer> discover(int timeout_ms, std::string *error) {
   std::vector<DiscoveredPlayer> out = mdns_discover(timeout_ms, error);
   if (out.empty())
