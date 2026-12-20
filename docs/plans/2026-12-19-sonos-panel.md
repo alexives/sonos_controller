@@ -97,8 +97,7 @@ All configuration lives on one page so it is easy to find.
   screen dim time, time zone.
 - **Updates:** "Update available" with an Install button, an "Automatic
   updates" switch (on by default), and the automatic install time.
-- **Password:** "Change password" (asks for the current one; warns that the
-  label on the back of the display is now out of date).
+- **Password:** "Change password" (asks for the current one).
 - **Firmware:** manual firmware upload.
 - **Logs:** live log view.
 
@@ -107,8 +106,9 @@ All configuration lives on one page so it is easy to find.
 1. At first boot the panel makes a random 12-character password and stores it
    in NVS.
 2. The panel starts the fallback AP with that password. The screen shows the AP
-   name, the password and a WiFi QR code until WiFi setup completes. Write the
-   password on the back of the display.
+   name, the password and a WiFi QR code until WiFi setup completes. A factory
+   reset makes a new password, so it is not written on the panel; the gear's QR
+   code signs in without it.
 3. The phone joins the AP; the captive portal takes the home WiFi credentials.
 4. The same password protects the settings page (a login form; the panel's
    settings QR page also gives a sign-in token, `http://<panel IP>/?token=…`;
