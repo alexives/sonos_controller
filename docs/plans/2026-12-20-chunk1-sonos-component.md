@@ -1,7 +1,8 @@
 # Plan: chunk 1, the `sonos` component
 
-Status: **2026-12-20, steps 1–8 done; step 9 waits for the panel (USB
-download mode).** Overview plan:
+Status: **2026-12-20, steps 1–8 done; step 9 waits for the panel's WiFi
+setup.** The panel runs `sonos-test.yaml` (the base build plus `sonos:`) with
+its C6 on esp-hosted 3.1.0. Overview plan:
 [`2026-12-19-sonos-panel.md`](2026-12-19-sonos-panel.md) (chunk 1).
 
 ## Goal
@@ -91,3 +92,11 @@ UI, the settings page, the password and setup flow, CI.
 5. Not yet in the component: offline marking after 270 s and SSDP `byebye`.
 6. The core namespace is `sonos_core`: a global `sonos` namespace collides with
    `esphome::sonos` in ESPHome's generated `main.cpp`.
+7. Pre-work on this panel (MAC 80:f1:b2:d8:43:ef, P4 rev v3.2): the C6 came
+   with esp-hosted 2.3.2. The 2026.10.2 update build uploaded 3.1.0 but
+   activation failed with `ESP_ERR_NOT_SUPPORTED`; the next P4 reset (which
+   resets the C6) booted 3.1.0. The vendor firmware did not answer esptool;
+   download mode (BOOT held at power-on) was needed once. After an ESPHome
+   build is on, esptool reaches the chip with its normal reset, and
+   `--after watchdog-reset` restarts it (the RTS reset leaves it in the
+   flasher stub).
