@@ -1191,7 +1191,7 @@ void SonosUi::refresh_home_(const State &state) {
 void SonosUi::refresh_alarm_(const State &s) {
   const GroupState *ring = nullptr;
   for (const auto &g : s.groups)
-    if (g.alarm_running && !g.hidden)
+    if (g.alarm_running && !g.snooze_running && !g.hidden)  // snoozed: no overlay
       ring = &g;
   GroupState demo;
   if (ring == nullptr && this->alarm_demo_) {
@@ -1227,7 +1227,10 @@ void SonosUi::refresh_alarm_(const State &s) {
   set_text(this->alarm_time_, hm);
   set_text(this->alarm_ampm_, ampm);
   set_text(this->alarm_room_, !ring->alarm.room_label.empty() ? ring->alarm.room_label : this->group_name_(s, *ring));
-  set_text(this->alarm_sub_, !ring->station.empty() ? ring->station : ring->title);
+  std::string sub = !ring->station.empty() ? ring->station : ring->title;
+  if (sub.rfind("x-rincon-buzzer", 0) == 0)
+    sub = "Sonos chime";
+  set_text(this->alarm_sub_, sub);
   show(this->alarm_, true);
   lv_obj_move_foreground(this->toast_box_);
 }
