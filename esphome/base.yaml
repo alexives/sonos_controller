@@ -32,6 +32,7 @@ captive_portal:
 
 ota:
   - platform: esphome
+    id: ota_main
     on_begin:
       - light.turn_off: {id: backlight, transition_length: 0s}
     on_error:
@@ -42,3 +43,6 @@ safe_mode:
 time:
   - platform: sntp
     id: sntp_time
+    # The default until a time zone is picked on the settings page; fixed
+    # here so a CI build (UTC) matches a local one.
+    timezone: America/Chicago

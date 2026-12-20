@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Install the Sonos panel</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0E1433;color:#fff;font:17px/1.45 Fredoka,system-ui,-apple-system,sans-serif}
+main{max-width:620px;margin:0 auto;padding:32px 20px 48px;display:flex;flex-direction:column;gap:18px}
+h1{margin:0;font-size:32px;font-weight:600}h2{margin:0 0 4px;font-size:21px;font-weight:600}
+.sub{color:#AEB6D9}
+section{background:#1B2350;border-radius:24px;padding:18px 20px}
+ol{margin:6px 0 0;padding-left:22px}li{margin:6px 0}
+.note{color:#AEB6D9;font-size:15px}
+#version{color:#AEB6D9;font-size:15px}
+esp-web-install-button button{height:56px;padding:0 28px;border-radius:28px;border:0;font:inherit;font-size:19px;font-weight:600;color:#2A1400;background:linear-gradient(135deg,#FFD36B,#FF9F6B);cursor:pointer}
+a{color:#7FB2FF}
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>Install the Sonos panel</h1>
+    <div class="sub">For the Guition JC4880P443C 4.3" panel. No Home Assistant needed.</div>
+    <div id="version"></div>
+  </div>
+
+  <section>
+    <h2>1. Connect the panel</h2>
+    <ol>
+      <li>Use Chrome or Edge on a computer. Firefox and Safari cannot reach a USB port from a web page.</li>
+      <li>Connect the panel's USB-C port to the computer with a data cable.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>2. Install</h2>
+    <p style="margin:0 0 14px">Click the button and pick the panel's port. The install takes about two minutes.</p>
+    <esp-web-install-button manifest="manifest.json">
+      <button slot="activate">Install</button>
+      <span slot="unsupported">This browser cannot install. Use Chrome or Edge on a computer.</span>
+      <span slot="not-allowed">This page must open over HTTPS.</span>
+    </esp-web-install-button>
+  </section>
+
+  <section>
+    <h2>3. Set up</h2>
+    <ol>
+      <li>The panel restarts and shows "Set up this panel".</li>
+      <li>Scan the code on the panel with your phone to join the panel's WiFi.</li>
+      <li>Pick your home WiFi and type its password.</li>
+      <li>The panel finds your Sonos speakers by itself.</li>
+    </ol>
+    <p class="note">Write down the panel password from the setup screen, or put it on the back of the panel. You need it to change settings.</p>
+  </section>
+
+  <section>
+    <h2>Updates</h2>
+    <p class="note" style="margin:0">The panel checks for a new version every 6 hours and installs it at night. You can turn this off on the panel's settings page.</p>
+  </section>
+</main>
+<script>
+fetch('manifest.json').then(r => r.json()).then(m => {
+  document.getElementById('version').textContent = 'Version ' + m.version;
+}).catch(() => {});
+</script>
+</body>
+</html>
