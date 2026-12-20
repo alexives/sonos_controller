@@ -11,7 +11,7 @@
 #include "http.h"
 #include "soap.h"
 
-namespace sonos {
+namespace sonos_core {
 
 struct LastChangeValue {
   std::string name;  // "TransportState", "Volume", ...
@@ -67,6 +67,12 @@ class GenaClient {
             const std::function<void(const std::string &ip, Service)> &on_lost = nullptr);
 
   size_t count() const { return this->subs_.size(); }
+  std::vector<std::pair<std::string, Service>> subscriptions() const {
+    std::vector<std::pair<std::string, Service>> out;
+    for (const auto &s : this->subs_)
+      out.emplace_back(s.ip, s.service);
+    return out;
+  }
 
  private:
   struct Sub {
@@ -83,4 +89,4 @@ class GenaClient {
   uint32_t next_path_ = 1;
 };
 
-}  // namespace sonos
+}  // namespace sonos_core

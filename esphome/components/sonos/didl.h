@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace sonos {
+namespace sonos_core {
 
 struct DidlItem {
   std::string id;
@@ -30,4 +30,4 @@ std::vector<DidlItem> parse_didl(const std::string &didl);
 // play the URI directly; everything else goes through the queue.
 bool favorite_plays_direct(const DidlItem &fav);
 
-}  // namespace sonos
+}  // namespace sonos_core

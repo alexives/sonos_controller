@@ -1,6 +1,7 @@
 # Plan: chunk 1, the `sonos` component
 
-Status: **2026-12-20, in progress.** Overview plan:
+Status: **2026-12-20, steps 1–8 done; step 9 waits for the panel (USB
+download mode).** Overview plan:
 [`2026-12-19-sonos-panel.md`](2026-12-19-sonos-panel.md) (chunk 1).
 
 ## Goal
@@ -25,26 +26,20 @@ Alex approves it.
 ```
 esphome/components/sonos/
   __init__.py, sonos_component.{h,cpp}   ESPHome layer (thin)
-  core/                                  plain C++17, no ESPHome types
-    http.{h,cpp}        HTTP/1.1 client and a tiny server, BSD sockets
-    xml.{h,cpp}         small XML scanner, entity decode
-    soap.{h,cpp}        SOAP envelope, reply arguments, UPnP faults
-    discovery.{h,cpp}   mDNS _sonos._tcp query, SSDP M-SEARCH fallback
-    topology.{h,cpp}    ZoneGroupState parse, SoCo visibility rules
-    didl.{h,cpp}        DIDL-Lite parse (favorites, track metadata)
-    services.{h,cpp}    typed calls: AVTransport, RenderingControl,
-                        GroupRenderingControl, ContentDirectory,
-                        AlarmClock, DeviceProperties, ZoneGroupTopology
-    gena.{h,cpp}        SUBSCRIBE / renew / UNSUBSCRIBE, NOTIFY server,
-                        LastChange decode
+  http, xml, soap, discovery, topology,  protocol core: plain C++17, no
+  didl, services, gena (.h/.cpp)         ESPHome types
 tools/sonosctl/
   Makefile, main.cpp     Mac test program
 tests/
-  replies/              recorded speaker replies (from read calls)
-  test_core.cpp         parser tests on the recorded replies
+  replies/              recorded speaker replies (not committed: household
+                        IDs, MACs, stream URLs with location)
+  test_core.cpp         parser tests (inline samples + recorded replies)
 ```
 
-BSD sockets work on macOS and on ESP-IDF (lwIP), so `core/` builds unchanged
+The core files sit next to the ESPHome layer, not in a subfolder: ESPHome
+copies only the top-level files of an external component.
+
+BSD sockets work on macOS and on ESP-IDF (lwIP), so the core builds unchanged
 on both. The Mac build uses Apple clang and make; no other tools.
 
 ## Steps
@@ -70,3 +65,29 @@ on both. The Mac build uses Apple clang and make; no other tools.
 ## Not in this chunk
 
 UI, the settings page, the password and setup flow, CI.
+
+## Results (2026-12-20)
+
+- `sonosctl discover`: 11 players by mDNS and by SSDP, about 2 s each.
+- `sonosctl rooms`: 8 groups, 8 visible rooms; the Arc's two surrounds and the
+  Sub are hidden as satellites.
+- `sonosctl state`, `favorites` (25), `alarms` (3), `actions`: all work.
+- `sonosctl events 20`: 18 subscriptions, 18 initial NOTIFY messages, all
+  decoded.
+- `make test`: 73 checks pass (inline samples and 6 recorded replies).
+- `esphome compile sonos-test.yaml`: builds.
+
+## Findings for later chunks
+
+1. Room names can start with an emoji ("🍳 Kitchen"). Fredoka has no emoji,
+   so the UI needs an emoji fallback font, or must strip them.
+2. `ZoneGroupTopology` events carry `AlarmRunSequence`; it may show when an
+   alarm starts, as a hint for running-alarm detection (risk 2).
+3. Most favorites are "shortcut" items with no `<res>`; their queue URI is
+   built from the resMD container ID (`x-rincon-cpcontainer:<id>`). Not yet
+   played on a speaker (needs Alex's approval).
+4. A TV source (`x-sonos-htastream`) reports `NOT_IMPLEMENTED` position and an
+   empty title; the UI should show "TV".
+5. Not yet in the component: offline marking after 270 s and SSDP `byebye`.
+6. The core namespace is `sonos_core`: a global `sonos` namespace collides with
+   `esphome::sonos` in ESPHome's generated `main.cpp`.

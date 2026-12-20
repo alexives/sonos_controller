@@ -2,7 +2,7 @@
 
 #include <cstdlib>
 
-namespace sonos {
+namespace sonos_core {
 
 namespace {
 
@@ -312,4 +312,4 @@ std::vector<XmlElement> xml_children(std::string_view doc) {
   return out;
 }
 
-}  // namespace sonos
+}  // namespace sonos_core

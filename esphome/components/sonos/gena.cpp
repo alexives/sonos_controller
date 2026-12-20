@@ -5,7 +5,7 @@
 
 #include "xml.h"
 
-namespace sonos {
+namespace sonos_core {
 
 namespace {
 
@@ -164,4 +164,4 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
   }
 }
 
-}  // namespace sonos
+}  // namespace sonos_core
