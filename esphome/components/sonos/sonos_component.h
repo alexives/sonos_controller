@@ -35,8 +35,14 @@ class SonosComponent : public Component {
   void set_offline_after(uint32_t ms) { this->config_.offline_after_ms = ms; }
   void set_task_stack_size(uint32_t size) { this->task_stack_size_ = size; }
 
-  ::sonos_core::Controller &controller() { return *this->controller_; }
-  ::sonos_core::State snapshot() { return this->controller_->snapshot(); }
+  // Made on first use; ESPHome runs every setter before any setup(), so
+  // other components may call this from their setup().
+  ::sonos_core::Controller &controller() {
+    if (this->controller_ == nullptr)
+      this->controller_ = new ::sonos_core::Controller(this->config_);
+    return *this->controller_;
+  }
+  ::sonos_core::State snapshot() { return this->controller().snapshot(); }
 
   // Called on the main loop, once per change. `id` is the coordinator,
   // room uuid or household (see Change); `text` is set for COMMAND_FAILED.

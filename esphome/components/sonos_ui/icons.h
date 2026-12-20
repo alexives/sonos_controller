@@ -1,0 +1,27 @@
+// Material Design Icons code points (@mdi/font 7.4.47), as UTF-8. The icon
+// fonts in esphome/ui.yaml hold exactly these glyphs.
+#pragma once
+
+#define ICON_COG "\U000F0493"
+#define ICON_PLAY "\U000F040A"
+#define ICON_PAUSE "\U000F03E4"
+#define ICON_PREV "\U000F04AE"
+#define ICON_NEXT "\U000F04AD"
+#define ICON_SHUFFLE "\U000F049F"
+#define ICON_REPEAT "\U000F0456"
+#define ICON_REPEAT_ONE "\U000F0458"
+#define ICON_CROSSFADE "\U000F095B"
+#define ICON_VOLUME "\U000F057E"
+#define ICON_BACK "\U000F0141"
+#define ICON_STAR "\U000F04D2"
+#define ICON_PLUS "\U000F0415"
+#define ICON_GRID "\U000F11D9"
+#define ICON_MUSIC "\U000F0387"
+#define ICON_MUSIC_OFF "\U000F038A"
+#define ICON_WIFI_OFF "\U000F05AA"
+#define ICON_TV "\U000F0502"
+#define ICON_LINE_IN "\U000F0025"
+#define ICON_ART_FAIL "\U000F11D1"
+#define ICON_ALARM "\U000F0020"
+#define ICON_SPEAKER "\U000F04C3"
+#define ICON_CHECK "\U000F012C"

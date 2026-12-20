@@ -1,0 +1,48 @@
+# Shared base for the panel builds: board, WiFi through the captive portal,
+# network flash, web log, time. sonos-panel.yaml adds Sonos and the UI;
+# sonos-test.yaml adds Sonos with a log-only screen.
+
+substitutions:
+  name: sonos-panel
+  friendly_name: Sonos Panel
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: false
+  project:
+    name: alexives.sonos-panel
+    version: "0.0.1-dev"
+  # Backlight off before a restart, so the panel does not show the DSI signal
+  # going away.
+  on_shutdown:
+    - output.turn_off: backlight_pwm
+
+packages:
+  board: !include board/jc4880p443c.yaml
+
+logger:
+  level: DEBUG
+
+wifi:
+  ap:
+    ssid: "Sonos Panel Setup"
+
+captive_portal:
+
+ota:
+  - platform: esphome
+    on_begin:
+      - light.turn_off: {id: backlight, transition_length: 0s}
+    on_error:
+      - light.turn_on: backlight
+
+safe_mode:
+
+web_server:
+  port: 80
+  version: 3
+
+time:
+  - platform: sntp
+    id: sntp_time
