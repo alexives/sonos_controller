@@ -13,9 +13,7 @@ static const char *const TAG = "sonos";
 namespace core = ::sonos_core;
 
 void SonosComponent::setup() {
-  // Constructed here, after the setters ran.
-  this->controller_ = new core::Controller(this->config_);
-  this->controller_->set_log([](core::LogLevel level, const char *msg) {
+  this->controller().set_log([](core::LogLevel level, const char *msg) {
     switch (level) {
       case core::LogLevel::ERROR:
         ESP_LOGE(TAG, "%s", msg);

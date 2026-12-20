@@ -1,81 +1,32 @@
-# Base build for the Sonos panel: board, WiFi through the captive portal,
-# network flash, web log. No Sonos code yet.
-#
-# Development only: the fallback AP is open and network flash has no
-# password. The release build gets the per-panel password (plan section 7).
-
+# The Sonos panel, development build: base, the sonos component, panel
+# settings, the UI, and two development tools (GET /screenshot and GET /ui).
+# The release build (release.yaml) leaves the tools out.
 substitutions:
-  name: sonos-panel
-  friendly_name: Sonos Panel
-
-esphome:
-  name: ${name}
-  friendly_name: ${friendly_name}
-  name_add_mac_suffix: false
-  project:
-    name: alexives.sonos-panel
-    version: "0.0.1-dev"
-  # Backlight off before a restart, so the panel does not show the DSI signal
-  # going away.
-  on_shutdown:
-    - output.turn_off: backlight_pwm
+  version: "0.1.0-dev"
 
 packages:
-  board: !include board/jc4880p443c.yaml
+  base: !include base.yaml
+  ui: !include ui.yaml
 
-logger:
-  level: DEBUG
+esphome:
+  project:
+    version: ${version}
 
-wifi:
-  ap:
-    ssid: "Sonos Panel Setup"
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [sonos, sonos_ui, panel_settings, lvgl_screenshot]
 
-captive_portal:
+sonos:
+  id: sonos_ctl
 
-ota:
-  - platform: esphome
-    on_begin:
-      - light.turn_off: {id: backlight, transition_length: 0s}
-    on_error:
-      - light.turn_on: backlight
+panel_settings:
+  id: settings
 
-safe_mode:
+sonos_ui:
+  debug_web: true
 
-web_server:
-  port: 80
-  version: 3
-
-time:
-  - platform: sntp
-    id: sntp_time
-
-text_sensor:
-  - platform: wifi_info
-    ip_address:
-      id: ip_address
-      on_value:
-        - lvgl.label.update:
-            id: status_label
-            text: !lambda 'return "Sonos panel base build\nIP: " + x;'
-
-font:
-  - {id: f20, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}}
-
-lvgl:
-  displays: [main_display]
-  touchscreens: [main_touch]
-  buffer_size: 25%
-  style_definitions:
-    - id: page_style
-      bg_color: 0x0E1433
-  pages:
-    - id: page_main
-      styles: page_style
-      widgets:
-        - label:
-            id: status_label
-            align: CENTER
-            text_align: CENTER
-            text_font: f20
-            text_color: 0xFFFFFF
-            text: "Sonos panel base build\nJoin WiFi \"Sonos Panel Setup\""
+# GET /screenshot?page=1..5 (or ?top for the overlay layer): a BMP of a page.
+lvgl_screenshot:
+  pages: [page_home, page_groups, page_favorites, page_settings, page_setup]
