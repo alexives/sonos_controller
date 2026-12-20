@@ -604,8 +604,16 @@ void Controller::read_group_(const std::string &coord, const std::string &ip) {
       this->note_(Change::GROUP, coord);
     }
   }
-  if (ra_ok)
-    this->set_alarm_running_(coord, ip, ra.running, false);
+  if (ra_ok) {
+    // A poll does not tell a snooze apart: keep what events said.
+    bool snooze = false;
+    {
+      std::lock_guard<std::mutex> g(this->lock_);
+      const GroupState *gs = this->state_.group(coord);
+      snooze = ra.running && gs != nullptr && gs->snooze_running;
+    }
+    this->set_alarm_running_(coord, ip, ra.running, snooze);
+  }
 }
 
 void Controller::derive_group_(GroupState &g, const GroupRaw &raw) {
@@ -697,9 +705,17 @@ void Controller::set_alarm_running_(const std::string &coord, const std::string 
   for (auto &gs : this->state_.groups) {
     if (gs.coordinator != coord)
       continue;
+    // A snooze sends SnoozeRunning 1 and leaves AlarmRunning at 1 until
+    // the alarm is stopped (seen 2026-12-20).
+    bool snooze_changed = gs.snooze_running != snooze;
     gs.snooze_running = snooze;
-    if (running == was)
+    if (running == was) {
+      if (snooze_changed) {
+        this->note_(Change::GROUP, coord);
+        this->log_(LogLevel::INFO, "Alarm on %s %s", coord.c_str(), snooze ? "snoozed" : "rings again");
+      }
       return;
+    }
     gs.alarm_running = running;
     if (running) {
       auto al = this->alarms_.find(gs.household_id);
@@ -797,15 +813,21 @@ void Controller::handle_event_(const GenaEvent &ev) {
       DidlItem source = first_didl(ev.change("AVTransportURIMetaData"));
       if (source.title.empty())
         source = first_didl(ev.change("EnqueuedTransportURIMetaData"));
-      bool has_alarm = false, alarm = false, snooze = false;
+      // LastChange holds only what changed: AlarmRunning and SnoozeRunning
+      // come in separate events as often as together.
+      bool has_alarm = false, alarm = false, has_snooze = false, snooze = false;
       for (const auto &c : ev.last_change) {
         if (c.name == "AlarmRunning") {
           has_alarm = true;
           alarm = c.val == "1";
         } else if (c.name == "SnoozeRunning") {
+          has_snooze = true;
           snooze = c.val == "1";
         }
       }
+      if (has_alarm || has_snooze)
+        this->log_(LogLevel::DEBUG, "Alarm event %s: AlarmRunning %s, SnoozeRunning %s", ev.ip.c_str(),
+                   has_alarm ? (alarm ? "1" : "0") : "-", has_snooze ? (snooze ? "1" : "0") : "-");
       {
         std::lock_guard<std::mutex> g(this->lock_);
         GroupRaw &raw = this->raw_[coord];
@@ -842,8 +864,17 @@ void Controller::handle_event_(const GenaEvent &ev) {
                      source_name(gs.source), gs.title.c_str(), gs.artist.empty() ? "" : " - ", gs.artist.c_str());
         }
       }
-      if (has_alarm)
-        this->set_alarm_running_(coord, ev.ip, alarm, snooze);
+      if (has_alarm || has_snooze) {
+        bool cur_alarm = false, cur_snooze = false;
+        {
+          std::lock_guard<std::mutex> g(this->lock_);
+          if (const GroupState *gs = this->state_.group(coord)) {
+            cur_alarm = gs->alarm_running;
+            cur_snooze = gs->snooze_running;
+          }
+        }
+        this->set_alarm_running_(coord, ev.ip, has_alarm ? alarm : cur_alarm, has_snooze ? snooze : cur_snooze);
+      }
       break;
     }
     case Service::GROUP_RENDERING_CONTROL: {

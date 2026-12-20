@@ -34,6 +34,8 @@ void usage() {
           "  actions <ip> <Service>     actions the speaker's SCPD lists\n"
           "  events <seconds> [ip]      subscribe and print decoded events\n"
           "  watch <seconds>            run the controller; print changes and the UI state\n"
+          "  alarmtest <room>                    CHANGES SPEAKERS: a temporary alarm, snoozed,\n"
+          "                                      stopped and deleted; the room is restored\n"
           "  cmdtest <queue room> <room> <room2>   CHANGES SPEAKERS: runs every UI command\n"
           "                             once and restores the previous state\n"
           "  call <ip> <Service> <Action> [Name=Value...]   raw SOAP call\n"
@@ -666,6 +668,131 @@ int cmd_cmdtest(const std::string &qlabel, const std::string &alabel, const std:
   return g_cmd_fail == 0 ? 0 : 1;
 }
 
+// ---- alarmtest: SnoozeAlarm and the alarm Stop, with a temporary alarm ----
+//
+// Makes a one-time alarm about 70 s ahead in <room> (volume 5, the Sonos
+// chime), waits for the controller to see it start, snoozes it through the
+// controller, stops it, deletes the alarm and restores the room.
+
+int cmd_alarmtest(const std::string &label) {
+  ControllerConfig cfg;
+  cfg.event_port = 0;
+  Controller ctl(cfg);
+  ctl.set_log([](LogLevel l, const char *msg) {
+    if (l <= LogLevel::WARN || strstr(msg, "Alarm event") != nullptr || strstr(msg, "Snooze") != nullptr)
+      printf("  [log] %s\n", msg);
+  });
+  std::atomic<bool> run{true};
+  std::thread worker([&] {
+    ctl.start();
+    while (run)
+      ctl.step();
+    ctl.stop();
+  });
+  auto finish = [&](int code) {
+    run = false;
+    worker.join();
+    printf("%d passed, %d failed\n", g_cmd_pass, g_cmd_fail);
+    return code;
+  };
+  if (!wait_for(ctl, [](const State &s) { return !s.groups.empty() && s.version > 0; }, 20000)) {
+    printf("no state\n");
+    return finish(1);
+  }
+  State s0 = ctl.snapshot();
+  const RoomState *room = by_label(s0, label);
+  if (room == nullptr || !room->is_coordinator || s0.group(room->uuid)->members.size() != 1) {
+    printf("%s must be a room on its own\n", label.c_str());
+    return finish(1);
+  }
+  const std::string uuid = room->uuid, ip = room->ip;
+  Saved saved = save_room(*room);
+  SoapResult pos0 = soap_call(ip, Service::AV_TRANSPORT, "GetPositionInfo", {{"InstanceID", "0"}});
+  const std::string track = pos0.get("Track"), rel = pos0.get("RelTime");
+  printf("saved %s: state %s vol %d mode %s track %s at %s\n", label.c_str(), saved.state.c_str(), saved.volume,
+         saved.mode.c_str(), track.c_str(), rel.c_str());
+
+  SoapResult now = soap_call(ip, Service::ALARM_CLOCK, "GetTimeNow", {});
+  std::string local = now.get("CurrentLocalTime");  // "2026-12-20 15:02:33"
+  int h = 0, m = 0, sec = 0;
+  if (sscanf(local.c_str() + (local.size() > 10 ? 11 : 0), "%d:%d:%d", &h, &m, &sec) != 3) {
+    printf("no speaker time: %s\n", local.c_str());
+    return finish(1);
+  }
+  int t = (h * 3600 + m * 60 + sec + 70) % 86400;
+  char start[16];
+  snprintf(start, sizeof start, "%02d:%02d:%02d", t / 3600, t / 60 % 60, t % 60);
+  SoapResult made = soap_call(ip, Service::ALARM_CLOCK, "CreateAlarm",
+                              {{"StartLocalTime", start}, {"Duration", "00:05:00"}, {"Recurrence", "ONCE"},
+                               {"Enabled", "1"}, {"RoomUUID", uuid}, {"ProgramURI", "x-rincon-buzzer:0"},
+                               {"ProgramMetaData", ""}, {"PlayMode", "NORMAL"}, {"Volume", "5"},
+                               {"IncludeLinkedZones", "0"}});
+  std::string id = made.get("AssignedID");
+  expect(made.ok && !id.empty(), "CreateAlarm (temporary, volume 5)");
+  if (id.empty())
+    return finish(1);
+  printf("alarm #%s at %s (speaker time %s)\n", id.c_str(), start, local.c_str());
+
+  auto grp = [&](const State &s) { return s.group(uuid); };
+  bool rang = wait_for(ctl, [&](const State &s) { auto *g = grp(s); return g && g->alarm_running; }, 150000);
+  expect(rang, "alarm_running seen by the controller");
+  if (rang) {
+    State s = ctl.snapshot();
+    expect(grp(s)->alarm.id == id, "alarm info names the temporary alarm");
+    printf("ALARM UP\n");
+    fflush(stdout);
+    std::this_thread::sleep_for(std::chrono::seconds(25));  // time for a panel screenshot
+    ctl.snooze_alarm(uuid, 9);
+    // The speaker keeps AlarmRunning at 1 while snoozed.
+    expect(wait_for(ctl, [&](const State &s) { auto *g = grp(s); return g && g->snooze_running; }, 15000),
+           "SnoozeAlarm: snooze_running");
+    printf("SNOOZED\n");
+    fflush(stdout);
+    std::this_thread::sleep_for(std::chrono::seconds(15));  // time for the panel to close its overlay
+    ctl.stop_alarm(uuid);
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+  }
+  SoapResult gone = soap_call(ip, Service::ALARM_CLOCK, "DestroyAlarm", {{"ID", id}});
+  expect(gone.ok, "DestroyAlarm (the temporary alarm)");
+  expect(wait_for(ctl, [&](const State &s) { auto *g = grp(s); return g && !g->alarm_running && !g->snooze_running; }, 15000),
+         "no alarm or snooze left");
+
+  run = false;
+  worker.join();
+  stop(ip, nullptr);
+  if (!saved.uri.empty())
+    soap_call(ip, Service::AV_TRANSPORT, "SetAVTransportURI",
+              {{"InstanceID", "0"}, {"CurrentURI", saved.uri}, {"CurrentURIMetaData", saved.meta}});
+  if (!saved.mode.empty())
+    set_play_mode(ip, saved.mode, nullptr);
+  set_crossfade_mode(ip, saved.crossfade, nullptr);
+  if (saved.volume >= 0)
+    set_volume(ip, saved.volume, nullptr);
+  if (saved.uri.rfind("x-rincon-queue:", 0) == 0 && !track.empty() && track != "0") {
+    soap_call(ip, Service::AV_TRANSPORT, "Seek", {{"InstanceID", "0"}, {"Unit", "TRACK_NR"}, {"Target", track}});
+    if (!rel.empty() && rel != "NOT_IMPLEMENTED")
+      soap_call(ip, Service::AV_TRANSPORT, "Seek", {{"InstanceID", "0"}, {"Unit", "REL_TIME"}, {"Target", rel}});
+  }
+  if (saved.state == "PLAYING")
+    soap_call(ip, Service::AV_TRANSPORT, "Play", {{"InstanceID", "0"}, {"Speed", "1"}});
+  std::this_thread::sleep_for(std::chrono::seconds(3));
+  RoomState r;
+  r.uuid = uuid;
+  r.ip = ip;
+  Saved after = save_room(r);
+  SoapResult pos1 = soap_call(ip, Service::AV_TRANSPORT, "GetPositionInfo", {{"InstanceID", "0"}});
+  printf("    %s: state %s vol %d mode %s track %s at %s\n", ip.c_str(), after.state.c_str(), after.volume,
+         after.mode.c_str(), pos1.get("Track").c_str(), pos1.get("RelTime").c_str());
+  expect(pos1.get("Track") == track, "same queue track");
+  expect(after.volume == saved.volume && after.mode == saved.mode && after.crossfade == saved.crossfade &&
+             (saved.uri.empty() || after.uri == saved.uri) && after.state == saved.state,
+         "restored state, volume, play mode, crossfade and source");
+  SoapResult list = soap_call(ip, Service::ALARM_CLOCK, "ListAlarms", {});
+  expect(list.get("CurrentAlarmList").find("ID=\"" + id + "\"") == std::string::npos, "alarm list no longer has it");
+  printf("%d passed, %d failed\n", g_cmd_pass, g_cmd_fail);
+  return g_cmd_fail == 0 ? 0 : 1;
+}
+
 int cmd_call(int argc, char **argv) {
   if (argc < 5) {
     usage();
@@ -717,6 +844,8 @@ int main(int argc, char **argv) {
     return cmd_events(atoi(argv[2]), any_player(argc > 3 ? argv[3] : ""));
   if (cmd == "cmdtest" && argc >= 5)
     return cmd_cmdtest(argv[2], argv[3], argv[4]);
+  if (cmd == "alarmtest" && argc >= 3)
+    return cmd_alarmtest(argv[2]);
   if (cmd == "watch" && argc >= 3)
     return cmd_watch(atoi(argv[2]));
   if (cmd == "call")
