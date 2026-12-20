@@ -1,0 +1,4 @@
+[tools]
+# Same version as ~/repos/hass_config. The C6 update uses 2026.10.2 by path
+# (esp-hosted 2.12.13, which an old C6 answers).
+"pipx:esphome" = "2026.12.1"
