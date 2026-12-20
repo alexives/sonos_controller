@@ -1,6 +1,6 @@
 # Plan: chunk 1, the `sonos` component
 
-Status: **2026-12-20, steps 1–12 done.** Steps 1–9 built the protocol core
+Status: **2026-12-20, steps 1–12 done; every UI command tested on the speakers except SnoozeAlarm.** Steps 1–9 built the protocol core
 and the test build; steps 10–12 add the UI API that
 [`../handover/2026-12-20-ui-backend-requirements.md`](../handover/2026-12-20-ui-backend-requirements.md)
 asks for. The API for chunk 3 is in
@@ -112,6 +112,15 @@ UI, the settings page, the password and setup flow, CI.
   alarm_started=0 alarm_ended=0 command_failed=0; 8 rooms (1 fixed), 8
   groups, 18 favorites, 27 subscriptions`, and no warnings. The alarm
   triggers wait for a real alarm (alarm #1398 runs daily at 08:00).
+- Commands (`sonosctl cmdtest Turntable "Guest Room" Bathroom`, run under the
+  2026-12-20 implementation goal): 30 of 30 checks pass. SetVolume (coalesced),
+  the fixed-volume refusal, Join, SetGroupVolume with SnapshotGroupVolume,
+  Group all (hidden rooms stay out), the coordinator refusal, Remove, a
+  direct favorite (MPR News), Stop, a queue favorite on the Port, Next,
+  Previous, Pause, Play, SetPlayMode, SetCrossfadeMode. Afterwards each room
+  has its saved transport state, volume, play mode, crossfade and source
+  again; the Port, which had no source and an empty queue, keeps an empty
+  queue. SnoozeAlarm needs a running alarm and is not tested.
 - `make test`: 145 checks pass (inline samples and 6 recorded replies;
   18 playable and 7 shortcut favorites).
 
@@ -147,3 +156,10 @@ UI, the settings page, the password and setup flow, CI.
    location query) as its title; the controller shows the station then.
 9. The Browse `UpdateID` ("8") and the event's `FavoritesUpdateID`
    ("RINCON_...,1175") have different forms; compare event values only.
+10. Group volume is not an exact ratio. From a snapshot of 6 and 12, group
+    volume 30 gave 28 and 32, and 3 gave 2 and 4; a return to 9 gave 6 and 12
+    exactly. This is the Sonos rule (the app uses the same calls). Right after
+    a join, `GetGroupVolume` counts the coordinator only for a few seconds; a
+    snapshot taken then holds one room.
+11. A queue on its first track has no `Previous` in `CurrentTransportActions`;
+    the second track has it.

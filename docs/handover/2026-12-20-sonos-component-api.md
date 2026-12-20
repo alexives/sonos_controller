@@ -82,7 +82,7 @@ Changes of the same kind and id coalesce between two main loop passes.
 | `online` | False after `offline_after` with no activity (events, replies, SSDP alive), or at once on SSDP `byebye`. A room idle for 2 minutes gets a `GetVolume` to check. |
 | `hidden` | Set by the settings page. A hidden room is in no list. |
 | `volume` (0–100, -1 unknown), `mute` | RenderingControl, by event. |
-| `fixed_volume` | `GetOutputFixed` = 1 (the Port "Turntable"). Show "Fixed volume" in place of the slider. |
+| `fixed_volume` | `GetOutputFixed` = 1 (the Port "Turntable"). Hide the slider, with no label. |
 | `volume_available` | False when `GetVolume` failed: hide the slider (probe rule). |
 
 ### 3.2 `GroupState`
@@ -97,7 +97,7 @@ Changes of the same kind and id coalesce between two main loop passes.
 | `source` | `Source::NONE`, `QUEUE`, `STREAM` (radio and other streams), `LINE_IN`, `TV`. From the AVTransportURI. `source_name()` gives text. |
 | `title`, `artist`, `album`, `station` | Radio: `title` is the song from `streamContent` if the station sends one, else the station name. |
 | `art_url` | Absolute URL. Track art from the speaker is `http://<speaker>:1400/getaa?...`; radio art can be external `https://`. "" if none. |
-| `actions` | `TransportActions`: `play`, `pause`, `stop`, `next`, `previous`, `seek`. From `CurrentTransportActions`. Measured: radio has `play` and `stop`, TV has only `play`, a queue has all six. Hide buttons that are false. |
+| `actions` | `TransportActions`: `play`, `pause`, `stop`, `next`, `previous`, `seek`. From `CurrentTransportActions`. Measured: radio has `play` and `stop`, TV has only `play`, a queue has all six except `previous` on its first track. Hide buttons that are false. |
 | `shuffle`, `repeat` (`Repeat::OFF`, `ALL`, `ONE`), `crossfade` | Current values. |
 | `play_modes` | `PlayModeSupport`: `shuffle`, `repeat`, `repeat_one`, `crossfade`. Which controls apply now. From the speaker's `CurrentValidPlayModes` event; if the group is polled, from the source (queue: all, else none). Hide controls that are false. |
 | `group_volume` (0–100), `group_mute` | GroupRenderingControl. |
@@ -158,8 +158,10 @@ settings page (chunk 4) stores them and sets them at boot; the component
 does not store them. The "return to the default room after 60 s" timer is
 UI-side.
 
-**Status:** no command has run against a speaker yet. Each one waits for
-Alex's approval to test (requirements section 7).
+**Status:** every command above has run against the real speakers
+(`sonosctl cmdtest`, 30 checks) except `snooze_alarm`, which needs a running
+alarm. Group volume follows the Sonos rule, not an exact ratio; a return to
+the start value gives the start member volumes again.
 
 ## 5. What the UI does itself
 
@@ -167,7 +169,7 @@ Alex's approval to test (requirements section 7).
 2. Use `label` and `display_name`, not `name`, with the Fredoka font.
 3. Hide transport buttons and play mode controls that do not apply
    (`actions`, `play_modes`).
-4. Show "Fixed volume" for `fixed_volume`; hide the slider when
+4. Hide the slider, with no label, for `fixed_volume`; also hide it when
    `volume_available` is false.
 5. Keep the slider value it drags; the event from the speaker confirms it.
 6. Fetch and decode art. `/getaa` art is JPEG over HTTP from the speaker;
