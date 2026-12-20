@@ -52,6 +52,9 @@ class GenaClient {
   bool start(uint16_t port = 0);
   void stop();  // unsubscribes everything, closes the server
   uint16_t port() const { return this->server_.port(); }
+  // The address the speakers send NOTIFY messages to. Empty: found per
+  // speaker with local_ip_for().
+  void set_callback_host(const std::string &ip) { this->callback_host_ = ip; }
 
   // Subscribes; returns false and fills `error` on failure.
   bool subscribe(const std::string &ip, Service service, std::string *error = nullptr,
@@ -85,6 +88,7 @@ class GenaClient {
   bool renew_(Sub &sub);
 
   HttpServer server_;
+  std::string callback_host_;
   std::vector<Sub> subs_;
   uint32_t next_path_ = 1;
 };
