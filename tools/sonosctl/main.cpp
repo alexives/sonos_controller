@@ -34,6 +34,8 @@ void usage() {
           "  actions <ip> <Service>     actions the speaker's SCPD lists\n"
           "  events <seconds> [ip]      subscribe and print decoded events\n"
           "  watch <seconds>            run the controller; print changes and the UI state\n"
+          "  cmdtest <queue room> <room> <room2>   CHANGES SPEAKERS: runs every UI command\n"
+          "                             once and restores the previous state\n"
           "  call <ip> <Service> <Action> [Name=Value...]   raw SOAP call\n"
           "With no ip, the first player that mDNS finds is used.\n");
 }
@@ -395,6 +397,275 @@ int cmd_watch(int seconds) {
   return 0;
 }
 
+// ---- cmdtest: every UI command once, against real speakers ----
+
+struct Saved {
+  std::string uuid, ip, uri, meta, mode;
+  int volume = -1;
+  bool crossfade = false;
+  std::string state;
+};
+
+Saved save_room(const RoomState &r) {
+  Saved s;
+  s.uuid = r.uuid;
+  s.ip = r.ip;
+  MediaInfo mi;
+  TransportInfo ti;
+  get_volume(r.ip, s.volume, nullptr);
+  get_play_mode(r.ip, s.mode, nullptr);
+  get_crossfade_mode(r.ip, s.crossfade, nullptr);
+  get_transport_info(r.ip, ti, nullptr);
+  s.state = ti.state;
+  SoapResult m = soap_call(r.ip, Service::AV_TRANSPORT, "GetMediaInfo", {{"InstanceID", "0"}});
+  s.uri = m.get("CurrentURI");
+  s.meta = m.get("CurrentURIMetaData");
+  return s;
+}
+
+int g_cmd_fail = 0, g_cmd_pass = 0;
+
+void expect(bool ok, const char *what) {
+  printf("  %s  %s\n", ok ? "PASS" : "FAIL", what);
+  fflush(stdout);
+  (ok ? g_cmd_pass : g_cmd_fail)++;
+}
+
+template<typename F> bool wait_for(Controller &ctl, F pred, int ms = 8000) {
+  auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (std::chrono::steady_clock::now() < end) {
+    State s = ctl.snapshot();
+    if (pred(s))
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  }
+  return false;
+}
+
+const RoomState *by_label(const State &s, const std::string &label) {
+  for (const auto &r : s.rooms)
+    if (r.label == label || r.name == label)
+      return &r;
+  return nullptr;
+}
+
+int cmd_cmdtest(const std::string &qlabel, const std::string &alabel, const std::string &blabel) {
+  ControllerConfig cfg;
+  cfg.event_port = 0;
+  Controller ctl(cfg);
+  ctl.set_log([](LogLevel l, const char *msg) {
+    if (l <= LogLevel::WARN)
+      printf("  [log] %s\n", msg);
+  });
+  std::atomic<bool> run{true};
+  std::thread worker([&] {
+    ctl.start();
+    while (run)
+      ctl.step();
+    ctl.stop();
+  });
+  std::vector<std::string> failures;
+  if (!wait_for(ctl, [](const State &s) { return !s.favorites.empty() && !s.groups.empty(); }, 20000)) {
+    printf("no state\n");
+    run = false;
+    worker.join();
+    return 1;
+  }
+  State s0 = ctl.snapshot();
+  const RoomState *q = by_label(s0, qlabel), *a = by_label(s0, alabel), *b = by_label(s0, blabel);
+  if (!q || !a || !b || s0.group_of_room(q->uuid)->members.size() != 1 ||
+      s0.group_of_room(a->uuid)->members.size() != 1 || s0.group_of_room(b->uuid)->members.size() != 1) {
+    printf("each room must exist and be a group of its own\n");
+    run = false;
+    worker.join();
+    return 2;
+  }
+  std::string Q = q->uuid, A = a->uuid, B = b->uuid;
+  Saved sq = save_room(*q), sa = save_room(*a), sb = save_room(*b);
+  printf("saved: %s %s vol %d | %s %s vol %d | %s %s vol %d\n", q->label.c_str(), sq.state.c_str(), sq.volume,
+         a->label.c_str(), sa.state.c_str(), sa.volume, b->label.c_str(), sb.state.c_str(), sb.volume);
+  auto grp = [](const State &s, const std::string &c) { return s.group(c); };
+
+  // 1. Room volume (coalesced: three values, the last one wins).
+  printf("room volume on %s\n", a->label.c_str());
+  ctl.set_room_volume(A, 9);
+  ctl.set_room_volume(A, 7);
+  ctl.set_room_volume(A, 6);
+  expect(wait_for(ctl, [&](const State &s) { return s.room(A)->volume == 6; }), "SetVolume: room volume 6 by event");
+  ctl.set_room_volume(Q, 10);
+  expect(wait_for(ctl, [&](const State &s) {
+           for (const auto &c : ctl.take_changes())
+             if (c.kind == Change::COMMAND_FAILED && c.id == Q)
+               return true;
+           return false;
+         }, 2000),
+         "SetVolume refused for the fixed-volume room");
+
+  // 2. Join, group volume with ratio, Group all, Remove.
+  printf("grouping\n");
+  ctl.set_room_volume(B, 12);
+  wait_for(ctl, [&](const State &s) { return s.room(B)->volume == 12; });
+  ctl.join(B, A);
+  expect(wait_for(ctl, [&](const State &s) { auto *g = grp(s, A); return g && g->members.size() == 2; }, 10000),
+         "Join: B in A's group, 'A + 1'");
+  expect(wait_for(ctl, [&](const State &s) { return s.group(B) == nullptr; }), "Join: B's old group is gone");
+  // Right after a join the group volume still counts the coordinator only;
+  // a snapshot taken then holds one room. Wait for the 6/12 average.
+  expect(wait_for(ctl, [&](const State &s) { return grp(s, A)->group_volume == 9; }, 10000),
+         "group volume is the member average (9) after the join");
+  ctl.begin_group_volume(A);
+  ctl.set_group_volume(A, 14);
+  ctl.set_group_volume(A, 16);
+  ctl.set_group_volume(A, 18);  // coalesced: 18 wins
+  expect(wait_for(ctl, [&](const State &s) { return grp(s, A)->group_volume == 18; }), "SetGroupVolume: 18");
+  wait_for(ctl, [&](const State &s) { return s.room(A)->volume > 6 && s.room(B)->volume > 12; }, 4000);
+  {
+    State s = ctl.snapshot();
+    int va = s.room(A)->volume, vb = s.room(B)->volume;
+    printf("    members now %d and %d\n", va, vb);
+    expect(va > 6 && vb > 12 && vb > va, "both members rise and keep their order");
+  }
+  ctl.set_group_volume(A, 9);
+  expect(wait_for(ctl, [&](const State &s) { return s.room(A)->volume == 6 && s.room(B)->volume == 12; }),
+         "SetGroupVolume back to 9: members back to 6 and 12");
+  // Group all with every other room hidden: only Q joins.
+  for (const auto &r : s0.rooms)
+    if (r.uuid != Q && r.uuid != A && r.uuid != B)
+      ctl.set_room_hidden(r.uuid, true);
+  ctl.group_all(A);
+  expect(wait_for(ctl, [&](const State &s) { auto *g = grp(s, A); return g && g->members.size() == 3; }, 10000),
+         "Group all: the fixed-volume room joins; hidden rooms do not");
+  ctl.begin_group_volume(A);
+  ctl.set_group_volume(A, 12);
+  wait_for(ctl, [&](const State &s) { return grp(s, A)->group_volume == 12; }, 4000);
+  {
+    State s = ctl.snapshot();
+    printf("    group %d: members %d %d %d\n", grp(s, A)->group_volume, s.room(A)->volume, s.room(B)->volume,
+           s.room(Q)->volume);
+    expect(s.room(Q)->volume == sq.volume, "fixed-volume member keeps its volume");
+    expect(s.room(B)->volume > s.room(A)->volume, "variable members keep their order");
+  }
+  ctl.leave(A);
+  expect(wait_for(ctl, [&](const State &s) {
+           for (const auto &c : ctl.take_changes())
+             if (c.kind == Change::COMMAND_FAILED && c.id == A)
+               return true;
+           return false;
+         }, 2000),
+         "Remove refused for the coordinator");
+  ctl.leave(Q);
+  ctl.leave(B);
+  expect(wait_for(ctl, [&](const State &s) { return s.group(Q) && s.group(B) && grp(s, A)->members.size() == 1; },
+                  12000),
+         "Remove: both rooms are groups of their own again");
+  for (const auto &r : s0.rooms)
+    ctl.set_room_hidden(r.uuid, false);
+
+  // 3. Direct favorite (radio) on A: play, stop.
+  const Favorite *radio = nullptr, *album = nullptr;
+  for (const auto &f : s0.favorites) {
+    if (f.plays_direct && !radio && f.uri.find("x-sonosapi-stream:") == 0)
+      radio = &f;
+    if (!f.plays_direct && !album)
+      album = &f;
+  }
+  ctl.set_room_volume(A, 4);
+  wait_for(ctl, [&](const State &s) { return s.room(A)->volume == 4; });
+  if (radio) {
+    printf("favorite %s (direct) on %s\n", radio->title.c_str(), a->label.c_str());
+    ctl.play_favorite(A, radio->id);
+    expect(wait_for(ctl, [&](const State &s) {
+             auto *g = grp(s, A);
+             return g->play_state == PlayState::PLAYING && g->playing_favorite == radio->id;
+           }, 15000),
+           "PlayFavorite direct: playing, playing_favorite set");
+    State s = ctl.snapshot();
+    expect(grp(s, A)->source == Source::STREAM && !grp(s, A)->actions.next, "radio: stream source, no Next");
+    ctl.stop_playback(A);
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, A)->play_state == PlayState::STOPPED; }),
+           "Stop: stopped");
+  }
+
+  // 4. Queue favorite on Q: play, pause, play, next, previous, play mode, crossfade.
+  if (album) {
+    printf("favorite %s (queue) on %s\n", album->title.c_str(), q->label.c_str());
+    ctl.play_favorite(Q, album->id);
+    expect(wait_for(ctl, [&](const State &s) {
+             auto *g = grp(s, Q);
+             return g->play_state == PlayState::PLAYING && g->source == Source::QUEUE;
+           }, 15000),
+           "PlayFavorite queue: playing from the queue");
+    expect(wait_for(ctl, [&](const State &s) {
+             auto &a = grp(s, Q)->actions;
+             return a.next && a.pause && !a.previous;
+           }),
+           "queue, first track: Next and Pause allowed, no Previous");
+    State s = ctl.snapshot();
+    auto *g = grp(s, Q);
+    printf("    now: %s - %s\n", g->title.c_str(), g->artist.c_str());
+    std::string first = g->title;
+    ctl.next(Q);
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, Q)->title != first && !grp(s, Q)->title.empty(); }),
+           "Next: another track");
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, Q)->actions.previous; }),
+           "second track: Previous allowed");
+    ctl.previous(Q);
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, Q)->title == first; }), "Previous: first track again");
+    ctl.pause(Q);
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, Q)->play_state == PlayState::PAUSED; }), "Pause: paused");
+    ctl.play(Q);
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, Q)->play_state == PlayState::PLAYING; }), "Play: playing");
+    ctl.set_play_mode(Q, true, Repeat::ALL);
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, Q)->shuffle && grp(s, Q)->repeat == Repeat::ALL; }),
+           "SetPlayMode: shuffle + repeat all");
+    ctl.set_play_mode(Q, false, Repeat::ONE);
+    expect(wait_for(ctl, [&](const State &s) { return !grp(s, Q)->shuffle && grp(s, Q)->repeat == Repeat::ONE; }),
+           "SetPlayMode: repeat one");
+    ctl.set_crossfade(Q, !sq.crossfade);
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, Q)->crossfade == !sq.crossfade; }), "SetCrossfadeMode");
+    ctl.stop_alarm(Q);  // the alarm Stop is the same Stop call
+    expect(wait_for(ctl, [&](const State &s) { return grp(s, Q)->play_state == PlayState::STOPPED; }),
+           "Stop (alarm overlay call): stopped");
+  }
+
+  // 5. Restore.
+  printf("restore\n");
+  run = false;
+  worker.join();
+  auto restore = [](const Saved &sv, bool clear_queue) {
+    stop(sv.ip, nullptr);
+    if (clear_queue)
+      soap_call(sv.ip, Service::AV_TRANSPORT, "RemoveAllTracksFromQueue", {{"InstanceID", "0"}});
+    if (!sv.uri.empty())
+      soap_call(sv.ip, Service::AV_TRANSPORT, "SetAVTransportURI",
+                {{"InstanceID", "0"}, {"CurrentURI", sv.uri}, {"CurrentURIMetaData", sv.meta}});
+    if (!sv.mode.empty())
+      set_play_mode(sv.ip, sv.mode, nullptr);
+    set_crossfade_mode(sv.ip, sv.crossfade, nullptr);
+    if (sv.volume >= 0)
+      set_volume(sv.ip, sv.volume, nullptr);
+  };
+  restore(sq, true);
+  restore(sa, false);
+  restore(sb, false);
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  Saved rq, ra, rb;
+  for (auto *p : {&sq, &sa, &sb}) {
+    Saved now;
+    RoomState r;
+    r.uuid = p->uuid;
+    r.ip = p->ip;
+    now = save_room(r);
+    bool same = now.volume == p->volume && now.mode == p->mode && now.crossfade == p->crossfade &&
+                (p->uri.empty() || now.uri == p->uri) && now.state == p->state;
+    printf("    %s: state %s vol %d mode %s uri %.50s\n", p->ip.c_str(), now.state.c_str(), now.volume,
+           now.mode.c_str(), now.uri.c_str());
+    expect(same, "restored state, volume, play mode, crossfade and source");
+  }
+  printf("%d passed, %d failed\n", g_cmd_pass, g_cmd_fail);
+  return g_cmd_fail == 0 ? 0 : 1;
+}
+
 int cmd_call(int argc, char **argv) {
   if (argc < 5) {
     usage();
@@ -444,6 +715,8 @@ int main(int argc, char **argv) {
     return cmd_actions(argv[2], argv[3]);
   if (cmd == "events" && argc >= 3)
     return cmd_events(atoi(argv[2]), any_player(argc > 3 ? argv[3] : ""));
+  if (cmd == "cmdtest" && argc >= 5)
+    return cmd_cmdtest(argv[2], argv[3], argv[4]);
   if (cmd == "watch" && argc >= 3)
     return cmd_watch(atoi(argv[2]));
   if (cmd == "call")
