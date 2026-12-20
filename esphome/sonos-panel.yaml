@@ -1,0 +1,81 @@
+# Base build for the Sonos panel: board, WiFi through the captive portal,
+# network flash, web log. No Sonos code yet.
+#
+# Development only: the fallback AP is open and network flash has no
+# password. The release build gets the per-panel password (plan section 7).
+
+substitutions:
+  name: sonos-panel
+  friendly_name: Sonos Panel
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: false
+  project:
+    name: alexives.sonos-panel
+    version: "0.0.1-dev"
+  # Backlight off before a restart, so the panel does not show the DSI signal
+  # going away.
+  on_shutdown:
+    - output.turn_off: backlight_pwm
+
+packages:
+  board: !include board/jc4880p443c.yaml
+
+logger:
+  level: DEBUG
+
+wifi:
+  ap:
+    ssid: "Sonos Panel Setup"
+
+captive_portal:
+
+ota:
+  - platform: esphome
+    on_begin:
+      - light.turn_off: {id: backlight, transition_length: 0s}
+    on_error:
+      - light.turn_on: backlight
+
+safe_mode:
+
+web_server:
+  port: 80
+  version: 3
+
+time:
+  - platform: sntp
+    id: sntp_time
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: ip_address
+      on_value:
+        - lvgl.label.update:
+            id: status_label
+            text: !lambda 'return "Sonos panel base build\nIP: " + x;'
+
+font:
+  - {id: f20, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}}
+
+lvgl:
+  displays: [main_display]
+  touchscreens: [main_touch]
+  buffer_size: 25%
+  style_definitions:
+    - id: page_style
+      bg_color: 0x0E1433
+  pages:
+    - id: page_main
+      styles: page_style
+      widgets:
+        - label:
+            id: status_label
+            align: CENTER
+            text_align: CENTER
+            text_font: f20
+            text_color: 0xFFFFFF
+            text: "Sonos panel base build\nJoin WiFi \"Sonos Panel Setup\""
