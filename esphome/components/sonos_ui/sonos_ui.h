@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "esphome/components/font/font.h"
+#include "esphome/components/light/light_state.h"
 #include "esphome/components/lvgl/lvgl_esphome.h"
 #include "esphome/components/online_image/online_image.h"
 #include "esphome/components/time/real_time_clock.h"
@@ -42,6 +43,7 @@ class SonosUi : public Component {
   void add_font(const std::string &key, font::Font *f) { this->fonts_[key] = f; }
   void add_page(lvgl::LvPageType *p) { this->pages_.push_back(p); }
   void set_version(const std::string &v) { this->version_ = v; }
+  void set_backlight(light::LightState *l) { this->backlight_ = l; }
 
   // Event entry from the LVGL callbacks.
   void handle_(int kind, int index, lv_event_t *e);
@@ -51,6 +53,7 @@ class SonosUi : public Component {
   // screenshots. Only UI actions; nothing is sent to the speakers.
   void set_debug_base(web_server_base::WebServerBase *b) { this->debug_base_ = b; }
   void debug_request(const std::string &query);
+  std::string debug_secret(bool password);
 #endif
 
   struct EventData {
@@ -82,6 +85,7 @@ class SonosUi : public Component {
   void refresh_clock_();
   void toast_(const std::string &text);
   void check_timeout_(const sonos_core::State &s);
+  void check_dim_();
   void load_art_(const std::string &url);
   void load_next_fav_art_();
 
@@ -97,6 +101,8 @@ class SonosUi : public Component {
   std::map<std::string, font::Font *> fonts_;
   std::vector<lvgl::LvPageType *> pages_;
   std::string version_;
+  light::LightState *backlight_{nullptr};
+  bool dimmed_{false};
 
   // State of the UI.
   Page page_now_{HOME};

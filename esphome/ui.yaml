@@ -236,6 +236,7 @@ lvgl:
 sonos_ui:
   time_id: sntp_time
   art: art_image
+  backlight: backlight
   favorite_art: [fav_art_1, fav_art_2, fav_art_3, fav_art_4, fav_art_5, fav_art_6, fav_art_7, fav_art_8, fav_art_9, fav_art_10, fav_art_11, fav_art_12, fav_art_13, fav_art_14, fav_art_15, fav_art_16, fav_art_17, fav_art_18, fav_art_19, fav_art_20]
   version: ${version}
   fonts:

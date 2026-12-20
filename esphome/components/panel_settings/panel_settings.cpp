@@ -3,9 +3,23 @@
 #include <cstring>
 
 #include "esphome/components/sonos/sonos_component.h"
+#include "esphome/components/network/util.h"
+#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
-#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "esphome/core/time.h"
+
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
+#ifdef USE_LOGGER
+#include "esphome/components/logger/logger.h"
+#endif
+#ifdef USE_TIME_TIMEZONE
+#include "esphome/components/time/posix_tz.h"
+#endif
+
+#include "web_page.h"
 
 namespace esphome::panel_settings {
 
@@ -13,6 +27,8 @@ static const char *const TAG = "panel_settings";
 static const uint32_t MAGIC = 0x53504E31;  // "SPN1"
 static const size_t MAX_HIDDEN_ROOMS = 24;
 static const size_t MAX_HIDDEN_FAVORITES = 64;
+static const size_t LOG_LINES = 80;
+static const char *const COOKIE = "sonos_panel";
 
 // What NVS holds. Fixed size: ESPHome preferences store one blob per key.
 struct Stored {
@@ -31,6 +47,63 @@ struct Stored {
   uint32_t hidden_favorites[MAX_HIDDEN_FAVORITES];
 };
 
+// ---------------------------------------------------------------- time zones
+
+const char *const ZONES[] = {
+    "America/New_York", "America/Chicago", "America/Denver", "America/Phoenix", "America/Los_Angeles",
+    "America/Anchorage", "Pacific/Honolulu", "Europe/London", "Europe/Berlin", "UTC",
+};
+const size_t ZONE_COUNT = sizeof(ZONES) / sizeof(ZONES[0]);
+
+#ifdef USE_TIME_TIMEZONE
+using time::DSTRule;
+using time::DSTRuleType;
+using time::ParsedTimezone;
+static DSTRule mwd(uint8_t month, uint8_t week, int32_t at) {
+  return DSTRule{at, 0, DSTRuleType::MONTH_WEEK_DAY, month, week, 0};
+}
+static const DSTRule NO_DST{0, 0, DSTRuleType::NONE, 0, 0, 0};
+// POSIX offsets are positive west of UTC.
+static ParsedTimezone us(int hours) {
+  return ParsedTimezone{hours * 3600, (hours - 1) * 3600, mwd(3, 2, 7200), mwd(11, 1, 7200)};
+}
+static ParsedTimezone fixed(int hours) { return ParsedTimezone{hours * 3600, hours * 3600, NO_DST, NO_DST}; }
+#endif
+
+bool apply_zone(const std::string &name) {
+#ifdef USE_TIME_TIMEZONE
+  ParsedTimezone tz;
+  if (name == "America/New_York")
+    tz = us(5);
+  else if (name == "America/Chicago")
+    tz = us(6);
+  else if (name == "America/Denver")
+    tz = us(7);
+  else if (name == "America/Phoenix")
+    tz = fixed(7);
+  else if (name == "America/Los_Angeles")
+    tz = us(8);
+  else if (name == "America/Anchorage")
+    tz = us(9);
+  else if (name == "Pacific/Honolulu")
+    tz = fixed(10);
+  else if (name == "Europe/London")  // GMT0BST,M3.5.0/1,M10.5.0
+    tz = ParsedTimezone{0, -3600, mwd(3, 5, 3600), mwd(10, 5, 7200)};
+  else if (name == "Europe/Berlin")  // CET-1CEST,M3.5.0,M10.5.0/3
+    tz = ParsedTimezone{-3600, -7200, mwd(3, 5, 7200), mwd(10, 5, 10800)};
+  else if (name == "UTC")
+    tz = fixed(0);
+  else
+    return false;
+  time::set_global_tz(tz);
+  return true;
+#else
+  return false;
+#endif
+}
+
+// ---------------------------------------------------------------- helpers
+
 static void copy_to(char *dst, size_t n, const std::string &s) {
   memset(dst, 0, n);
   strncpy(dst, s.c_str(), n - 1);
@@ -46,6 +119,35 @@ std::string random_text(size_t n) {
     out += ALPHABET[random_uint32() % (sizeof(ALPHABET) - 1)];
   return out;
 }
+
+// Constant-time compare: the result must not leak through timing.
+static bool same(const std::string &a, const std::string &b) {
+  if (a.size() != b.size() || a.empty())
+    return false;
+  uint8_t d = 0;
+  for (size_t i = 0; i < a.size(); i++)
+    d |= a[i] ^ b[i];
+  return d == 0;
+}
+
+static void json_str(std::string &out, const std::string &s) {
+  out += '"';
+  for (unsigned char c : s) {
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (c < 0x20) {
+      char buf[8];
+      snprintf(buf, sizeof buf, "\\u%04x", c);
+      out += buf;
+    } else {
+      out += c;
+    }
+  }
+  out += '"';
+}
+
+// ---------------------------------------------------------------- setup
 
 void PanelSettings::setup() {
   this->pref_ = global_preferences->make_preference<Stored>(fnv1_hash("panel_settings"), true);
@@ -70,35 +172,115 @@ void PanelSettings::setup() {
     this->token_ = random_text(20);
     ESP_LOGI(TAG, "First boot: new password made");
     this->save_();
-  }
-  if (this->token_.empty()) {
+  } else if (this->token_.empty()) {
     this->token_ = random_text(20);
     this->save_();
   }
+  if (!this->time_zone_.empty() && !apply_zone(this->time_zone_))
+    ESP_LOGW(TAG, "Unknown time zone %s", this->time_zone_.c_str());
+
+#ifdef USE_WIFI
+  if (this->wifi_ap_ && wifi::global_wifi_component != nullptr) {
+    // The setup AP: the panel's own name and password (on the back label).
+    wifi::WiFiAP ap = wifi::global_wifi_component->get_ap();
+    ap.set_ssid(this->ap_name());
+    ap.set_password(this->password());
+    wifi::global_wifi_component->set_ap(ap);
+  }
+#endif
+#ifdef USE_OTA_PASSWORD
+  if (this->ota_ != nullptr)
+    this->ota_->set_auth_password(this->password());
+#endif
+#ifdef USE_LOGGER
+  if (logger::global_logger != nullptr)
+    logger::global_logger->add_log_callback(
+        this, [](void *self, uint8_t level, const char *tag, const char *message, size_t len) {
+          static_cast<PanelSettings *>(self)->on_log_(level, tag, message, len);
+        });
+#endif
   this->push_to_sonos_();
 }
 
 void PanelSettings::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "Panel settings:\n"
+                "  AP: %s\n"
                 "  Default room: %s\n"
-                "  Return timeout: %" PRIu32 " s\n"
+                "  Return timeout: %" PRIu32 " s, dim after %" PRIu32 " s\n"
+                "  Time zone: %s\n"
                 "  Hidden rooms: %u, hidden favorites: %u",
-                this->default_room_.empty() ? "(none)" : this->default_room_.c_str(), this->return_timeout_s_,
+                this->ap_name().c_str(), this->default_room_.empty() ? "(none)" : this->default_room_.c_str(),
+                this->return_timeout_s_, this->dim_after_s_,
+                this->time_zone_.empty() ? "(build default)" : this->time_zone_.c_str(),
                 (unsigned) this->hidden_rooms_.size(), (unsigned) this->hidden_favorites_.size());
 }
 
+void PanelSettings::loop() {
+  // Added here, after every setup(): a handler added before the web server
+  // starts takes no requests (chunk 3 finding 1).
+  if (!this->handler_added_ && this->base_ != nullptr) {
+    this->handler_added_ = true;
+    this->base_->init();
+    this->base_->add_handler(this);
+  }
+  std::vector<std::pair<std::string, std::string>> changes;
+  {
+    LockGuard guard(this->io_lock_);
+    changes.swap(this->changes_);
+  }
+  for (const auto &c : changes)
+    this->apply_(c.first, c.second);
+  uint32_t now = millis();
+  if (!changes.empty() || now - this->last_state_ > 2000) {
+    this->last_state_ = now;
+    std::string json = this->state_json_();
+    LockGuard guard(this->io_lock_);
+    this->state_cache_.swap(json);
+  }
+}
+
+// ---------------------------------------------------------------- values
+
+std::string PanelSettings::password() const {
+  LockGuard guard(this->secret_lock_);
+  return this->password_;
+}
+
+std::string PanelSettings::token() const {
+  LockGuard guard(this->secret_lock_);
+  return this->token_;
+}
+
+bool PanelSettings::check_password(const std::string &p) const {
+  LockGuard guard(this->secret_lock_);
+  return same(p, this->password_);
+}
+
+bool PanelSettings::check_token(const std::string &t) const {
+  LockGuard guard(this->secret_lock_);
+  return same(t, this->token_);
+}
+
 std::string PanelSettings::password_grouped() const {
-  std::string out;
-  for (size_t i = 0; i < this->password_.size(); i++) {
+  std::string pw = this->password(), out;
+  for (size_t i = 0; i < pw.size(); i++) {
     if (i > 0 && i % 4 == 0)
       out += ' ';
-    out += this->password_[i];
+    out += pw[i];
   }
   return out;
 }
 
-bool PanelSettings::set_password(const std::string &current, const std::string &next, std::string &error) {
+std::string PanelSettings::ap_name() const {
+  uint8_t mac[6];
+  get_mac_address_raw(mac);
+  char buf[24];
+  snprintf(buf, sizeof buf, "Sonos Panel %02X%02X", mac[4], mac[5]);
+  return buf;
+}
+
+bool PanelSettings::set_password_(const std::string &current, const std::string &next, std::string &error) {
   if (!this->check_password(current)) {
     error = "The current password is wrong.";
     return false;
@@ -107,21 +289,31 @@ bool PanelSettings::set_password(const std::string &current, const std::string &
     error = "Use 8 to 15 characters.";
     return false;
   }
-  this->password_ = next;
-  this->token_ = random_text(20);  // old QR codes stop working
-  this->save_();
+  for (char c : next) {
+    if (c < 0x21 || c > 0x7E) {
+      error = "Use letters, digits and symbols, with no spaces.";
+      return false;
+    }
+  }
+  {
+    LockGuard guard(this->secret_lock_);
+    this->password_ = next;
+    this->token_ = random_text(20);  // old QR codes and sign-ins stop working
+  }
   return true;
 }
 
 void PanelSettings::set_default_room(const std::string &uuid) {
-  if (uuid == this->default_room_)
+  if (uuid == this->default_room_ || uuid.size() >= 32)
     return;
   this->default_room_ = uuid;
   this->save_();
 }
 
 void PanelSettings::set_return_timeout_s(uint32_t s) {
-  s = std::max<uint32_t>(10, std::min<uint32_t>(s, 3600));
+  // 0 = never; otherwise 10 s to 1 h.
+  if (s != 0)
+    s = std::max<uint32_t>(10, std::min<uint32_t>(s, 3600));
   if (s == this->return_timeout_s_)
     return;
   this->return_timeout_s_ = s;
@@ -129,6 +321,8 @@ void PanelSettings::set_return_timeout_s(uint32_t s) {
 }
 
 void PanelSettings::set_dim_after_s(uint32_t s) {
+  if (s != 0)
+    s = std::max<uint32_t>(10, std::min<uint32_t>(s, 3600));
   if (s == this->dim_after_s_)
     return;
   this->dim_after_s_ = s;
@@ -136,7 +330,7 @@ void PanelSettings::set_dim_after_s(uint32_t s) {
 }
 
 void PanelSettings::set_time_zone(const std::string &tz) {
-  if (tz == this->time_zone_ || tz.size() >= 48)
+  if (tz == this->time_zone_ || !apply_zone(tz))
     return;
   this->time_zone_ = tz;
   this->save_();
@@ -152,10 +346,10 @@ void PanelSettings::set_auto_update(bool on, uint8_t hour) {
 }
 
 void PanelSettings::set_room_hidden(const std::string &uuid, bool hidden) {
-  if (hidden ? this->hidden_rooms_.count(uuid) : !this->hidden_rooms_.count(uuid))
+  if (hidden == this->room_hidden(uuid))
     return;
   if (hidden) {
-    if (this->hidden_rooms_.size() >= MAX_HIDDEN_ROOMS)
+    if (this->hidden_rooms_.size() >= MAX_HIDDEN_ROOMS || uuid.size() >= 32)
       return;
     this->hidden_rooms_.insert(uuid);
   } else {
@@ -164,15 +358,10 @@ void PanelSettings::set_room_hidden(const std::string &uuid, bool hidden) {
   this->save_();
 }
 
-uint32_t PanelSettings::uri_hash_(const std::string &uri) { return fnv1_hash(uri); }
+uint32_t PanelSettings::uri_hash(const std::string &uri) { return fnv1_hash(uri); }
 
-bool PanelSettings::favorite_hidden(const std::string &uri) const {
-  return this->hidden_favorites_.count(uri_hash_(uri)) != 0;
-}
-
-void PanelSettings::set_favorite_hidden(const std::string &uri, bool hidden) {
-  uint32_t h = uri_hash_(uri);
-  if (hidden ? this->hidden_favorites_.count(h) : !this->hidden_favorites_.count(h))
+void PanelSettings::set_favorite_hidden(uint32_t h, bool hidden) {
+  if (hidden == (this->hidden_favorites_.count(h) != 0))
     return;
   if (hidden) {
     if (this->hidden_favorites_.size() >= MAX_HIDDEN_FAVORITES)
@@ -187,8 +376,11 @@ void PanelSettings::set_favorite_hidden(const std::string &uri, bool hidden) {
 void PanelSettings::save_() {
   Stored st{};
   st.magic = MAGIC;
-  copy_to(st.password, sizeof(st.password), this->password_);
-  copy_to(st.token, sizeof(st.token), this->token_);
+  {
+    LockGuard guard(this->secret_lock_);
+    copy_to(st.password, sizeof(st.password), this->password_);
+    copy_to(st.token, sizeof(st.token), this->token_);
+  }
   copy_to(st.default_room, sizeof(st.default_room), this->default_room_);
   st.return_timeout_s = this->return_timeout_s_;
   st.dim_after_s = this->dim_after_s_;
@@ -224,6 +416,363 @@ void PanelSettings::push_to_sonos_() {
       ctl.set_room_hidden(r.uuid, this->room_hidden(r.uuid));
   for (const auto &u : this->hidden_rooms_)
     ctl.set_room_hidden(u, true);
+}
+
+// A change from the web page, on the main loop.
+void PanelSettings::apply_(const std::string &key, const std::string &value) {
+  ESP_LOGI(TAG, "Web change: %s = %s", key.c_str(), value.c_str());
+  if (key.rfind("room:", 0) == 0) {
+    this->set_room_hidden(key.substr(5), value == "1");
+  } else if (key.rfind("fav:", 0) == 0) {
+    this->set_favorite_hidden(strtoul(key.c_str() + 4, nullptr, 16), value == "1");
+  } else if (key == "default_room") {
+    this->set_default_room(value);
+  } else if (key == "return_timeout") {
+    this->set_return_timeout_s(strtoul(value.c_str(), nullptr, 10));
+  } else if (key == "dim_after") {
+    this->set_dim_after_s(strtoul(value.c_str(), nullptr, 10));
+  } else if (key == "tz") {
+    this->set_time_zone(value);
+  } else if (key == "auto_update") {
+    this->set_auto_update(value == "1", this->update_hour_);
+  } else if (key == "update_hour") {
+    this->set_auto_update(this->auto_update_, strtoul(value.c_str(), nullptr, 10));
+  } else if (key == "password_saved") {
+    this->save_();
+#ifdef USE_WIFI
+    if (this->wifi_ap_ && wifi::global_wifi_component != nullptr) {
+      wifi::WiFiAP ap = wifi::global_wifi_component->get_ap();
+      ap.set_password(this->password());
+      wifi::global_wifi_component->set_ap(ap);
+    }
+#endif
+#ifdef USE_OTA_PASSWORD
+    if (this->ota_ != nullptr)
+      this->ota_->set_auth_password(this->password());
+#endif
+  } else if (key == "reboot") {
+    ESP_LOGI(TAG, "Firmware uploaded; restarting");
+    this->set_timeout(500, []() { App.safe_reboot(); });
+  }
+}
+
+// The data the settings page shows, on the main loop.
+std::string PanelSettings::state_json_() {
+  std::string ip;
+  for (const auto &a : network::get_ip_addresses()) {
+    char buf[network::IP_ADDRESS_BUFFER_SIZE];
+    a.str_to(buf);
+    if (a.is_ip4() && strcmp(buf, "0.0.0.0") != 0) {
+      ip = buf;
+      break;
+    }
+  }
+  std::string j = "{\"ip\":";
+  json_str(j, ip);
+  j += ",\"version\":";
+  json_str(j, this->version_);
+  j += ",\"rooms\":[";
+  if (this->sonos_ != nullptr) {
+    auto s = this->sonos_->snapshot();
+    std::vector<const ::sonos_core::RoomState *> rooms;
+    for (const auto &r : s.rooms)
+      rooms.push_back(&r);
+    std::sort(rooms.begin(), rooms.end(), [](auto *a, auto *b) { return a->label < b->label; });
+    bool first = true;
+    for (const auto *r : rooms) {
+      j += first ? "{" : ",{";
+      first = false;
+      j += "\"uuid\":";
+      json_str(j, r->uuid);
+      j += ",\"name\":";
+      json_str(j, r->label);
+      j += ",\"note\":";
+      json_str(j, !r->online ? "Offline" : r->fixed_volume ? "Fixed volume" : "");
+      j += ",\"shown\":";
+      j += this->room_hidden(r->uuid) ? "false}" : "true}";
+    }
+    j += "],\"favs\":[";
+    first = true;
+    std::set<uint32_t> seen;
+    for (const auto &f : s.favorites) {
+      uint32_t h = uri_hash(f.uri);
+      if (!seen.insert(h).second)
+        continue;  // the same favorite in a second household
+      char key[12];
+      snprintf(key, sizeof key, "%08" PRIx32, h);
+      j += first ? "{" : ",{";
+      first = false;
+      j += "\"key\":\"";
+      j += key;
+      j += "\",\"t\":";
+      json_str(j, f.title);
+      j += ",\"svc\":";
+      json_str(j, f.description);
+      j += ",\"art\":";
+      json_str(j, ::sonos_core::absolute_art_url(f.album_art_uri, ""));
+      j += ",\"shown\":";
+      j += this->hidden_favorites_.count(h) ? "false}" : "true}";
+    }
+  } else {
+    j += "],\"favs\":[";
+  }
+  j += "],\"default_room\":";
+  json_str(j, this->default_room_);
+  j += ",\"return_timeout\":" + std::to_string(this->return_timeout_s_);
+  j += ",\"dim_after\":" + std::to_string(this->dim_after_s_);
+  j += ",\"tz\":";
+  json_str(j, this->time_zone_.empty() ? "America/Chicago" : this->time_zone_);
+  j += ",\"zones\":[";
+  for (size_t i = 0; i < ZONE_COUNT; i++) {
+    if (i > 0)
+      j += ',';
+    json_str(j, ZONES[i]);
+  }
+  j += "],\"updates\":";
+#ifdef USE_UPDATE
+  j += "true";
+#else
+  j += "false";
+#endif
+  j += ",\"auto_update\":";
+  j += this->auto_update_ ? "true" : "false";
+  j += ",\"update_hour\":" + std::to_string(this->update_hour_) + "}";
+  return j;
+}
+
+void PanelSettings::on_log_(uint8_t level, const char *tag, const char *message, size_t len) {
+  // Strip the color codes the logger adds.
+  std::string line;
+  line.reserve(std::min<size_t>(len, 240));
+  for (size_t i = 0; i < len && line.size() < 240; i++) {
+    if (message[i] == '\x1b') {
+      while (i < len && message[i] != 'm')
+        i++;
+      continue;
+    }
+    line += message[i];
+  }
+  time_t t = ::time(nullptr);
+  if (t > 1700000000) {
+    ESPTime now = ESPTime::from_epoch_local(t);
+    char buf[16];
+    snprintf(buf, sizeof buf, "[%02d:%02d:%02d]", now.hour, now.minute, now.second);
+    line = buf + line;
+  }
+  LockGuard guard(this->io_lock_);
+  this->log_lines_.push_back(std::move(line));
+  while (this->log_lines_.size() > LOG_LINES)
+    this->log_lines_.pop_front();
+}
+
+// ---------------------------------------------------------------- web
+
+bool PanelSettings::canHandle(AsyncWebServerRequest *request) const {
+#ifdef USE_WIFI
+  // While the setup AP runs with no home WiFi, the captive portal owns "/".
+  auto *wifi = wifi::global_wifi_component;
+  if (wifi != nullptr && wifi->is_ap_active() && !wifi->is_connected())
+    return false;
+#endif
+  char buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  StringRef url = request->url_to(buf);
+  if (request->method() == HTTP_GET)
+    return url == "/" || url == "/api/state" || url == "/api/log" || url == "/logout";
+  if (request->method() == HTTP_POST) {
+    if (url == "/api/firmware")
+      return this->authed_(request);  // the body goes to flash: never unsigned
+    return url == "/login" || url == "/api/set" || url == "/api/password";
+  }
+  return false;
+}
+
+bool PanelSettings::authed_(AsyncWebServerRequest *request) const {
+  auto cookie = request->get_header("Cookie");
+  if (!cookie.has_value())
+    return false;
+  const std::string &c = cookie.value();
+  std::string name = std::string(COOKIE) + "=";
+  size_t pos = 0;
+  while ((pos = c.find(name, pos)) != std::string::npos) {
+    if (pos == 0 || c[pos - 1] == ' ' || c[pos - 1] == ';') {
+      size_t start = pos + name.size(), end = c.find(';', start);
+      if (this->check_token(c.substr(start, end == std::string::npos ? std::string::npos : end - start)))
+        return true;
+    }
+    pos += name.size();
+  }
+  return false;
+}
+
+void PanelSettings::send_login_(AsyncWebServerRequest *request, const char *error) {
+  std::string body = std::string(LOGIN_HEAD) + STYLE + LOGIN_BODY;
+  size_t p = body.find("%ERROR%");
+  body.replace(p, 7, error);
+  auto *rsp = request->beginResponse(error[0] ? 401 : 200, "text/html; charset=utf-8", body);
+  rsp->addHeader("Cache-Control", "no-store");
+  request->send(rsp);
+}
+
+// The IDF web server sends only some status codes (no 3xx with headers), so a
+// page that moves on by itself stands in for a redirect.
+static const char MOVE_ON[] = "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=/\"><a href=\"/\">Continue</a>";
+
+static void send_signed_in(AsyncWebServerRequest *request, const std::string &token) {
+  auto *rsp = request->beginResponse(200, "text/html", std::string(MOVE_ON));
+  std::string cookie =
+      std::string(COOKIE) + "=" + token + "; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict";
+  rsp->addHeader("Set-Cookie", cookie.c_str());
+  request->send(rsp);
+}
+
+void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
+  char buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  std::string url = request->url_to(buf).str();
+
+  if (url == "/login") {
+    if (this->check_password(request->arg("password"))) {
+      send_signed_in(request, this->token());
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(1000));  // slows guessing
+      this->send_login_(request, "That password is wrong.");
+    }
+    return;
+  }
+  if (url == "/" && request->hasArg("token")) {
+    if (this->check_token(request->arg("token"))) {
+      send_signed_in(request, this->token());
+    } else {
+      this->send_login_(request, "That code is out of date. Scan the code on the panel again.");
+    }
+    return;
+  }
+  if (url == "/logout") {
+    auto *rsp = request->beginResponse(200, "text/html", std::string(MOVE_ON));
+    std::string cookie = std::string(COOKIE) + "=; Path=/; Max-Age=0";
+    rsp->addHeader("Set-Cookie", cookie.c_str());
+    request->send(rsp);
+    return;
+  }
+  if (!this->authed_(request)) {
+    if (url == "/")
+      this->send_login_(request, "");
+    else
+      request->send(401, "text/plain", "Sign in first.");
+    return;
+  }
+
+  if (url == "/") {
+    auto *rsp = request->beginResponse(200, "text/html; charset=utf-8", std::string(PAGE_HEAD) + STYLE + PAGE_BODY);
+    rsp->addHeader("Cache-Control", "no-store");
+    request->send(rsp);
+  } else if (url == "/api/state") {
+    std::string json;
+    {
+      LockGuard guard(this->io_lock_);
+      json = this->state_cache_;
+    }
+    auto *rsp = request->beginResponse(200, "application/json", json);
+    rsp->addHeader("Cache-Control", "no-store");
+    request->send(rsp);
+  } else if (url == "/api/log") {
+    std::string text;
+    {
+      LockGuard guard(this->io_lock_);
+      for (const auto &l : this->log_lines_)
+        text += l + "\n";
+    }
+    request->send(200, "text/plain; charset=utf-8", text.c_str());
+  } else if (url == "/api/set") {
+    std::string k = request->arg("k"), v = request->arg("v");
+    if (k.empty() || k.size() > 80 || v.size() > 80) {
+      request->send(400, "text/plain", "Bad request.");
+      return;
+    }
+    {
+      LockGuard guard(this->io_lock_);
+      this->changes_.emplace_back(k, v);
+    }
+    request->send(200, "text/plain", "ok");
+  } else if (url == "/api/password") {
+    std::string error;
+    if (this->set_password_(request->arg("current"), request->arg("next"), error)) {
+      {
+        LockGuard guard(this->io_lock_);
+        this->changes_.emplace_back("password_saved", "");
+      }
+      // This browser stays signed in with the new token.
+      std::string cookie =
+          std::string(COOKIE) + "=" + this->token() + "; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict";
+      auto *rsp = request->beginResponse(200, "text/plain", std::string("ok"));
+      rsp->addHeader("Set-Cookie", cookie.c_str());
+      request->send(rsp);
+    } else {
+      request->send(400, "text/plain; charset=utf-8", error.c_str());
+    }
+  } else if (url == "/api/firmware") {
+#ifdef USE_OTA
+    bool ok = this->ota_backend_ == nullptr && !this->ota_failed_ && this->ota_bytes_ > 0;
+    this->ota_failed_ = false;
+    this->ota_bytes_ = 0;
+    if (this->ota_backend_ != nullptr) {
+      this->ota_backend_->abort();
+      this->ota_backend_.reset();
+    }
+    if (ok) {
+      {
+        LockGuard guard(this->io_lock_);
+        this->changes_.emplace_back("reboot", "");
+      }
+      request->send(200, "text/plain", "ok");
+    } else {
+      request->send(400, "text/plain", "The panel did not take that file. Check that it is a .ota.bin for this panel.");
+    }
+#else
+    request->send(400, "text/plain", "This build has no firmware upload.");
+#endif
+  }
+}
+
+// The firmware file, in chunks (httpd task). handleRequest() follows.
+void PanelSettings::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index,
+                               size_t total) {
+#ifdef USE_OTA
+  if (index == 0) {
+    this->ota_failed_ = false;
+    this->ota_bytes_ = 0;
+    if (this->ota_backend_ != nullptr)
+      this->ota_backend_->abort();
+    this->ota_backend_ = ota::make_ota_backend();
+    if (this->ota_backend_ == nullptr || this->ota_backend_->begin(total) != ota::OTA_RESPONSE_OK) {
+      ESP_LOGE(TAG, "Firmware upload: could not start");
+      this->ota_backend_.reset();
+      this->ota_failed_ = true;
+      return;
+    }
+    ESP_LOGI(TAG, "Firmware upload: %u bytes", (unsigned) total);
+  }
+  if (this->ota_failed_ || this->ota_backend_ == nullptr)
+    return;
+  if (this->ota_backend_->write(data, len) != ota::OTA_RESPONSE_OK) {
+    ESP_LOGE(TAG, "Firmware upload: write failed at %u", (unsigned) index);
+    this->ota_backend_->abort();
+    this->ota_backend_.reset();
+    this->ota_failed_ = true;
+    return;
+  }
+  this->ota_bytes_ += len;
+  if (index + len >= total) {
+    // end() checks the image before it is marked to boot.
+    if (this->ota_backend_->end() != ota::OTA_RESPONSE_OK) {
+      ESP_LOGE(TAG, "Firmware upload: the image did not check out");
+      this->ota_backend_->abort();
+      this->ota_failed_ = true;
+    } else {
+      ESP_LOGI(TAG, "Firmware upload: done");
+    }
+    this->ota_backend_.reset();
+  }
+#endif
 }
 
 }  // namespace esphome::panel_settings

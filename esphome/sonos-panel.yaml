@@ -23,6 +23,8 @@ sonos:
 
 panel_settings:
   id: settings
+  version: ${version}
+  wifi_ap: true
 
 sonos_ui:
   debug_web: true

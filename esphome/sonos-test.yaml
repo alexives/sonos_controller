@@ -10,6 +10,10 @@ external_components:
       path: components
     components: [sonos]
 
+web_server:
+  port: 80
+  version: 3
+
 logger:
   logs:
     sonos: DEBUG

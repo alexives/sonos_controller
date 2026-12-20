@@ -5,7 +5,7 @@ are made in sonos_ui.cpp.
 """
 
 import esphome.codegen as cg
-from esphome.components import lvgl, online_image, time as time_, web_server_base
+from esphome.components import light, lvgl, online_image, time as time_, web_server_base
 from esphome.components.lvgl import defines as lv_defines
 from esphome.components.lvgl.lv_validation import lv_font
 from esphome.components.lvgl.types import lv_page_t
@@ -61,6 +61,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Required(CONF_FONTS): cv.Schema({cv.Required(k): lv_font for k in FONTS}),
             cv.Required(CONF_PAGES): cv.Schema({cv.Required(k): cv.use_id(lv_page_t) for k in PAGES}),
             cv.Optional(CONF_VERSION, default=""): cv.string,
+            cv.Optional("backlight"): cv.use_id(light.LightState),
             # Development builds only: GET /ui works the pages without touch.
             cv.Optional(CONF_DEBUG_WEB, default=False): cv.boolean,
             cv.OnlyWith(web_server_base.CONF_WEB_SERVER_BASE_ID, "web_server_base"): cv.use_id(
@@ -87,6 +88,8 @@ async def to_code(config):
     for key in PAGES:
         cg.add(var.add_page(await cg.get_variable(config[CONF_PAGES][key])))
     cg.add(var.set_version(config[CONF_VERSION]))
+    if "backlight" in config:
+        cg.add(var.set_backlight(await cg.get_variable(config["backlight"])))
     if config[CONF_DEBUG_WEB]:
         cg.add_define("USE_SONOS_UI_DEBUG")
         base = await cg.get_variable(config[web_server_base.CONF_WEB_SERVER_BASE_ID])
