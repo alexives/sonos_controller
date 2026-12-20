@@ -1,0 +1,53 @@
+# The release build: the same panel as sonos-panel.yaml without the
+# development tools, with network flash behind the panel's password and
+# updates from the release manifest. No per-house values: WiFi, password,
+# rooms and time zone are set on the panel (setup page, settings page).
+#
+# The release workflow sets version and manifest_url:
+#   esphome -s version 1.2.0 -s manifest_url https://<owner>.github.io/<repo>/manifest.json \
+#     compile release.yaml
+substitutions:
+  version: "0.0.0-local"
+  manifest_url: "https://example.invalid/sonos-panel/manifest.json"
+
+packages:
+  base: !include base.yaml
+  ui: !include ui.yaml
+
+esphome:
+  project:
+    version: ${version}
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [sonos, sonos_ui, panel_settings]
+
+logger:
+  level: INFO
+
+ota:
+  # password "" builds the password check; panel_settings sets the panel's
+  # password at boot.
+  - id: !extend ota_main
+    password: ""
+  - platform: http_request
+    id: ota_http
+
+update:
+  - platform: http_request
+    id: firmware_update
+    name: Firmware
+    source: ${manifest_url}
+    update_interval: 6h
+
+sonos:
+  id: sonos_ctl
+
+panel_settings:
+  id: settings
+  version: ${version}
+  wifi_ap: true
+  ota_id: ota_main
+  update_id: firmware_update

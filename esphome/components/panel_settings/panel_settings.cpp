@@ -232,6 +232,12 @@ void PanelSettings::loop() {
   for (const auto &c : changes)
     this->apply_(c.first, c.second);
   uint32_t now = millis();
+#ifdef USE_UPDATE
+  if (now - this->last_update_check_ > 60000) {
+    this->last_update_check_ = now;
+    this->check_auto_update_();
+  }
+#endif
   if (!changes.empty() || now - this->last_state_ > 2000) {
     this->last_state_ = now;
     std::string json = this->state_json_();
@@ -450,11 +456,36 @@ void PanelSettings::apply_(const std::string &key, const std::string &value) {
     if (this->ota_ != nullptr)
       this->ota_->set_auth_password(this->password());
 #endif
+  } else if (key == "install") {
+#ifdef USE_UPDATE
+    if (this->update_ != nullptr && this->update_->state == update::UPDATE_STATE_AVAILABLE) {
+      ESP_LOGI(TAG, "Installing version %s from the settings page", this->update_->update_info.latest_version.c_str());
+      this->update_->perform();
+    }
+#endif
   } else if (key == "reboot") {
     ESP_LOGI(TAG, "Firmware uploaded; restarting");
     this->set_timeout(500, []() { App.safe_reboot(); });
   }
 }
+
+#ifdef USE_UPDATE
+// Once a minute: in the install hour, install a new version if there is one.
+// The update entity checks the manifest every 6 h.
+void PanelSettings::check_auto_update_() {
+  if (this->update_ == nullptr || !this->auto_update_ ||
+      this->update_->state != update::UPDATE_STATE_AVAILABLE)
+    return;
+  time_t t = ::time(nullptr);
+  if (t < 1700000000)
+    return;  // no clock yet
+  ESPTime now = ESPTime::from_epoch_local(t);
+  if (now.hour != this->update_hour_)
+    return;
+  ESP_LOGI(TAG, "Automatic update to version %s", this->update_->update_info.latest_version.c_str());
+  this->update_->perform();
+}
+#endif
 
 // The data the settings page shows, on the main loop.
 std::string PanelSettings::state_json_() {
@@ -530,7 +561,22 @@ std::string PanelSettings::state_json_() {
   }
   j += "],\"updates\":";
 #ifdef USE_UPDATE
-  j += "true";
+  j += "true,\"update\":";
+  if (this->update_ != nullptr) {
+    const char *st = this->update_->state == update::UPDATE_STATE_AVAILABLE    ? "available"
+                     : this->update_->state == update::UPDATE_STATE_INSTALLING ? "installing"
+                     : this->update_->state == update::UPDATE_STATE_NO_UPDATE  ? "none"
+                                                                               : "unknown";
+    j += "{\"state\":";
+    json_str(j, st);
+    j += ",\"latest\":";
+    json_str(j, this->update_->update_info.latest_version);
+    j += ",\"notes\":";
+    json_str(j, this->update_->update_info.release_url);
+    j += "}";
+  } else {
+    j += "null";
+  }
 #else
   j += "false";
 #endif
