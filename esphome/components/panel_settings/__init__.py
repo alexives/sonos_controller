@@ -3,7 +3,6 @@
     panel_settings:
       version: ${version}
       wifi_ap: true       # the setup AP takes the panel's name and password
-      ota_id: ota_main    # network flash takes the panel's password (release)
       update_id: firmware_update   # automatic updates (release)
 """
 

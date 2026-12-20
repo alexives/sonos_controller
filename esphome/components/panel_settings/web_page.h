@@ -80,7 +80,7 @@ static const char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <label class="f">Install time<input type="time" id="update_time" step="3600"></label>
 </section>
 <section><h2>Password</h2>
-<span class="note">The password protects this page, network updates and the panel's setup WiFi.</span>
+<span class="note">The password protects this page and the panel's setup WiFi.</span>
 <label class="f">Current password<input type="password" id="pw_cur" autocomplete="current-password"></label>
 <label class="f">New password<input type="password" id="pw_new" autocomplete="new-password"></label>
 <div class="msg" id="pw_msg"></div>
