@@ -9,6 +9,7 @@
 #include "didl.h"
 #include "discovery.h"
 #include "gena.h"
+#include "model.h"
 #include "services.h"
 #include "soap.h"
 #include "topology.h"
@@ -143,6 +144,144 @@ static void test_favorites_inline() {
   CHECK(favorite_queue_uri(shortcut) == "x-rincon-cpcontainer:1006206cplaylist%3Apl.1");
 }
 
+static void test_model() {
+  // Transport actions as the speakers send them (measured 2026-12-20).
+  TransportActions radio = parse_transport_actions("Set, Stop, Play");
+  CHECK(radio.play && radio.stop && !radio.pause && !radio.next && !radio.previous && !radio.seek);
+  TransportActions queue =
+      parse_transport_actions("Set, Stop, Pause, Play, X_DLNA_SeekTime, Next, Previous, X_DLNA_SeekTrackNr");
+  CHECK(queue.play && queue.pause && queue.next && queue.previous && queue.seek);
+  TransportActions none = parse_transport_actions("Set");
+  CHECK(!none.play && !none.pause && !none.stop);
+
+  // Play modes: every Sonos value round trips.
+  for (const char *m : {"NORMAL", "SHUFFLE", "SHUFFLE_NOREPEAT", "REPEAT_ALL", "REPEAT_ONE", "SHUFFLE_REPEAT_ONE"}) {
+    bool sh;
+    Repeat rp;
+    parse_play_mode(m, sh, rp);
+    CHECK(make_play_mode(sh, rp) == m);
+  }
+  bool sh;
+  Repeat rp;
+  parse_play_mode("SHUFFLE", sh, rp);
+  CHECK(sh && rp == Repeat::ALL);
+  parse_play_mode("REPEAT_ONE", sh, rp);
+  CHECK(!sh && rp == Repeat::ONE);
+
+  PlayModeSupport v = parse_valid_play_modes("SHUFFLE,REPEAT,REPEATONE,CROSSFADE");
+  CHECK(v.shuffle && v.repeat && v.repeat_one && v.crossfade);
+  v = parse_valid_play_modes("CROSSFADE");
+  CHECK(!v.shuffle && !v.repeat && v.crossfade);
+  v = parse_valid_play_modes("");
+  CHECK(!v.shuffle && !v.crossfade);
+  CHECK(play_mode_support_for(Source::QUEUE).shuffle && !play_mode_support_for(Source::STREAM).shuffle);
+
+  CHECK(classify_source("") == Source::NONE);
+  CHECK(classify_source("x-rincon-queue:RINCON_000E58AAAAAA01400#0") == Source::QUEUE);
+  CHECK(classify_source("x-sonosapi-stream:tunein%3a14195?sid=303&flags=8232&sn=28") == Source::STREAM);
+  CHECK(classify_source("x-sonosapi-radio:radio%3ara.1?sid=204") == Source::STREAM);
+  CHECK(classify_source("x-sonos-htastream:RINCON_C43875AAAAAA01400:spdif") == Source::TV);
+  CHECK(classify_source("x-rincon-stream:RINCON_48A6B8AAAAAA01400") == Source::LINE_IN);
+  CHECK(classify_source("x-sonos-vli:RINCON_1:2,spotify:abc") == Source::STREAM);
+
+  CHECK(parse_play_state("PAUSED_PLAYBACK") == PlayState::PAUSED);
+  CHECK(parse_play_state("PLAYING") == PlayState::PLAYING);
+  CHECK(parse_play_state("TRANSITIONING") == PlayState::TRANSITIONING);
+
+  CHECK(strip_emoji("\xF0\x9F\x8D\xB3 Kitchen") == "Kitchen");                // 🍳
+  CHECK(strip_emoji("\xF0\x9F\x9B\x8B\xEF\xB8\x8F Living Room") == "Living Room");  // 🛋️
+  CHECK(strip_emoji("Shut up, it's fun \xF0\x9F\x8D\xBA") == "Shut up, it's fun");
+  CHECK(strip_emoji("Caf\xC3\xA9 Kids\xE2\x80\x99") == "Caf\xC3\xA9 Kids\xE2\x80\x99");  // é and ’ stay
+  CHECK(strip_emoji("\xF0\x9F\x8D\xB3") == "\xF0\x9F\x8D\xB3");  // nothing left: unchanged
+
+  CHECK(absolute_art_url("/getaa?s=1&u=x", "192.168.1.39") == "http://192.168.1.39:1400/getaa?s=1&u=x");
+  CHECK(absolute_art_url("https://is1-ssl.mzstatic.com/a.jpg", "192.168.1.39") == "https://is1-ssl.mzstatic.com/a.jpg");
+  CHECK(absolute_art_url("", "192.168.1.39").empty());
+
+  DidlItem instant, shortcut, untyped;
+  instant.id = "FV:2/377";
+  instant.type = "instantPlay";
+  instant.uri = "x-sonosapi-stream:tunein%3a14195?sid=303&flags=8232&sn=28";
+  shortcut.id = "FV:2/400";
+  shortcut.type = "shortcut";
+  untyped.id = "FV:2/401";
+  untyped.uri = "x-rincon-cpcontainer:1006206c";
+  CHECK(favorite_is_playable(instant) && !favorite_is_playable(shortcut) && favorite_is_playable(untyped));
+  std::vector<DidlItem> favs = {shortcut, instant, untyped};
+  CHECK(match_favorite(favs, instant.uri, "") == "FV:2/377");
+  CHECK(match_favorite(favs, "x-rincon-queue:RINCON_1#0", untyped.uri) == "FV:2/401");
+  CHECK(match_favorite(favs, "x-rincon-queue:RINCON_1#0", "").empty());
+}
+
+static void test_state_rules() {
+  State s;
+  auto room = [](const char *uuid, const char *label, const char *hh) {
+    RoomState r;
+    r.uuid = uuid;
+    r.name = r.label = label;
+    r.household_id = hh;
+    return r;
+  };
+  s.rooms = {room("K", "Kitchen", "H1"), room("B", "Bath", "H1"), room("D", "Den", "H1"),
+             room("O", "Office", "H2"), room("Z", "Zed", "H1"), room("X", "Attic", "H1")};
+  s.rooms[3].online = true;
+  s.rooms[4].online = false;
+  s.rooms[5].hidden = true;
+  GroupState g;
+  g.coordinator = "K";
+  g.household_id = "H1";
+  g.members = {"D", "K", "B"};
+  order_members(g, s.rooms);
+  CHECK(g.members.size() == 3 && g.members[0] == "K" && g.members[1] == "B" && g.members[2] == "D");
+  CHECK(g.display_name == "Kitchen + 2");
+  GroupState solo;
+  solo.coordinator = "O";
+  solo.household_id = "H2";
+  solo.members = {"O"};
+  order_members(solo, s.rooms);
+  CHECK(solo.display_name == "Office");
+  s.groups = {g, solo};
+
+  CHECK(!s.eligibility("B", "K").listed);  // already in the group
+  CHECK(s.eligibility("B", "K").reason == JoinReason::IN_GROUP);
+  Eligibility other = s.eligibility("O", "K");
+  CHECK(other.listed && !other.can_join && other.text == "Cannot group with Kitchen");
+  Eligibility off = s.eligibility("Z", "K");
+  CHECK(off.listed && !off.can_join && off.text == "Offline");
+  CHECK(!s.eligibility("X", "K").listed);  // hidden
+  Eligibility ok = s.eligibility("K", "O");
+  CHECK(ok.listed && !ok.can_join && ok.reason == JoinReason::OTHER_HOUSEHOLD && ok.text == "Cannot group with Office");
+  CHECK(s.group_of_room("D") != nullptr && s.group_of_room("D")->coordinator == "K");
+
+  Favorite f1, f2;
+  f1.id = "FV:2/1";
+  f1.household_id = "H1";
+  f2.id = "FV:2/2";
+  f2.household_id = "H2";
+  s.favorites = {f1, f2};
+  auto fk = s.favorites_for("K");
+  CHECK(fk.size() == 1 && fk[0]->id == "FV:2/1");
+}
+
+static void test_ssdp_notify() {
+  SsdpNotify n;
+  std::string alive =
+      "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nCACHE-CONTROL: max-age = 1800\r\n"
+      "LOCATION: http://192.168.1.39:1400/xml/device_description.xml\r\nNT: upnp:rootdevice\r\n"
+      "NTS: ssdp:alive\r\nSERVER: Linux UPnP/1.0 Sonos/85.0-64200 (ZPS14)\r\n"
+      "USN: uuid:RINCON_347E5CAAAAAA01400::upnp:rootdevice\r\nX-RINCON-HOUSEHOLD: Sonos_H1\r\n\r\n";
+  CHECK(parse_ssdp_notify(alive, n));
+  CHECK(n.alive && n.uuid == "RINCON_347E5CAAAAAA01400" && n.ip == "192.168.1.39" && n.household == "Sonos_H1");
+  std::string bye =
+      "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nNT: upnp:rootdevice\r\nNTS: ssdp:byebye\r\n"
+      "USN: uuid:RINCON_347E5CAAAAAA01400::upnp:rootdevice\r\n\r\n";
+  CHECK(parse_ssdp_notify(bye, n) && !n.alive && n.uuid == "RINCON_347E5CAAAAAA01400");
+  std::string other =
+      "NOTIFY * HTTP/1.1\r\nNTS: ssdp:alive\r\nUSN: uuid:2f402f80-da50-11e1-9b23::upnp:rootdevice\r\n\r\n";
+  CHECK(!parse_ssdp_notify(other, n));
+  CHECK(!parse_ssdp_notify("M-SEARCH * HTTP/1.1\r\nST: ssdp:all\r\n\r\n", n));
+}
+
 static void test_recorded(const std::string &dir) {
   std::string s;
   int files = 0;
@@ -171,8 +310,16 @@ static void test_recorded(const std::string &dir) {
     soap_parse_reply("Browse", 200, s, r);
     auto favs = parse_didl(r.get("Result"));
     CHECK(r.ok && static_cast<int>(favs.size()) == atoi(r.get("NumberReturned").c_str()));
-    for (const auto &f : favs)
+    int playable = 0, shortcuts = 0;
+    for (const auto &f : favs) {
       CHECK(!f.title.empty() && !favorite_queue_uri(f).empty());
+      playable += favorite_is_playable(f);
+      shortcuts += f.type == "shortcut";
+      if (favorite_is_playable(f) && !f.uri.empty())
+        CHECK(match_favorite(favs, f.uri, "") == f.id);
+    }
+    CHECK(playable + shortcuts == static_cast<int>(favs.size()));
+    printf("favorites: %d playable, %d shortcut\n", playable, shortcuts);
   }
   if (read_file(dir + "/position.xml", s)) {
     files++;
@@ -203,6 +350,9 @@ int main(int argc, char **argv) {
   test_notify();
   test_topology_inline();
   test_favorites_inline();
+  test_model();
+  test_state_rules();
+  test_ssdp_notify();
   if (argc > 1)
     test_recorded(argv[1]);
   printf("%d passed, %d failed\n", g_pass, g_fail);

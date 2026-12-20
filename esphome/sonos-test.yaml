@@ -1,6 +1,6 @@
 # Chunk 1 test build: the base build plus the sonos component. No UI for
-# Sonos; discovery, state and events show in the log (web log at
-# http://sonos-panel.local/ or USB).
+# Sonos; discovery, state, events and the per-kind change triggers show in
+# the log (web log at http://sonos-panel.local/ or USB).
 packages:
   base: !include sonos-panel.yaml
 
@@ -15,5 +15,42 @@ logger:
     sonos: DEBUG
 
 sonos:
+  id: sonos_ctl
   discovery_interval: 5min
   event_port: 1401
+  # Each trigger logs the fields the UI would redraw, read from snapshot().
+  on_topology_change:
+    - lambda: |-
+        auto s = id(sonos_ctl).snapshot();
+        int offline = 0;
+        for (auto &r : s.rooms) offline += !r.online;
+        ESP_LOGI("ui", "topology: %u groups, %u rooms, %d offline", (unsigned) s.groups.size(),
+                 (unsigned) s.rooms.size(), offline);
+  on_group_change:
+    - lambda: |-
+        auto s = id(sonos_ctl).snapshot();
+        auto *g = s.group(id);
+        if (g == nullptr) return;
+        ESP_LOGI("ui", "group %s: %s %s vol %d next=%d shuffle_ok=%d xfade_ok=%d fav=%s  %s",
+                 g->display_name.c_str(), sonos_core::play_state_name(g->play_state),
+                 sonos_core::source_name(g->source), g->group_volume, g->actions.next, g->play_modes.shuffle,
+                 g->play_modes.crossfade, g->playing_favorite.c_str(), g->title.c_str());
+  on_room_volume_change:
+    - lambda: |-
+        auto s = id(sonos_ctl).snapshot();
+        auto *r = s.room(id);
+        if (r == nullptr) return;
+        ESP_LOGI("ui", "room %s: vol %d%s", r->label.c_str(), r->volume, r->fixed_volume ? " (fixed)" : "");
+  on_favorites_change:
+    - lambda: |-
+        auto s = id(sonos_ctl).snapshot();
+        ESP_LOGI("ui", "favorites: %u playable", (unsigned) s.favorites.size());
+  on_alarm_started:
+    - lambda: |-
+        auto s = id(sonos_ctl).snapshot();
+        auto *g = s.group(id);
+        if (g) ESP_LOGI("ui", "alarm started: %s %s", g->alarm.room_label.c_str(), g->alarm.start_time.c_str());
+  on_alarm_ended:
+    - lambda: 'ESP_LOGI("ui", "alarm ended: %s", id.c_str());'
+  on_command_failed:
+    - lambda: 'ESP_LOGW("ui", "command failed: %s", text.c_str());' 
