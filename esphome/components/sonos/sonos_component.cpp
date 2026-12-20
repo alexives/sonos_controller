@@ -4,6 +4,8 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
+#include <cstring>
+
 #include "discovery.h"
 
 namespace esphome::sonos {
@@ -97,6 +99,15 @@ void SonosComponent::task_trampoline(void *arg) {
 void SonosComponent::task_main_() {
   while (!network::is_connected())
     delay(500);
+  for (const auto &addr : network::get_ip_addresses()) {
+    char buf[network::IP_ADDRESS_BUFFER_SIZE];
+    addr.str_to(buf);
+    if (addr.is_ip4() && strcmp(buf, "0.0.0.0") != 0) {
+      this->gena_.set_callback_host(buf);
+      ESP_LOGI(TAG, "Event callback address %s", buf);
+      break;
+    }
+  }
   if (!this->gena_.start(this->event_port_))
     ESP_LOGE(TAG, "Could not open the event server on port %u; state is polled", this->event_port_);
   else
@@ -104,6 +115,7 @@ void SonosComponent::task_main_() {
 
   uint32_t last_discovery = 0;
   uint32_t last_poll = millis();
+  uint32_t last_resubscribe = millis();
   bool first = true;
   while (true) {
     if (!network::is_connected()) {
@@ -144,8 +156,11 @@ void SonosComponent::task_main_() {
 
     if (millis() - last_poll >= this->poll_interval_ms_) {
       this->poll_unsubscribed_();
-      this->sync_subscriptions_();  // try again to subscribe
       last_poll = millis();
+    }
+    if (millis() - last_resubscribe >= 60000) {
+      this->sync_subscriptions_();  // try again for failed subscriptions
+      last_resubscribe = millis();
     }
   }
 }
