@@ -77,10 +77,16 @@ From `Browse FV:2`: `title`, `description` (service name), `album_art_uri`,
   music service folders) have an empty `<res>` and open a music service page
   in the Sonos app, so the panel cannot play them. Measured: 7 of the 25
   favorites on Alex's household are `shortcut`.
-- Favorite art URLs are external HTTPS (e.g. `is1-ssl.mzstatic.com`, 400×400
-  JPEG), not `/getaa`. Whether the favorite tiles show art is still open in
-  the mockups; if they do, the component needs an HTTPS fetch and a JPEG
-  decode at tile size.
+- **Favorite art: decided 2026-12-20, tiles show art when the favorite has
+  it**, else a plain gradient tile. Favorite art URLs are external HTTPS
+  (e.g. `is1-ssl.mzstatic.com`, 400×400 JPEG), not `/getaa`, so the
+  component needs an HTTPS fetch and a JPEG decode, scaled to the tile art
+  size (56 px in the mockup). Fetch in the background, cache, and keep the
+  tile usable while the art loads or when it fails.
+- **Hidden favorites:** the settings page has a show/hide switch per playable
+  favorite. Store the setting by a stable key: the favorite's `res` URI (the
+  `FV:2/<n>` item id can change when favorites are edited in the Sonos app).
+  A new favorite shows by default.
 
 ### Alarm
 
@@ -141,9 +147,12 @@ the service description lists its action" in section 4 of the overview plan.
    login cookie. This replaces HTTP Basic for the settings page. Network flash
    keeps the password. Use the IP address, not a `.local` name (some Android
    phones cannot resolve `.local`).
-2. **Return timeout.** "Return to default room after", in the Panel section,
+2. **Favorites section.** A show/hide switch for each playable
+   (`instantPlay`) favorite, with its art, title and service. Artists and
+   folders are not listed. Hidden by `res` URI (section 2).
+3. **Return timeout.** "Return to default room after", in the Panel section,
    default 60 s.
-3. **Default room** (already in the overview plan) is the room the timeout
+4. **Default room** (already in the overview plan) is the room the timeout
    returns to.
 
 ## 6. Overview plan edits (Alex approves before they go in)
@@ -152,7 +161,8 @@ the service description lists its action" in section 4 of the overview plan.
    (section 4 above).
 2. Section 5: drop the alarm list row; drop `ConfigureSleepTimer` and `SetEQ`
    from the Settings row.
-3. Section 6: add the return timeout setting.
+3. Section 6: add the return timeout setting and the Favorites show/hide
+   section.
 4. Section 7: the settings page uses the token login, not HTTP Basic.
 5. "Later ideas": add the alarm list, the sleep timer, night mode and speech
    enhancement.
