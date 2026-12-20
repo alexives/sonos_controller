@@ -54,6 +54,12 @@ install/index.html               ESP Web Tools install page
 4. With `verify_ssl: true` on the development build, favorite art from
    external HTTPS still loads (Favorites screenshot).
 
+Checked again on 2026-12-20 after chunk 6: `release.yaml` compiles (2.17 MB),
+with no SSID, room ID, address or album link in `main.cpp`, and no
+development tools (`/ui`, `/screenshot`). The board file now also sets
+`CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL` and `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL`
+(chunk 6), so the first release build is a full one.
+
 Not run yet, because there is no GitHub remote: the workflow itself, the
 Pages deploy, an update from the manifest on a panel, and an install from
 the page. ESP Web Tools needs Chrome or Edge (Web Serial); the page says so.

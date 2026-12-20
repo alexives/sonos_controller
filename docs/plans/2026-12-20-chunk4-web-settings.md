@@ -1,6 +1,6 @@
 # Plan: chunk 4, the web settings page
 
-Status: **2026-12-20, done on the panel; a phone check is open (see Results).**
+Status: **2026-12-20, done on the panel; Alex's phone check passed.**
 Overview plan: [`2026-12-19-sonos-panel.md`](2026-12-19-sonos-panel.md)
 (chunk 4, sections 6 and 7). Design: canvas `Web.dc.html` and
 [`2026-12-20-mockups.md`](2026-12-20-mockups.md) section 5 items 5, 6, 8.
@@ -82,3 +82,18 @@ Findings:
    `sonos_ui` logs "Screen dimmed" and "Screen bright" itself.
 
 Open: open the page on a phone through the panel's QR code (Alex).
+
+## Follow-up (2026-12-20)
+
+1. Alex opened the page on a phone through the QR code: works.
+2. "Default room" starts with "Last selected room" (the default); the
+   settings QR page shows "Last selected" when none is picked.
+3. New section "Photo album" (chunk 6): a link field (sent, never sent
+   back: `/api/state` has only `album_set`), "Remove link", and "Start
+   photos after" (1, 2 or 5 minutes, or Never). The link and the time are
+   in their own NVS blob (`panel_settings_album`), so the main blob keeps
+   its size and the password stays. The log says only "album link set" or
+   "removed".
+4. `/api/set` takes values up to 199 characters (album links).
+5. `/api/log` keeps the first 90 s after a boot apart from the rolling
+   log, so a boot can be read after the fact.

@@ -1,6 +1,8 @@
 # Plan: remaining work after chunks 1–5
 
-Status: **2026-12-20, draft for Alex's approval.** Follows the queue review
+Status: **2026-12-20, approved; A–E done and checked on the panel; F done
+except Alex's Group all test and the deferred items.** Results: chunk 3
+plan "Follow-up" (A–C, E), chunk 4 "Follow-up", chunk 6 plan (D). Follows the queue review
 with Alex on 2026-12-20. Chunk plans: 3 (UI), 4 (web settings), 5 (release).
 
 ## Decisions from the queue review
