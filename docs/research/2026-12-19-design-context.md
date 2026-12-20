@@ -137,7 +137,7 @@ Automation MSR-2 and `jtenniswood/esphome-media-player`:
 | C6 firmware embedded | P4 and C6 can never get out of step; a mismatch could cut WiFi and block all later updates. |
 | MD5 + HTTPS, GitHub `production` environment approval | Matches ESPHome's own practice. |
 | No beta channel | Alex flashes their own test panel locally. |
-| Landscape 1280×800 | Rooms and now playing on one screen. |
+| ~~Landscape 1280×800~~ (replaced 2026-12-20) | Was: rooms and now playing on one screen. Now the 4.3" panel (JC4880P443C, portrait 480×800) comes first, with the smac_hass kitchen panel Modern design; the 10.1" panel is a later second board. |
 | Per-panel random password, shown at setup, written on the back, editable | A shared password would be readable from the public firmware. MAC-based password was rejected. |
 | Same password for settings page, network flash and fallback AP | One password per panel for family members. |
 | WiFi QR code on screen during setup | Phone joins the AP with no typing. |

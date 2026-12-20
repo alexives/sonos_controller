@@ -1,0 +1,63 @@
+# Guition JC4880P443C: ESP32-P4 + ESP32-C6 (WiFi over SDIO), 4.3" 480x800
+# MIPI-DSI panel, GT911 touch. Portrait. Blocks from the desk display config
+# in ~/repos/hass_config/esphome/desk-display.yaml (same board).
+
+esp32:
+  board: esp32-p4_r3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    advanced:
+      # LVGL builds every widget in one setup call on the loop task
+      loop_task_stack_size: 16384
+
+psram:
+  speed: 200MHz
+
+# The C6 runs esp-hosted firmware (3.1.0, the version ESPHome 2026.12 builds
+# the P4 side with) and gives the P4 WiFi over SDIO.
+esp32_hosted:
+  variant: ESP32C6
+  active_high: true
+  reset_pin: GPIO54
+  clk_pin: GPIO18
+  cmd_pin: GPIO19
+  d0_pin: GPIO14
+  d1_pin: GPIO15
+  d2_pin: GPIO16
+  d3_pin: GPIO17
+
+# MIPI DSI PHY supply
+esp_ldo:
+  - voltage: 2500mV
+    channel: 3
+
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO23
+    frequency: 20kHz
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: Backlight
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+
+i2c:
+  sda: GPIO7
+  scl: GPIO8
+  frequency: 400kHz
+
+display:
+  - platform: mipi_dsi
+    model: JC4880P443
+    id: main_display
+    update_interval: never
+    auto_clear_enabled: false
+
+touchscreen:
+  - platform: gt911
+    id: main_touch
+    display: main_display

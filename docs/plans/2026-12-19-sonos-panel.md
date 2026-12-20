@@ -1,8 +1,8 @@
-# Plan: Sonos-only firmware for the 10" panel
+# Plan: Sonos-only firmware for the 4.3" panel
 
-Status: **drafted 2026-12-19, awaiting approval of the whole plan.** Every open
-question below was answered in the design session; the plan as a whole has not
-been approved yet.
+Status: **drafted 2026-12-19, revised 2026-12-20 (4.3" panel first, kitchen panel
+design, five chunks with the UI as a separate plan). Approved as a whole on
+2026-12-20.**
 
 Background, research and the reasons behind each decision:
 [`../research/2026-12-19-design-context.md`](../research/2026-12-19-design-context.md).
@@ -13,9 +13,17 @@ for releases.
 
 ## 1. Base
 
-- **Hardware:** Guition JC8012P4A1C (ESP32-P4 + ESP32-C6 over SDIO, JD9365
-  MIPI-DSI panel, GSL3680 touch), landscape 1280×800. Copy the display, touch
-  and `esp32_hosted` blocks from `~/repos/hass_config/esphome/lcars-panel.yaml`.
+- **Hardware:** Guition JC4880P443C (ESP32-P4 + ESP32-C6 over SDIO, 4.3"
+  MIPI-DSI panel, `mipi_dsi` model `JC4880P443`, GT911 touch at 0x5D), portrait
+  480×800. Copy the display, touch, backlight and `esp32_hosted` blocks from
+  `~/repos/hass_config/esphome/desk-display.yaml`. Keep the board blocks in their
+  own file, so a 10.1" board (JC8012P4A1C) can be added later.
+- **Design:** the "Modern" design of the kitchen panel in `~/repos/smac_hass`
+  (mockups: the "Modern" page of the Kitchen Panel Mockups canvas; code:
+  `kitchen_panel/components/kitchen/kitchen_ui.cpp`). Same colors, Fredoka
+  fonts and Material Design Icons, resized for 480×800 portrait. The kitchen
+  Music screen (group list left, selected group right) becomes two pages: the
+  room list, then the selected group.
 - **Firmware:** ESPHome with one custom C++ component, `sonos`. LVGL pages in
   YAML. No `api:` block. `web_server_base` serves the custom settings page; the
   standard `web_server` entity page is not used.
@@ -121,7 +129,10 @@ All configuration lives on one page so it is easy to find.
    `type: embedded`, SHA256), so the two chips never get out of step.
 6. OTA rollback (needs `safe_mode`) recovers from an image that does not boot.
 7. No beta channel.
-8. Integrity: HTTPS with certificate checks (`verify_ssl` defaults to true) plus
+8. One board for now. A second board needs its own manifest URL and its own CI
+   build: both boards are `chipFamily` ESP32-P4, so one manifest cannot tell
+   them apart.
+9. Integrity: HTTPS with certificate checks (`verify_ssl` defaults to true) plus
    MD5. No image signing, same as ESPHome's own firmware.
 
 Caution for local builds: the update check treats any version that differs from
@@ -131,14 +142,24 @@ a panel that runs a local build.
 
 ## 9. Order of work
 
-1. Protocol core in plain C++ (no ESPHome types), with a test program on the Mac
-   that runs each call against real speakers.
-2. UI mockups on a Design canvas: room list with now playing, group editor,
-   favorites, alarm overlay, alarm list, on-screen settings, setup screen with
-   the QR code, and the web settings page.
-3. ESPHome component and LVGL pages.
-4. Settings page, password and setup flow.
-5. CI release workflow and the GitHub Pages install page.
+The work is in five chunks. This plan is the overview; each chunk gets its own
+detailed plan before work on it starts. The UI (chunks 2 and 3) is a separate
+line of work with its own plan, so it can go on beside chunk 1.
+
+0. **Pre-work:** update the C6 on the 4.3" panel to esp-hosted 3.1.0 and flash
+   the base build (`esphome/sonos-panel.yaml`: board, captive portal WiFi,
+   network flash, web log, one status label).
+1. **Sonos component:** the protocol core in plain C++ (no ESPHome types, BSD
+   sockets, so the same code builds on the Mac and on ESP-IDF), a test program
+   on the Mac that runs each call against real speakers, then a thin ESPHome
+   layer (actions, triggers, logs). Test YAML on the 4.3" panel, no LVGL. Done
+   when the panel finds the speakers, follows their state from events, and
+   runs each command in section 5.
+2. **Mockups:** see
+   [`2026-12-20-mockups.md`](2026-12-20-mockups.md).
+3. **UI:** LVGL pages on top of the component, from the approved mockups.
+4. **Settings page, password and setup flow.**
+5. **CI release workflow and the GitHub Pages install page.**
 
 ## 10. Risks
 
@@ -157,3 +178,4 @@ a panel that runs a local build.
 
 - "Send diagnostics" button for remote support of family panels.
 - Local websocket API (port 1443) as a second transport.
+- 10.1" panel (JC8012P4A1C, landscape 1280×800) as a second board.
