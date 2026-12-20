@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-namespace sonos {
+namespace sonos_core {
 
 struct DiscoveredPlayer {
   std::string ip;
@@ -39,4 +39,4 @@ bool parse_device_description(const std::string &xml, DeviceInfo &info);
 // Fetches and parses /xml/device_description.xml from `ip`.
 bool read_device_info(const std::string &ip, DeviceInfo &info, std::string *error = nullptr);
 
-}  // namespace sonos
+}  // namespace sonos_core

@@ -17,7 +17,7 @@
 #include "http.h"
 #include "xml.h"
 
-namespace sonos {
+namespace sonos_core {
 
 namespace {
 
@@ -353,4 +353,4 @@ bool read_device_info(const std::string &ip, DeviceInfo &info, std::string *erro
   return true;
 }
 
-}  // namespace sonos
+}  // namespace sonos_core

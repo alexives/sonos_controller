@@ -5,7 +5,7 @@
 #include "http.h"
 #include "xml.h"
 
-namespace sonos {
+namespace sonos_core {
 
 namespace {
 
@@ -403,4 +403,4 @@ bool set_eq(const std::string &ip, const std::string &eq_type, int value, std::s
               {{"InstanceID", "0"}, {"EQType", eq_type}, {"DesiredValue", std::to_string(value)}}, error);
 }
 
-}  // namespace sonos
+}  // namespace sonos_core

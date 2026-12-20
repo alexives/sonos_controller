@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-namespace sonos {
+namespace sonos_core {
 
 struct XmlElement {
   std::string name;                          // local name
@@ -38,4 +38,4 @@ std::string xml_text(std::string_view doc, std::string_view name);
 // The direct child elements of a fragment (for example an element's inner).
 std::vector<XmlElement> xml_children(std::string_view fragment);
 
-}  // namespace sonos
+}  // namespace sonos_core

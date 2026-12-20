@@ -3,7 +3,7 @@
 #include "http.h"
 #include "xml.h"
 
-namespace sonos {
+namespace sonos_core {
 
 const Room *Topology::room(const std::string &uuid) const {
   for (const auto &r : this->rooms)
@@ -65,4 +65,4 @@ bool parse_zone_group_state(const std::string &xml, Topology &out) {
   return true;
 }
 
-}  // namespace sonos
+}  // namespace sonos_core

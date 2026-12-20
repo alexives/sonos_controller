@@ -14,7 +14,7 @@
 #include "soap.h"
 #include "topology.h"
 
-using namespace sonos;
+using namespace sonos_core;
 
 namespace {
 

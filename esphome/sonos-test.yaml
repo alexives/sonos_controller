@@ -1,0 +1,19 @@
+# Chunk 1 test build: the base build plus the sonos component. No UI for
+# Sonos; discovery, state and events show in the log (web log at
+# http://sonos-panel.local/ or USB).
+packages:
+  base: !include sonos-panel.yaml
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [sonos]
+
+logger:
+  logs:
+    sonos: DEBUG
+
+sonos:
+  discovery_interval: 5min
+  event_port: 1401

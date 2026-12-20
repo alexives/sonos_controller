@@ -2,7 +2,7 @@
 
 #include "xml.h"
 
-namespace sonos {
+namespace sonos_core {
 
 namespace {
 
@@ -66,4 +66,4 @@ bool favorite_plays_direct(const DidlItem &fav) {
          fav.res_md.find("object.item.audioItem.audioBroadcast") != std::string::npos;
 }
 
-}  // namespace sonos
+}  // namespace sonos_core

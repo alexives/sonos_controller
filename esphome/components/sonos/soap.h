@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace sonos {
+namespace sonos_core {
 
 // The UPnP services a speaker offers. Paths are the same on S1 and S2.
 enum class Service {
@@ -54,4 +54,4 @@ void soap_parse_reply(const std::string &action, int http_status, const std::str
 SoapResult soap_call(const std::string &ip, Service service, const std::string &action, const Args &args,
                      int timeout_ms = 4000);
 
-}  // namespace sonos
+}  // namespace sonos_core

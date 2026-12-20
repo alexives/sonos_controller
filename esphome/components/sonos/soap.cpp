@@ -5,7 +5,7 @@
 #include "http.h"
 #include "xml.h"
 
-namespace sonos {
+namespace sonos_core {
 
 namespace {
 
@@ -93,4 +93,4 @@ SoapResult soap_call(const std::string &ip, Service service, const std::string &
   return result;
 }
 
-}  // namespace sonos
+}  // namespace sonos_core

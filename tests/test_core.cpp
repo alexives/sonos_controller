@@ -14,7 +14,7 @@
 #include "topology.h"
 #include "xml.h"
 
-using namespace sonos;
+using namespace sonos_core;
 
 static int g_fail = 0, g_pass = 0;
 
