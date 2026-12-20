@@ -670,13 +670,18 @@ void PanelSettings::on_log_(uint8_t level, const char *tag, const char *message,
     line += message[i];
   }
   time_t t = ::time(nullptr);
+  uint32_t up = millis();
+  char buf[20];
   if (t > 1700000000) {
     ESPTime now = ESPTime::from_epoch_local(t);
-    char buf[16];
     snprintf(buf, sizeof buf, "[%02d:%02d:%02d]", now.hour, now.minute, now.second);
-    line = buf + line;
+  } else {
+    snprintf(buf, sizeof buf, "[+%u.%01us]", (unsigned) (up / 1000), (unsigned) (up / 100 % 10));
   }
+  line = buf + line;
   LockGuard guard(this->io_lock_);
+  if (up < 90000 && this->boot_lines_.size() < 150)
+    this->boot_lines_.push_back(line);
   this->log_lines_.push_back(std::move(line));
   while (this->log_lines_.size() > LOG_LINES)
     this->log_lines_.pop_front();
@@ -795,13 +800,19 @@ void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
     std::string text;
     {
       LockGuard guard(this->io_lock_);
+      if (!this->boot_lines_.empty()) {
+        text += "--- first 90 s after boot ---\n";
+        for (const auto &l : this->boot_lines_)
+          text += l + "\n";
+        text += "--- latest ---\n";
+      }
       for (const auto &l : this->log_lines_)
         text += l + "\n";
     }
     request->send(200, "text/plain; charset=utf-8", text.c_str());
   } else if (url == "/api/set") {
     std::string k = request->arg("k"), v = request->arg("v");
-    if (k.empty() || k.size() > 80 || v.size() > 80) {
+    if (k.empty() || k.size() > 80 || v.size() > 199) {
       request->send(400, "text/plain", "Bad request.");
       return;
     }
