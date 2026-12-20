@@ -55,6 +55,10 @@ posts, 54 of them HEIC):
    screen dimmed, retries after 1 then 2 minutes.
 5. The album token is in no file, commit or panel log (checked by script
    without printing it).
+6. Final firmware (89eef59), 15:36: "saver on photos=57 shown=1", a photo
+   with the clock (screenshot); the first touch closed it ("event saver"),
+   the second reached Play (dry run); the demo alarm closed it again. The
+   now-playing line is empty while the selected room is paused.
 
 Findings:
 
