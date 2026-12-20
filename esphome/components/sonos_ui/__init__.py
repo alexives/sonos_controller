@@ -13,6 +13,7 @@ import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_TIME_ID, CONF_VERSION
 
 DEPENDENCIES = ["lvgl", "network", "wifi", "sonos", "panel_settings"]
+AUTO_LOAD = ["json"]
 
 sonos_ui_ns = cg.esphome_ns.namespace("sonos_ui")
 SonosUi = sonos_ui_ns.class_("SonosUi", cg.Component)
@@ -33,6 +34,7 @@ CONF_LVGL_ID = "lvgl_id"
 CONF_SONOS_ID = "sonos_id"
 CONF_SETTINGS_ID = "settings_id"
 CONF_ART = "art"
+CONF_PHOTO = "photo"
 CONF_FAVORITE_ART = "favorite_art"
 CONF_FONTS = "fonts"
 CONF_PAGES = "pages"
@@ -55,6 +57,8 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(CONF_SETTINGS_ID): cv.use_id(PanelSettings),
             cv.Required(CONF_TIME_ID): cv.use_id(time_.RealTimeClock),
             cv.Required(CONF_ART): cv.use_id(online_image.image.OnlineImage),
+            # The screensaver's photo, 480x800 (fit, so landscape photos get bands).
+            cv.Optional(CONF_PHOTO): cv.use_id(online_image.image.OnlineImage),
             cv.Optional(CONF_FAVORITE_ART, default=[]): cv.ensure_list(
                 cv.use_id(online_image.image.OnlineImage)
             ),
@@ -81,6 +85,8 @@ async def to_code(config):
     cg.add(var.set_settings(await cg.get_variable(config[CONF_SETTINGS_ID])))
     cg.add(var.set_time(await cg.get_variable(config[CONF_TIME_ID])))
     cg.add(var.set_art(await cg.get_variable(config[CONF_ART])))
+    if CONF_PHOTO in config:
+        cg.add(var.set_photo(await cg.get_variable(config[CONF_PHOTO])))
     for art in config[CONF_FAVORITE_ART]:
         cg.add(var.add_favorite_art(await cg.get_variable(art)))
     for key in FONTS:

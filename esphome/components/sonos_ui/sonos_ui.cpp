@@ -62,6 +62,23 @@ enum Kind : int {
   K_FAV,
   K_SNOOZE,
   K_STOP_ALARM,
+  K_ROW_FAVS,
+  K_SAVER,
+};
+
+#ifdef USE_SONOS_UI_DEBUG
+static const char *const KIND_NAMES[] = {
+    "settings", "groups",   "favs",      "back",          "prev",        "play",       "next",
+    "shuffle",  "repeat",   "xfade",     "vol",           "vol_press",   "slider_up",  "row",
+    "mini_prev", "mini_play", "mini_next", "mini_vol",    "mini_vol_press", "member_vol", "member_vol_press",
+    "remove",   "add_toggle", "group_all", "cand_add",    "fav",         "snooze",     "stop_alarm",
+    "row_favs", "saver",
+};
+#endif
+
+// What NVS holds for the last selected room.
+struct LastRoom {
+  char uuid[48];
 };
 
 #ifdef USE_SONOS_UI_DEBUG
@@ -79,6 +96,10 @@ class DebugHandler : public AsyncWebHandler {
       request->send(200, "text/plain", buf);
       return;
     }
+    if (request->hasArg("events")) {
+      request->send(200, "text/plain", this->ui_->debug_events().c_str());
+      return;
+    }
     if (request->hasArg("token") || request->hasArg("password")) {
       // Development only: the sign-in token or password, for testing the
       // settings page.
@@ -86,7 +107,7 @@ class DebugHandler : public AsyncWebHandler {
       return;
     }
     std::string q;
-    for (const char *k : {"page", "row", "add", "alarm", "toast", "room", "demo"}) {
+    for (const char *k : {"dry", "page", "row", "add", "alarm", "toast", "room", "demo", "tap", "drag", "saver"}) {
       if (request->hasParam(k))
         q += std::string(k) + "=" + request->arg(k).c_str() + "&";
     }
@@ -112,6 +133,9 @@ static lv_obj_t *box(lv_obj_t *parent, int w, int h, int64_t bg = -1, int radius
   }
   lv_obj_set_style_radius(o, radius, 0);
   lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+  // LVGL objects take touches by default: a plain box inside a button would
+  // take the tap and the button would never see it.
+  lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
   return o;
 }
 
@@ -352,6 +376,32 @@ void SonosUi::setup() {
   this->build_static_pages_();
   this->build_overlay_();
 
+  // The last selected room, kept across restarts. A default room picked on
+  // the settings page wins at start.
+  this->last_room_pref_ = global_preferences->make_preference<LastRoom>(fnv1_hash("sonos_ui_last_room"), true);
+  LastRoom lr{};
+  if (this->last_room_pref_.load(&lr)) {
+    lr.uuid[sizeof lr.uuid - 1] = 0;
+    this->sel_room_ = this->last_room_saved_ = lr.uuid;
+    ESP_LOGI(TAG, "Last selected room: %s", lr.uuid);
+    this->note_(std::string("boot: last room ") + lr.uuid);
+  } else {
+    this->note_("boot: no last room");
+  }
+  if (this->settings_ != nullptr && !this->settings_->default_room().empty())
+    this->sel_room_ = this->settings_->default_room();
+
+#ifdef USE_SONOS_UI_DEBUG
+  // A second pointer for /ui?tap= and /ui?drag=: presses go through LVGL's
+  // own hit test, as a finger does.
+  this->tap_indev_ = lv_indev_create();
+  lv_indev_set_type(this->tap_indev_, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_user_data(this->tap_indev_, this);
+  lv_indev_set_read_cb(this->tap_indev_, [](lv_indev_t *indev, lv_indev_data_t *data) {
+    static_cast<SonosUi *>(lv_indev_get_user_data(indev))->debug_indev_read_(data);
+  });
+#endif
+
   auto mark = [this](core::Change kind) {
     this->sonos_->add_on_change_callback(kind, [this, kind](const std::string &id, const std::string &text) {
       switch (kind) {
@@ -401,6 +451,24 @@ void SonosUi::setup() {
       this->dirty_home_ = true;
     });
   }
+  if (this->photo_ != nullptr) {
+    this->photo_->add_on_finished_callback([this](bool) {
+      this->photo_errors_ = 0;
+      this->photo_shown_ = true;
+      lv_image_set_src(this->saver_img_, this->photo_->get_lv_image_dsc());
+      show(this->saver_img_, true);
+    });
+    this->photo_->add_on_error_callback([this]() {
+      // No URL in the log: photo links open the album's photos.
+      ESP_LOGW(TAG, "Photo download failed");
+      // Photo URLs expire after about 2 hours: list the album again after
+      // two failures in a row.
+      if (++this->photo_errors_ >= 2) {
+        this->photo_errors_ = 0;
+        this->album_asked_ = false;
+      }
+    });
+  }
   this->fav_art_url_.assign(this->fav_art_.size(), "");
   this->fav_art_ok_.assign(this->fav_art_.size(), false);
   for (size_t i = 0; i < this->fav_art_.size(); i++) {
@@ -408,7 +476,8 @@ void SonosUi::setup() {
       this->fav_art_ok_[i] = true;
       if (this->fav_art_busy_ == (int) i)
         this->fav_art_busy_ = -1;
-      this->dirty_favs_ = true;
+      // Not a rebuild of the grid: that deletes the tile under a finger.
+      this->fav_art_new_ = true;
       this->load_next_fav_art_();
     });
     this->fav_art_[i]->add_on_error_callback([this, i]() {
@@ -609,7 +678,7 @@ void SonosUi::build_static_pages_() {
     this->on_(back, K_BACK, 0, this->ev_static_);
     this->groups_list_ = box(c, 440, 1);
     lv_obj_set_flex_grow(this->groups_list_, 1);
-    lv_obj_add_flag(this->groups_list_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(this->groups_list_, (lv_obj_flag_t) (LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
     lv_obj_set_scroll_dir(this->groups_list_, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(this->groups_list_, LV_SCROLLBAR_MODE_OFF);
     pad(this->groups_list_, 0, 0, 20, 0);
@@ -624,7 +693,7 @@ void SonosUi::build_static_pages_() {
     this->favs_title_sub_ = text_w(col, this->f_("f15m"), MUTED, 280, "");
     lv_obj_t *scroll = box(c, 440, 1);
     lv_obj_set_flex_grow(scroll, 1);
-    lv_obj_add_flag(scroll, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(scroll, (lv_obj_flag_t) (LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
     lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_OFF);
     pad(scroll, 0, 0, 20, 0);
@@ -674,7 +743,44 @@ void SonosUi::build_static_pages_() {
   }
 }
 
+// Photos over every page, under the alarm and the toast. The first touch
+// only closes it.
+void SonosUi::build_saver_() {
+  this->saver_ = box(lv_layer_top(), 480, 800, 0x000000);
+  lv_obj_add_flag(this->saver_, LV_OBJ_FLAG_CLICKABLE);
+  this->on_(this->saver_, K_SAVER, 0, this->ev_static_, LV_EVENT_PRESSED);
+  this->saver_img_ = lv_image_create(this->saver_);
+  lv_obj_center(this->saver_img_);
+  show(this->saver_img_, false);
+  // A dark fade at the bottom, so the clock reads on a light photo.
+  lv_obj_t *shade = box(this->saver_, 480, 260, 0x000000);
+  lv_obj_set_style_bg_opa(shade, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_bg_grad_color(shade, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_grad_dir(shade, LV_GRAD_DIR_VER, 0);
+  lv_obj_set_style_bg_opa(shade, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_main_opa(shade, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_bg_grad_opa(shade, 190, 0);
+  lv_obj_align(shade, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_t *col = box(this->saver_, 440, LV_SIZE_CONTENT);
+  flex(col, LV_FLEX_FLOW_COLUMN, 2, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+  lv_obj_align(col, LV_ALIGN_BOTTOM_LEFT, 20, -28);
+  lv_obj_t *t = box(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  flex(t, LV_FLEX_FLOW_ROW, 10, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END);
+  this->saver_clock_ = text(t, this->f_("d120"), WHITE, "");
+  this->saver_ampm_ = text(t, this->f_("f36s"), WHITE, "");
+  lv_obj_set_style_pad_bottom(this->saver_ampm_, 18, 0);
+  this->saver_np_ = text_w(col, this->f_("f20s"), WHITE, 440, "");
+  this->saver_offline_ = box(this->saver_, LV_SIZE_CONTENT, 34, CORAL.a, 17);
+  pad(this->saver_offline_, 0, 14, 0, 14);
+  flex(this->saver_offline_, LV_FLEX_FLOW_ROW, 0, LV_FLEX_ALIGN_CENTER);
+  text(this->saver_offline_, this->f_("f16s"), CORAL.ink, "Offline");
+  lv_obj_align(this->saver_offline_, LV_ALIGN_TOP_RIGHT, -20, 20);
+  show(this->saver_offline_, false);
+  show(this->saver_, false);
+}
+
 void SonosUi::build_overlay_() {
+  this->build_saver_();
   lv_obj_t *top = lv_layer_top();
   this->alarm_ = box(top, 480, 800);
   set_grad(this->alarm_, NOW1, BG, LV_GRAD_DIR_VER);
@@ -811,9 +917,12 @@ void SonosUi::loop() {
 #endif
   this->refresh_clock_();
   this->refresh_setup_();
+  this->save_last_room_();
 
-  this->check_dim_();
   State s = this->sonos_->snapshot();
+  this->check_album_(now);
+  this->check_saver_(s, now);
+  this->check_dim_();
   this->check_timeout_(s);
   if (this->dirty_alarm_) {
     this->dirty_alarm_ = false;
@@ -822,6 +931,17 @@ void SonosUi::loop() {
   if (this->dirty_home_ && this->page_now_ == HOME) {
     this->dirty_home_ = false;
     this->refresh_home_(s);
+  }
+  // No rebuild while a finger is down: it deletes the object under it and
+  // the tap is lost.
+  bool down = false;
+  for (lv_indev_t *i = lv_indev_get_next(nullptr); i != nullptr; i = lv_indev_get_next(i))
+    down = down || lv_indev_get_state(i) == LV_INDEV_STATE_PRESSED;
+  if (down)
+    return;
+  if (this->fav_art_new_ && this->page_now_ == FAVORITES) {
+    this->fav_art_new_ = false;
+    this->place_fav_art_();
   }
   if (this->dirty_groups_ && this->page_now_ == GROUPS && !this->dragging_) {
     this->dirty_groups_ = false;
@@ -835,6 +955,19 @@ void SonosUi::loop() {
     this->dirty_settings_ = false;
     this->refresh_settings_(s);
   }
+}
+
+// ESPHome writes saved preferences to flash at most once a minute
+// (flash_write_interval), so a change of room costs no flash write at once.
+void SonosUi::save_last_room_() {
+  if (this->sel_room_.empty() || this->sel_room_ == this->last_room_saved_)
+    return;
+  LastRoom lr{};
+  strncpy(lr.uuid, this->sel_room_.c_str(), sizeof lr.uuid - 1);
+  bool ok = this->last_room_pref_.save(&lr);
+  this->note_("save last room " + this->sel_room_ + (ok ? "" : " failed"));
+  if (ok)
+    this->last_room_saved_ = this->sel_room_;
 }
 
 void SonosUi::refresh_clock_() {
@@ -881,7 +1014,9 @@ void SonosUi::check_dim_() {
     return;
   uint32_t idle = lv_display_get_inactive_time(nullptr);
   uint32_t after = this->settings_->dim_after_s() * 1000;
-  bool dim = after != 0 && idle >= after && this->alarm_coord_.empty() && this->page_now_ != SETUP;
+  // With photos, the photos replace the dim.
+  bool dim = after != 0 && idle >= after && this->alarm_coord_.empty() && this->page_now_ != SETUP &&
+             !this->saver_on_ && !this->saver_ready_();
   if (dim == this->dimmed_)
     return;
   this->dimmed_ = dim;
@@ -1078,6 +1213,8 @@ void SonosUi::refresh_alarm_(const State &s) {
   }
   if (this->alarm_coord_ != ring->coordinator)
     ESP_LOGI(TAG, "Alarm overlay for %s", ring->display_name.c_str());
+  if (this->saver_on_)
+    this->close_saver_();
   this->alarm_coord_ = ring->coordinator;
   std::string hm, ampm;
   alarm_clock(ring->alarm.start_time.empty() ? "07:00:00" : ring->alarm.start_time, hm, ampm);
@@ -1112,7 +1249,7 @@ void SonosUi::refresh_settings_(const State &s) {
     this->qr_settings_text_ = qr;
     lv_qrcode_update(this->qr_settings_, qr.c_str(), qr.size());
   }
-  std::string room = "Not set";
+  std::string room = "Last selected";
   if (this->settings_ != nullptr) {
     const RoomState *r = s.room(this->settings_->default_room());
     if (r != nullptr)
@@ -1133,7 +1270,24 @@ void SonosUi::refresh_settings_(const State &s) {
 
 // ---------------------------------------------------------------- groups
 
-void SonosUi::rebuild_groups_(const State &s) {
+void SonosUi::rebuild_groups_(const State &state) {
+  const State *sp = &state;
+  State demo;
+  if (this->home_demo_ == "group" && this->selected_(state) != nullptr) {
+    // Development preview: one more room in the selected group, on screen
+    // only, to test the member rows with no change to the speakers.
+    demo = state;
+    std::string sel = this->selected_(state)->coordinator;
+    for (auto &g : demo.groups) {
+      if (g.hidden || g.coordinator == sel || g.members.size() != 1)
+        continue;
+      const_cast<GroupState *>(demo.group(sel))->members.push_back(g.members[0]);
+      g.hidden = true;
+      break;
+    }
+    sp = &demo;
+  }
+  const State &s = *sp;
   lv_obj_t *list = this->groups_list_;
   int32_t scroll = lv_obj_get_scroll_y(list);
   lv_obj_clean(list);
@@ -1272,6 +1426,11 @@ void SonosUi::rebuild_groups_(const State &s) {
     text(all, this->f_("i20"), INK, ICON_GRID);
     text(all, this->f_("f18s"), INK, "Group all");
     this->on_(all, K_GROUP_ALL, row, this->ev_groups_);
+    lv_obj_t *fv = button(in, 416, 56, WHITE, 28);
+    lv_obj_set_style_pad_column(fv, 10, 0);
+    text(fv, this->f_("i20"), INK, ICON_STAR);
+    text(fv, this->f_("f18s"), INK, "Favorites");
+    this->on_(fv, K_ROW_FAVS, row, this->ev_groups_);
 
     if (this->adding_) {
       lv_obj_t *t = text_w(in, this->f_("f18s"), WHITE, 404, ("Add to " + name).c_str());
@@ -1325,6 +1484,9 @@ void SonosUi::rebuild_favorites_(const State &s) {
   lv_obj_clean(grid);
   this->ev_favs_.clear();
   this->fav_ids_.clear();
+  this->fav_tile_art_.clear();
+  this->fav_tile_slot_.clear();
+  this->fav_tile_img_.clear();
   const GroupState *sel = this->selected_(s);
   set_text(this->favs_title_sub_, sel != nullptr ? "Plays on " + this->group_name_(s, *sel) : "No speakers found");
   if (sel == nullptr)
@@ -1359,6 +1521,9 @@ void SonosUi::rebuild_favorites_(const State &s) {
         this->fav_art_ok_[slot] = false;
       }
     }
+    this->fav_tile_art_.push_back(art);
+    this->fav_tile_slot_.push_back(slot);
+    this->fav_tile_img_.push_back(slot >= 0 && this->fav_art_ok_[slot]);
     if (slot >= 0 && this->fav_art_ok_[slot]) {
       lv_obj_t *img = lv_image_create(art);
       lv_image_set_src(img, this->fav_art_[slot]->get_lv_image_dsc());
@@ -1384,10 +1549,167 @@ void SonosUi::rebuild_favorites_(const State &s) {
   lv_obj_scroll_to_y(grid, scroll, LV_ANIM_OFF);
 }
 
+// Put art that loaded since the grid was built into its tiles.
+void SonosUi::place_fav_art_() {
+  for (size_t t = 0; t < this->fav_tile_art_.size(); t++) {
+    int slot = this->fav_tile_slot_[t];
+    if (this->fav_tile_img_[t] || slot < 0 || !this->fav_art_ok_[slot])
+      continue;
+    lv_obj_t *art = this->fav_tile_art_[t];
+    lv_obj_clean(art);
+    lv_obj_set_style_bg_grad_dir(art, LV_GRAD_DIR_NONE, 0);
+    lv_obj_t *img = lv_image_create(art);
+    lv_image_set_src(img, this->fav_art_[slot]->get_lv_image_dsc());
+    lv_obj_center(img);
+    this->fav_tile_img_[t] = true;
+  }
+}
+
+// ---------------------------------------------------------------- screensaver
+
+static const uint32_t PHOTO_EVERY_MS = 60 * 1000;
+static const uint32_t ALBUM_EVERY_MS = 2 * 60 * 60 * 1000;  // photo URLs last about 2 h
+
+bool SonosUi::saver_ready_() const {
+  return this->settings_ != nullptr && this->album_hash_ != 0 && this->settings_->photos_after_s() != 0 &&
+         (!this->photo_urls_.empty() || this->photo_shown_);
+}
+
+// Lists the album in its own task: at start, every 2 hours, after a new
+// link, and after photo downloads fail.
+void SonosUi::check_album_(uint32_t now) {
+  if (this->settings_ == nullptr || this->photo_ == nullptr)
+    return;
+  std::string link = this->settings_->photos_after_s() != 0 ? this->settings_->album_link() : "";
+  uint32_t h = link.empty() ? 0 : fnv1_hash(link);
+  if (h != this->album_hash_) {
+    this->album_hash_ = h;
+    this->photo_urls_.clear();
+    this->photo_shown_ = false;
+    show(this->saver_img_, false);
+    this->album_asked_ = false;
+    if (h == 0 && this->saver_on_)
+      this->close_saver_();
+  }
+  PStringList urls;
+  std::string error;
+  if (this->album_.take(urls, error)) {
+    this->album_busy_ = false;
+    if (!error.empty())
+      ESP_LOGW(TAG, "Photo album: %s", error.c_str());
+    if (!urls.empty() && h != 0) {
+      // Shuffled, so each photo shows once a round.
+      for (size_t i = urls.size() - 1; i > 0; i--)
+        std::swap(urls[i], urls[random_uint32() % (i + 1)]);
+      this->photo_urls_.swap(urls);
+      this->photo_index_ = 0;
+      ESP_LOGI(TAG, "Photo album: %u photos", (unsigned) this->photo_urls_.size());
+    }
+  }
+  bool due = !this->album_asked_ || now - this->last_album_ > ALBUM_EVERY_MS;
+  if (h != 0 && !this->album_busy_ && due && network::is_connected()) {
+    this->album_asked_ = true;
+    this->last_album_ = now;
+    if (this->album_.start(link))
+      this->album_busy_ = true;
+  }
+}
+
+void SonosUi::next_photo_() {
+  if (this->photo_urls_.empty() || this->photo_ == nullptr || this->photo_->is_decoding())
+    return;
+  if (this->photo_index_ >= this->photo_urls_.size())
+    this->photo_index_ = 0;
+  const PString &url = this->photo_urls_[this->photo_index_++];
+  this->photo_->set_url(std::string(url.c_str(), url.size()));
+  this->photo_->update();
+}
+
+void SonosUi::open_saver_() {
+  ESP_LOGI(TAG, "Photos on");
+  this->saver_on_ = true;
+  this->saver_shown_at_ = millis();
+  this->last_photo_ = 0;
+  show(this->saver_, true);
+  lv_obj_move_foreground(this->toast_box_);
+}
+
+void SonosUi::close_saver_() {
+  if (!this->saver_on_)
+    return;
+  ESP_LOGI(TAG, "Photos off");
+  this->saver_on_ = false;
+  show(this->saver_, false);
+  if (this->page_now_ != HOME && this->page_now_ != SETUP) {
+    this->adding_ = false;
+    this->show_page_(HOME);
+  }
+  this->dirty_home_ = true;
+  this->last_action_ = millis();
+}
+
+void SonosUi::check_saver_(const State &s, uint32_t now) {
+  if (!this->saver_on_) {
+    if (!this->saver_ready_() || !this->alarm_coord_.empty() || this->page_now_ == SETUP)
+      return;
+    uint32_t idle = lv_display_get_inactive_time(nullptr);
+    if (idle < this->settings_->photos_after_s() * 1000)
+      return;
+    this->open_saver_();
+  }
+  if (this->last_photo_ == 0 || now - this->last_photo_ > PHOTO_EVERY_MS) {
+    this->last_photo_ = now;
+    this->next_photo_();
+  }
+  // Clock and what plays in the selected room.
+  if (this->time_ != nullptr && this->time_->now().is_valid()) {
+    ESPTime t = this->time_->now();
+    char buf[8];
+    snprintf(buf, sizeof buf, "%d:%02d", t.hour % 12 == 0 ? 12 : t.hour % 12, t.minute);
+    set_text(this->saver_clock_, buf);
+    set_text(this->saver_ampm_, t.hour < 12 ? "AM" : "PM");
+  }
+  std::string np;
+  const GroupState *g = this->selected_(s);
+  if (g != nullptr) {
+    std::string name = this->group_name_(s, *g);
+    Info inf = info_of(s, *g, name);
+    if (inf.kind != Info::IDLE && inf.kind != Info::OFFLINE && !inf.paused)
+      np = name + " \xC2\xB7 " + inf.title;
+  }
+  set_text(this->saver_np_, np);
+  auto *wifi = wifi::global_wifi_component;
+  show(this->saver_offline_, wifi != nullptr && !wifi->is_connected());
+}
+
 // ---------------------------------------------------------------- events
+
+bool SonosUi::may_send_(const char *what, const std::string &target) {
+#ifdef USE_SONOS_UI_DEBUG
+  if (this->dry_until_ != 0 && (int32_t) (millis() - this->dry_until_) < 0) {
+    ESP_LOGI(TAG, "Dry run: would send %s to %s", what, target.c_str());
+    this->note_(std::string("would send ") + what);
+    return false;
+  }
+#endif
+  return true;
+}
+
+void SonosUi::note_(const std::string &line) {
+#ifdef USE_SONOS_UI_DEBUG
+  LockGuard guard(this->debug_lock_);
+  this->debug_events_.push_back(line);
+  while (this->debug_events_.size() > 60)
+    this->debug_events_.pop_front();
+#endif
+}
 
 void SonosUi::handle_(int kind, int index, lv_event_t *e) {
   this->last_action_ = millis();
+#ifdef USE_SONOS_UI_DEBUG
+  if (kind >= 0 && kind < (int) (sizeof KIND_NAMES / sizeof KIND_NAMES[0]))
+    this->note_(std::string("event ") + KIND_NAMES[kind] + " " + std::to_string(index));
+#endif
   State s = this->sonos_->snapshot();
   auto &ctl = this->sonos_->controller();
   const GroupState *sel = this->selected_(s);
@@ -1398,6 +1720,9 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
     if (g == nullptr)
       return;
     Info inf = info_of(s, *g, "");
+    const char *what = !inf.paused ? (g->actions.pause ? "pause" : "stop") : "play";
+    if (!this->may_send_(what, g->coordinator))
+      return;
     if (!inf.paused)
       g->actions.pause ? ctl.pause(g->coordinator) : ctl.stop_playback(g->coordinator);
     else
@@ -1421,18 +1746,18 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
       this->show_page_(HOME);
       break;
     case K_PREV:
-      if (sel != nullptr)
+      if (sel != nullptr && this->may_send_("previous", sel->coordinator))
         ctl.previous(sel->coordinator);
       break;
     case K_NEXT:
-      if (sel != nullptr)
+      if (sel != nullptr && this->may_send_("next", sel->coordinator))
         ctl.next(sel->coordinator);
       break;
     case K_PLAY:
       toggle_play(sel);
       break;
     case K_SHUFFLE:
-      if (sel != nullptr)
+      if (sel != nullptr && this->may_send_("shuffle", sel->coordinator))
         ctl.set_play_mode(sel->coordinator, !sel->shuffle, sel->repeat);
       break;
     case K_REPEAT:
@@ -1441,22 +1766,23 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
         core::Repeat next = sel->repeat == core::Repeat::OFF ? core::Repeat::ALL
                             : sel->repeat == core::Repeat::ALL && sel->play_modes.repeat_one ? core::Repeat::ONE
                                                                                              : core::Repeat::OFF;
-        ctl.set_play_mode(sel->coordinator, sel->shuffle, next);
+        if (this->may_send_("repeat", sel->coordinator))
+          ctl.set_play_mode(sel->coordinator, sel->shuffle, next);
       }
       break;
     case K_XFADE:
-      if (sel != nullptr)
+      if (sel != nullptr && this->may_send_("crossfade", sel->coordinator))
         ctl.set_crossfade(sel->coordinator, !sel->crossfade);
       break;
     case K_VOL_PRESS:
       this->dragging_ = true;
-      if (sel != nullptr)
+      if (sel != nullptr && this->may_send_("begin_group_volume", sel->coordinator))
         ctl.begin_group_volume(sel->coordinator);
       break;
     case K_VOL: {
       int v = lv_slider_get_value((lv_obj_t *) lv_event_get_target(e));
       set_text(this->h_.vol_num, std::to_string(v));
-      if (sel != nullptr)
+      if (sel != nullptr && this->may_send_("group_volume", sel->coordinator))
         ctl.set_group_volume(sel->coordinator, v);
       break;
     }
@@ -1475,11 +1801,11 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
       break;
     }
     case K_MINI_PREV:
-      if (auto *g = row_group(index))
+      if (auto *g = row_group(index); g != nullptr && this->may_send_("previous", g->coordinator))
         ctl.previous(g->coordinator);
       break;
     case K_MINI_NEXT:
-      if (auto *g = row_group(index))
+      if (auto *g = row_group(index); g != nullptr && this->may_send_("next", g->coordinator))
         ctl.next(g->coordinator);
       break;
     case K_MINI_PLAY:
@@ -1487,7 +1813,7 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
       break;
     case K_MINI_VOL_PRESS:
       this->dragging_ = true;
-      if (auto *g = row_group(index))
+      if (auto *g = row_group(index); g != nullptr && this->may_send_("begin_group_volume", g->coordinator))
         ctl.begin_group_volume(g->coordinator);
       break;
     case K_MINI_VOL: {
@@ -1496,7 +1822,7 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
       lv_obj_t *num = lv_obj_get_child(lv_obj_get_parent(sl), 2);
       if (num != nullptr)
         lv_label_set_text(num, std::to_string(v).c_str());
-      if (auto *g = row_group(index))
+      if (auto *g = row_group(index); g != nullptr && this->may_send_("group_volume", g->coordinator))
         ctl.set_group_volume(g->coordinator, v);
       break;
     }
@@ -1509,12 +1835,12 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
       lv_obj_t *num = lv_obj_get_child(lv_obj_get_parent(sl), 1);
       if (num != nullptr)
         lv_label_set_text(num, std::to_string(v).c_str());
-      if (index < (int) this->member_uuid_.size())
+      if (index < (int) this->member_uuid_.size() && this->may_send_("room_volume", this->member_uuid_[index]))
         ctl.set_room_volume(this->member_uuid_[index], v);
       break;
     }
     case K_REMOVE:
-      if (index < (int) this->member_uuid_.size())
+      if (index < (int) this->member_uuid_.size() && this->may_send_("leave", this->member_uuid_[index]))
         ctl.leave(this->member_uuid_[index]);
       break;
     case K_ADD_TOGGLE:
@@ -1523,19 +1849,22 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
       break;
     case K_GROUP_ALL:
       if (auto *g = row_group(index)) {
-        ctl.group_all(g->coordinator);
+        if (this->may_send_("group_all", g->coordinator))
+          ctl.group_all(g->coordinator);
         const RoomState *c = s.room(g->coordinator);
         this->toast_("Every room joined " + (c != nullptr ? c->label : this->group_name_(s, *g)));
       }
       break;
     case K_CAND_ADD:
-      if (index < (int) this->cand_uuid_.size() && !this->open_row_.empty())
+      if (index < (int) this->cand_uuid_.size() && !this->open_row_.empty() &&
+          this->may_send_("join", this->cand_uuid_[index]))
         ctl.join(this->cand_uuid_[index], this->open_row_);
       break;
     case K_FAV:
       if (sel != nullptr && index < (int) this->fav_ids_.size()) {
         const core::Favorite *f = s.favorite(this->fav_ids_[index]);
-        ctl.play_favorite(sel->coordinator, this->fav_ids_[index]);
+        if (this->may_send_("play_favorite", sel->coordinator))
+          ctl.play_favorite(sel->coordinator, this->fav_ids_[index]);
         std::string t = f != nullptr ? f->title : "";
         if (t.size() > 26)
           t = t.substr(0, 24) + "\xE2\x80\xA6";
@@ -1544,15 +1873,28 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
         this->show_page_(HOME);
       }
       break;
+    case K_ROW_FAVS:
+      if (auto *g = row_group(index)) {
+        this->sel_room_ = g->coordinator;
+        this->adding_ = false;
+        this->dirty_home_ = this->dirty_favs_ = true;
+        this->show_page_(FAVORITES);
+      }
+      break;
+    case K_SAVER:
+      this->close_saver_();
+      break;
     case K_SNOOZE:
       if (!this->alarm_coord_.empty()) {
-        ctl.snooze_alarm(this->alarm_coord_, SNOOZE_MINUTES);
+        if (this->may_send_("snooze", this->alarm_coord_))
+          ctl.snooze_alarm(this->alarm_coord_, SNOOZE_MINUTES);
         this->toast_("Snoozed for 9 minutes");
       }
       break;
     case K_STOP_ALARM:
       if (!this->alarm_coord_.empty()) {
-        ctl.stop_alarm(this->alarm_coord_);
+        if (this->may_send_("stop_alarm", this->alarm_coord_))
+          ctl.stop_alarm(this->alarm_coord_);
         this->toast_("Alarm stopped");
       }
       break;
@@ -1568,6 +1910,37 @@ std::string SonosUi::debug_secret(bool password) {
   if (this->settings_ == nullptr)
     return "";
   return password ? this->settings_->password() : this->settings_->token();
+}
+
+std::string SonosUi::debug_events() {
+  LockGuard guard(this->debug_lock_);
+  std::string out;
+  for (const auto &l : this->debug_events_)
+    out += l + "\n";
+  this->debug_events_.clear();
+  return out;
+}
+
+void SonosUi::debug_indev_read_(lv_indev_data_t *data) {
+  if (this->tap_steps_.empty()) {
+    data->point.x = this->tap_x_;
+    data->point.y = this->tap_y_;
+    data->state = LV_INDEV_STATE_RELEASED;
+    return;
+  }
+  uint32_t now = millis();
+  const TapStep st = this->tap_steps_.front();
+  if (!this->tap_started_) {
+    this->tap_started_ = true;
+    this->tap_step_start_ = now;
+  }
+  data->point.x = this->tap_x_ = st.x;
+  data->point.y = this->tap_y_ = st.y;
+  data->state = st.pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+  if (now - this->tap_step_start_ >= st.ms) {
+    this->tap_steps_.pop_front();
+    this->tap_started_ = false;
+  }
 }
 
 void SonosUi::debug_request(const std::string &query) {
@@ -1595,7 +1968,35 @@ void SonosUi::run_debug_() {
       if (eq == std::string::npos)
         continue;
       std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
-      if (k == "page") {
+      if (k == "dry") {
+        // A dry run ends by itself after 10 minutes, so real touches work
+        // again if a test stops early.
+        this->dry_until_ = v == "1" ? (millis() + 600000) | 1 : 0;
+        ESP_LOGI(TAG, "Dry run %s", this->dry_until_ != 0 ? "on" : "off");
+      } else if (k == "tap" || k == "drag") {
+        int c[4] = {0, 0, 0, 0};
+        int n = sscanf(v.c_str(), "%d,%d,%d,%d", &c[0], &c[1], &c[2], &c[3]);
+        if (k == "tap" && n >= 2) {
+          this->tap_steps_.push_back({(int16_t) c[0], (int16_t) c[1], true, 120});
+          this->tap_steps_.push_back({(int16_t) c[0], (int16_t) c[1], false, 80});
+        } else if (k == "drag" && n == 4) {
+          this->tap_steps_.push_back({(int16_t) c[0], (int16_t) c[1], true, 150});
+          for (int i = 1; i <= 10; i++)
+            this->tap_steps_.push_back({(int16_t) (c[0] + (c[2] - c[0]) * i / 10),
+                                        (int16_t) (c[1] + (c[3] - c[1]) * i / 10), true, 40});
+          this->tap_steps_.push_back({(int16_t) c[2], (int16_t) c[3], true, 150});
+          this->tap_steps_.push_back({(int16_t) c[2], (int16_t) c[3], false, 80});
+        }
+        this->note_("press " + k + " " + v);
+      } else if (k == "saver") {
+        if (v == "1" && this->saver_ready_())
+          this->open_saver_();
+        else if (v == "0")
+          this->close_saver_();
+        this->note_(std::string("saver ") + (this->saver_on_ ? "on" : "off") +
+                    " photos=" + std::to_string(this->photo_urls_.size()) + " shown=" +
+                    (this->photo_shown_ ? "1" : "0"));
+      } else if (k == "page") {
         this->show_page_((Page) atoi(v.c_str()));
       } else if (k == "row") {
         this->handle_(K_ROW, atoi(v.c_str()), nullptr);

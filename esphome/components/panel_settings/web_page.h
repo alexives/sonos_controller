@@ -62,6 +62,15 @@ static const char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <option value="0">Never</option></select></label>
 <label class="f">Time zone<select id="tz"></select></label>
 </section>
+<section><h2>Photo album</h2>
+<span class="note">Photos from a shared iCloud album show when nobody uses the panel. In the Photos app, turn on "Public Website" for the album and copy its link.</span>
+<label class="f">Album link<input id="album" type="url" autocomplete="off" placeholder="https://www.icloud.com/sharedalbum/#..."></label>
+<div style="display:flex;gap:10px;align-items:center"><button type="button" id="album_btn">Save link</button><button type="button" id="album_rm">Remove link</button><span class="note" id="album_st"></span></div>
+<label class="f">Start photos after<select id="photos_after">
+<option value="60">1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option>
+<option value="0">Never</option></select></label>
+<span class="note">With no album link, the screen dims as set above.</span>
+</section>
 <section id="updates"><h2>Updates</h2>
 <div id="upd" style="display:none;background:linear-gradient(135deg,#FFD36B,#FF9F6B);color:#2A1400;border-radius:18px;padding:12px 14px;align-items:center;justify-content:space-between;gap:12px">
 <span style="display:flex;flex-direction:column;line-height:1.2"><span style="font-size:17px;font-weight:600" id="upd_t">Update available</span><span style="font-size:14px;font-weight:500" id="upd_v"></span></span>
@@ -99,10 +108,12 @@ function render(s){
  $('favs').innerHTML=s.favs.map((f,i)=>'<label class="row">'+(f.art?'<img class="art" loading="lazy" src="'+esc(f.art)+'" alt="">':'<span class="art" style="background:'+hue(i)+'"></span>')+'<span class="t"><span class="n">'+esc(f.t)+'</span><span class="s">'+esc(f.svc)+'</span></span><input type="checkbox" data-fav="'+f.key+'"'+(f.shown?' checked':'')+'></label>').join('');
  document.querySelectorAll('[data-room]').forEach(e=>e.onchange=()=>set('room:'+e.dataset.room,e.checked?'0':'1'));
  document.querySelectorAll('[data-fav]').forEach(e=>e.onchange=()=>set('fav:'+e.dataset.fav,e.checked?'0':'1'));
- $('default_room').innerHTML='<option value="">First room</option>'+s.rooms.filter(r=>r.shown).map(r=>'<option value="'+esc(r.uuid)+'">'+esc(r.name)+'</option>').join('');
+ $('default_room').innerHTML='<option value="">Last selected room</option>'+s.rooms.filter(r=>r.shown).map(r=>'<option value="'+esc(r.uuid)+'">'+esc(r.name)+'</option>').join('');
  $('default_room').value=s.default_room;
  $('return_timeout').value=String(s.return_timeout);
  $('dim_after').value=String(s.dim_after);
+ $('photos_after').value=String(s.photos_after);
+ $('album_st').textContent=s.album_set?'A link is saved.':'No link saved.';$('album_rm').style.display=s.album_set?'':'none';
  $('tz').innerHTML=s.zones.map(z=>'<option>'+esc(z)+'</option>').join('');$('tz').value=s.tz;
  $('auto_update').checked=s.auto_update;$('update_time').value=String(s.update_hour).padStart(2,'0')+':00';
  $('updates').style.display=s.updates?'':'none';
@@ -116,7 +127,9 @@ let last='';
 async function load(){if(busy)return;try{const r=await fetch('/api/state');if(r.status==401){location.reload();return}
  const t=await r.text();if(t==last||(document.activeElement&&document.activeElement.tagName=='SELECT'))return;last=t;render(JSON.parse(t))}catch(e){}}
 async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
-for(const k of ['default_room','return_timeout','dim_after','tz'])$(k).onchange=e=>set(k,e.target.value);
+$('album_btn').onclick=()=>{const v=$('album').value.trim();if(v){set('album',v);$('album').value='';setTimeout(load,800)}};
+$('album_rm').onclick=()=>{set('album','');setTimeout(load,800)};
+for(const k of ['default_room','return_timeout','dim_after','photos_after','tz'])$(k).onchange=e=>set(k,e.target.value);
 $('upd_btn').onclick=()=>{set('install','1');toast('Installing. The panel restarts when it is done.')};
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
 $('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));

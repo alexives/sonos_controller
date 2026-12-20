@@ -47,6 +47,15 @@ struct Stored {
   uint32_t hidden_favorites[MAX_HIDDEN_FAVORITES];
 };
 
+// The screensaver settings, in their own blob so that the main one keeps its
+// size (a new size would not load and the panel would make a new password).
+static const uint32_t ALBUM_MAGIC = 0x53504131;  // "SPA1"
+struct StoredAlbum {
+  uint32_t magic;
+  char link[200];
+  uint32_t photos_after_s;
+};
+
 // ---------------------------------------------------------------- time zones
 
 const char *const ZONES[] = {
@@ -165,6 +174,12 @@ void PanelSettings::setup() {
       this->hidden_rooms_.insert(copy_from(st.hidden_rooms[i], sizeof(st.hidden_rooms[i])));
     for (size_t i = 0; i < st.hidden_favorite_count && i < MAX_HIDDEN_FAVORITES; i++)
       this->hidden_favorites_.insert(st.hidden_favorites[i]);
+  }
+  this->album_pref_ = global_preferences->make_preference<StoredAlbum>(fnv1_hash("panel_settings_album"), true);
+  StoredAlbum sa{};
+  if (this->album_pref_.load(&sa) && sa.magic == ALBUM_MAGIC) {
+    this->album_link_ = copy_from(sa.link, sizeof(sa.link));
+    this->photos_after_s_ = sa.photos_after_s;
   }
   if (this->password_.size() < 8) {
     // First boot (or erased NVS): a new password and token.
@@ -410,6 +425,51 @@ void PanelSettings::save_() {
     cb();
 }
 
+void PanelSettings::save_album_() {
+  StoredAlbum sa{};
+  sa.magic = ALBUM_MAGIC;
+  {
+    LockGuard guard(this->secret_lock_);
+    copy_to(sa.link, sizeof(sa.link), this->album_link_);
+  }
+  sa.photos_after_s = this->photos_after_s_;
+  if (!this->album_pref_.save(&sa) || !global_preferences->sync())
+    ESP_LOGW(TAG, "Could not save the photo settings");
+  for (auto &cb : this->callbacks_)
+    cb();
+}
+
+std::string PanelSettings::album_link() const {
+  LockGuard guard(this->secret_lock_);
+  return this->album_link_;
+}
+
+void PanelSettings::set_album_link(const std::string &link) {
+  std::string l = link;
+  while (!l.empty() && isspace((unsigned char) l.back()))
+    l.pop_back();
+  while (!l.empty() && isspace((unsigned char) l.front()))
+    l.erase(0, 1);
+  if (l.size() >= sizeof(StoredAlbum::link))
+    return;
+  {
+    LockGuard guard(this->secret_lock_);
+    if (l == this->album_link_)
+      return;
+    this->album_link_ = l;
+  }
+  this->save_album_();
+}
+
+void PanelSettings::set_photos_after_s(uint32_t s) {
+  if (s != 0)
+    s = std::max<uint32_t>(10, std::min<uint32_t>(s, 3600));
+  if (s == this->photos_after_s_)
+    return;
+  this->photos_after_s_ = s;
+  this->save_album_();
+}
+
 void PanelSettings::push_to_sonos_() {
   if (this->sonos_ == nullptr)
     return;
@@ -426,7 +486,11 @@ void PanelSettings::push_to_sonos_() {
 
 // A change from the web page, on the main loop.
 void PanelSettings::apply_(const std::string &key, const std::string &value) {
-  ESP_LOGI(TAG, "Web change: %s = %s", key.c_str(), value.c_str());
+  // The album link opens a family photo album: never in the log.
+  if (key == "album")
+    ESP_LOGI(TAG, "Web change: album link %s", value.empty() ? "removed" : "set");
+  else
+    ESP_LOGI(TAG, "Web change: %s = %s", key.c_str(), value.c_str());
   if (key.rfind("room:", 0) == 0) {
     this->set_room_hidden(key.substr(5), value == "1");
   } else if (key.rfind("fav:", 0) == 0) {
@@ -435,6 +499,10 @@ void PanelSettings::apply_(const std::string &key, const std::string &value) {
     this->set_default_room(value);
   } else if (key == "return_timeout") {
     this->set_return_timeout_s(strtoul(value.c_str(), nullptr, 10));
+  } else if (key == "album") {
+    this->set_album_link(value);
+  } else if (key == "photos_after") {
+    this->set_photos_after_s(strtoul(value.c_str(), nullptr, 10));
   } else if (key == "dim_after") {
     this->set_dim_after_s(strtoul(value.c_str(), nullptr, 10));
   } else if (key == "tz") {
@@ -551,6 +619,9 @@ std::string PanelSettings::state_json_() {
   json_str(j, this->default_room_);
   j += ",\"return_timeout\":" + std::to_string(this->return_timeout_s_);
   j += ",\"dim_after\":" + std::to_string(this->dim_after_s_);
+  j += ",\"album_set\":";
+  j += this->album_link().empty() ? "false" : "true";
+  j += ",\"photos_after\":" + std::to_string(this->photos_after_s_);
   j += ",\"tz\":";
   json_str(j, this->time_zone_.empty() ? "America/Chicago" : this->time_zone_);
   j += ",\"zones\":[";
