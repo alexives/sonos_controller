@@ -38,7 +38,7 @@ static const char LOGIN_BODY[] = R"HTML(</style></head><body><main>
 <label class="f">Password<input type="password" name="password" autocomplete="current-password" autofocus></label>
 <div class="msg err">%ERROR%</div>
 <button type="submit">Sign in</button></form>
-<div class="note">The password is on the back of the panel. Or tap the gear on the panel and scan its code.</div>
+<div class="note">Tap the gear on the panel and scan its code.</div>
 </section></main></body></html>)HTML";
 
 static const char PAGE_HEAD[] = R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -80,7 +80,7 @@ static const char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <label class="f">Install time<input type="time" id="update_time" step="3600"></label>
 </section>
 <section><h2>Password</h2>
-<span class="note">The password protects this page, network updates and the panel's setup WiFi. After a change, the label on the back of the panel is out of date.</span>
+<span class="note">The password protects this page, network updates and the panel's setup WiFi.</span>
 <label class="f">Current password<input type="password" id="pw_cur" autocomplete="current-password"></label>
 <label class="f">New password<input type="password" id="pw_new" autocomplete="new-password"></label>
 <div class="msg" id="pw_msg"></div>

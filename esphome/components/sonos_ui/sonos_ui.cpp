@@ -6,6 +6,10 @@
 #include <cmath>
 
 #include <esp_heap_caps.h>
+#ifdef USE_SONOS_UI_DEBUG
+#include <esp_system.h>
+#include <nvs_flash.h>
+#endif
 
 #include "esphome/components/network/util.h"
 #include "esphome/components/wifi/wifi_component.h"
@@ -109,7 +113,7 @@ class DebugHandler : public AsyncWebHandler {
       return;
     }
     std::string q;
-    for (const char *k : {"dry", "photo", "page", "row", "add", "alarm", "toast", "room", "demo", "tap", "drag", "saver"}) {
+    for (const char *k : {"factory_reset", "dry", "photo", "page", "row", "add", "alarm", "toast", "room", "demo", "tap", "drag", "saver"}) {
       if (request->hasParam(k))
         q += std::string(k) + "=" + request->arg(k).c_str() + "&";
     }
@@ -750,7 +754,7 @@ void SonosUi::build_static_pages_() {
     wrap_text(c, this->f_("f18m"), WHITE, "2. Your phone opens a page. Pick your home WiFi and type its password.",
               false);
     wrap_text(c, this->f_("f15m"), MUTED,
-              "The password is also on the back of the panel. You need it again to change settings.", false);
+              "Tap the gear on the panel to sign in to settings.", false);
   }
 }
 
@@ -2029,7 +2033,18 @@ void SonosUi::run_debug_() {
       if (eq == std::string::npos)
         continue;
       std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
-      if (k == "dry") {
+      if (k == "factory_reset") {
+        // Development: the first-boot test. Erases NVS (password, WiFi,
+        // settings) and restarts at once, with no shutdown save.
+        if (v == "yes") {
+          ESP_LOGW(TAG, "Factory reset: erasing NVS and restarting");
+          delay(200);
+          esp_err_t err = nvs_flash_erase();
+          ESP_LOGW(TAG, "nvs_flash_erase: %s", esp_err_to_name(err));
+          delay(100);
+          esp_restart();
+        }
+      } else if (k == "dry") {
         // A dry run ends by itself after 10 minutes, so real touches work
         // again if a test stops early.
         this->dry_until_ = v == "1" ? (millis() + 600000) | 1 : 0;
