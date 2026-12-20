@@ -44,7 +44,7 @@ room setting.
 | `hidden` | From the settings page show/hide switch. A hidden room is not in any list. |
 | `group_id`, `is_coordinator` | From ZoneGroupTopology. |
 | `volume` (0–100), `mute` | Per room (RenderingControl). |
-| `fixed_volume` | `GetOutputFixed` = 1 (e.g. a Port with line out). The UI shows "Fixed volume" in place of the slider. |
+| `fixed_volume` | `GetOutputFixed` = 1 (e.g. a Port with line out). The UI hides the slider for that room, with no label. It is left out of the group volume. |
 
 ### Groups (key: coordinator UUID)
 
