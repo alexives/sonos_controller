@@ -131,9 +131,12 @@ class SonosUi : public Component {
   uint32_t album_hash_{0};      // hash of the album link in use, 0 = none
   bool album_busy_{false}, album_asked_{false};
   uint32_t last_album_{0}, last_photo_{0};
-  int photo_errors_{0};
+  uint32_t album_retry_ms_{60000};  // wait after a failed listing: 1 min, doubling to 2 h
+  int photo_errors_{0};        // failed photos in a row
+  bool album_broken_{false};   // 5 photos in a row failed: no screensaver until the next listing
   bool photo_shown_{false};     // a photo is in the image
   bool saver_on_{false};
+  bool saver_test_{false};      // development: /ui?photo=<url> in place of the album
   uint32_t saver_shown_at_{0};
   lv_obj_t *saver_{nullptr}, *saver_img_{nullptr}, *saver_clock_{nullptr}, *saver_ampm_{nullptr},
       *saver_np_{nullptr}, *saver_offline_{nullptr};
@@ -178,6 +181,8 @@ class SonosUi : public Component {
   std::vector<bool> fav_art_ok_;
   std::map<std::string, int> art_slot_of_;  // art URL -> pool slot
   int fav_art_busy_{-1};
+  uint32_t fav_art_started_{0};
+  uint32_t net_since_{0};  // millis() when WiFi came up, 0 = no WiFi
   bool fav_art_new_{false};                // an image loaded; put it in its tiles
   std::vector<lv_obj_t *> fav_tile_art_;   // tile index -> art box
   std::vector<int> fav_tile_slot_;         // tile index -> pool slot, or -1

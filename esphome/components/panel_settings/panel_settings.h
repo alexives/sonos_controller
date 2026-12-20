@@ -161,6 +161,9 @@ class PanelSettings : public Component, public AsyncWebHandler {
   std::vector<std::pair<std::string, std::string>> changes_;
   std::string state_cache_;
   std::deque<std::string> log_lines_;
+  // The first 90 s after a boot, kept apart: the rolling log loses them
+  // before anyone can open the page (as on the kitchen panel).
+  std::vector<std::string> boot_lines_;
   uint32_t last_state_{0};
 
 #ifdef USE_OTA

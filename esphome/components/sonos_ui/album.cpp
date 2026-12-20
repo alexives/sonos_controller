@@ -1,8 +1,10 @@
 #include "album.h"
-// From the kitchen panel (smac_hass kitchen_panel/components/kitchen/album.cpp).
+// From the kitchen panel (smac_hass kitchen_panel/components/kitchen/album.cpp),
+// with one change: a HEIC photo uses its JPEG copy (the panel decodes JPEG only).
 
 #include <algorithm>
 #include <map>
+#include <set>
 
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
@@ -244,6 +246,7 @@ void AlbumFetcher::run_() {
       filter["records"][0]["recordName"] = true;
       filter["records"][0]["fields"]["itemType"]["value"] = true;
       filter["records"][0]["fields"]["resOriginalRes"]["value"]["downloadURL"] = true;
+      filter["records"][0]["fields"]["resJPEGMedRes"]["value"]["downloadURL"] = true;
       filter["records"][0]["fields"]["resJPEGFullRes"]["value"]["downloadURL"] = true;
       filter["records"][0]["fields"]["masterRef"]["value"]["recordName"] = true;
       JsonDocument doc(&psram_alloc);
@@ -252,21 +255,29 @@ void AlbumFetcher::run_() {
         break;
       }
       std::map<std::string, std::string> master_url;  // master recordName -> URL of a JPEG
+      std::set<std::string> has_med;                   // masters with a 2048 px JPEG copy
       std::vector<std::pair<std::string, std::string>> assets;  // masterRef, edited JPEG URL
       for (JsonObjectConst rec : doc["records"].as<JsonArrayConst>()) {
         JsonObjectConst f = rec["fields"];
         if (rec["recordType"] == "CPLMaster") {
           std::string type = f["itemType"]["value"] | "";
           // Shared albums keep photos as JPEG; videos and others are skipped.
+          // A HEIC original has a 2048 px JPEG copy (seen 2026-12-20).
+          std::string med = f["resJPEGMedRes"]["value"]["downloadURL"] | "";
           if (type == "public.jpeg" || type == "public.heic")
-            master_url[rec["recordName"].as<std::string>()] = f["resOriginalRes"]["value"]["downloadURL"] | "";
+            master_url[rec["recordName"].as<std::string>()] =
+                !med.empty() ? med : type == "public.jpeg" ? (f["resOriginalRes"]["value"]["downloadURL"] | "") : "";
+          if (!med.empty())
+            has_med.insert(rec["recordName"].as<std::string>());
         } else if (rec["recordType"] == "CPLAsset") {
           assets.emplace_back(f["masterRef"]["value"]["recordName"] | "",
                               f["resJPEGFullRes"]["value"]["downloadURL"] | "");
         }
       }
       for (auto &a : assets) {
-        const std::string &src = !a.second.empty() ? a.second : master_url[a.first];
+        // The master's JPEG copy first: for a HEIC photo the asset's
+        // "JPEG full" file is HEIC data (seen 2026-12-20).
+        const std::string &src = has_med.count(a.first) || a.second.empty() ? master_url[a.first] : a.second;
         if (src.empty())
           continue;
         PString url(src.c_str());

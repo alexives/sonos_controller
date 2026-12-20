@@ -46,6 +46,9 @@ http_request:
   id: http
   verify_ssl: true
   timeout: 10s
+  # Album photo URLs are about 560 characters: the default 512 B send
+  # buffer gives "Out of buffer".
+  buffer_size_tx: 2048
 
 # Album art: one 256 px image for home, and a pool of 56 px images for the
 # favorite tiles. Speakers serve art over plain HTTP on port 1400.

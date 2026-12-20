@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include <esp_heap_caps.h>
+
 #include "esphome/components/network/util.h"
 #include "esphome/components/wifi/wifi_component.h"
 #include "esphome/core/application.h"
@@ -107,7 +109,7 @@ class DebugHandler : public AsyncWebHandler {
       return;
     }
     std::string q;
-    for (const char *k : {"dry", "page", "row", "add", "alarm", "toast", "room", "demo", "tap", "drag", "saver"}) {
+    for (const char *k : {"dry", "photo", "page", "row", "add", "alarm", "toast", "room", "demo", "tap", "drag", "saver"}) {
       if (request->hasParam(k))
         q += std::string(k) + "=" + request->arg(k).c_str() + "&";
     }
@@ -454,6 +456,7 @@ void SonosUi::setup() {
   if (this->photo_ != nullptr) {
     this->photo_->add_on_finished_callback([this](bool) {
       this->photo_errors_ = 0;
+      this->album_broken_ = false;
       this->photo_shown_ = true;
       lv_image_set_src(this->saver_img_, this->photo_->get_lv_image_dsc());
       show(this->saver_img_, true);
@@ -461,12 +464,20 @@ void SonosUi::setup() {
     this->photo_->add_on_error_callback([this]() {
       // No URL in the log: photo links open the album's photos.
       ESP_LOGW(TAG, "Photo download failed");
-      // Photo URLs expire after about 2 hours: list the album again after
-      // two failures in a row.
-      if (++this->photo_errors_ >= 2) {
-        this->photo_errors_ = 0;
+      ++this->photo_errors_;
+      // Photo URLs expire after about 2 hours: an old list is read again
+      // after two failures in a row.
+      if (this->photo_errors_ >= 2 && millis() - this->last_album_ > 90 * 60 * 1000)
         this->album_asked_ = false;
+      // An album whose photos do not load: no screensaver, the screen dims.
+      if (this->photo_errors_ >= 5 && !this->album_broken_) {
+        ESP_LOGW(TAG, "Photo album: 5 photos in a row did not load; no screensaver until the next listing");
+        this->album_broken_ = true;
+        this->close_saver_();
       }
+      // A file the decoder refuses (a HEIC labelled image/jpeg): the next
+      // photo in 3 s, not in a minute.
+      this->last_photo_ = millis() - 60000 + 3000;
     });
   }
   this->fav_art_url_.assign(this->fav_art_.size(), "");
@@ -887,6 +898,7 @@ void SonosUi::load_next_fav_art_() {
   for (size_t i = 0; i < this->fav_art_.size(); i++) {
     if (!this->fav_art_url_[i].empty() && !this->fav_art_ok_[i] && this->fav_art_url_[i] != "-") {
       this->fav_art_busy_ = i;
+      this->fav_art_started_ = millis();
       this->fav_art_[i]->set_url(this->fav_art_url_[i]);
       this->fav_art_[i]->update();
       return;
@@ -918,6 +930,19 @@ void SonosUi::loop() {
   this->refresh_clock_();
   this->refresh_setup_();
   this->save_last_room_();
+  bool net = network::is_connected();
+  if (net && this->net_since_ == 0)
+    this->net_since_ = now | 1;
+  else if (!net)
+    this->net_since_ = 0;
+  // A picture with no answer in 30 s must not hold up the others (kitchen
+  // panel lesson).
+  if (this->fav_art_busy_ >= 0 && now - this->fav_art_started_ > 30000) {
+    ESP_LOGW(TAG, "Favorite art %d: no answer in 30 s", this->fav_art_busy_);
+    this->fav_art_url_[this->fav_art_busy_] = "-";
+    this->fav_art_busy_ = -1;
+    this->load_next_fav_art_();
+  }
 
   State s = this->sonos_->snapshot();
   this->check_album_(now);
@@ -1574,14 +1599,16 @@ static const uint32_t PHOTO_EVERY_MS = 60 * 1000;
 static const uint32_t ALBUM_EVERY_MS = 2 * 60 * 60 * 1000;  // photo URLs last about 2 h
 
 bool SonosUi::saver_ready_() const {
+  // Only an album that gave a photo: an empty or broken album leaves the
+  // screen to dim as with no link.
   return this->settings_ != nullptr && this->album_hash_ != 0 && this->settings_->photos_after_s() != 0 &&
-         (!this->photo_urls_.empty() || this->photo_shown_);
+         this->photo_shown_ && !this->album_broken_;
 }
 
 // Lists the album in its own task: at start, every 2 hours, after a new
 // link, and after photo downloads fail.
 void SonosUi::check_album_(uint32_t now) {
-  if (this->settings_ == nullptr || this->photo_ == nullptr)
+  if (this->settings_ == nullptr || this->photo_ == nullptr || this->saver_test_)
     return;
   std::string link = this->settings_->photos_after_s() != 0 ? this->settings_->album_link() : "";
   uint32_t h = link.empty() ? 0 : fnv1_hash(link);
@@ -1589,37 +1616,61 @@ void SonosUi::check_album_(uint32_t now) {
     this->album_hash_ = h;
     this->photo_urls_.clear();
     this->photo_shown_ = false;
+    this->album_broken_ = false;
+    this->photo_errors_ = 0;
+    this->album_retry_ms_ = 60000;
     show(this->saver_img_, false);
     this->album_asked_ = false;
-    if (h == 0 && this->saver_on_)
+    if (this->saver_on_)
       this->close_saver_();
   }
   PStringList urls;
   std::string error;
   if (this->album_.take(urls, error)) {
     this->album_busy_ = false;
-    if (!error.empty())
-      ESP_LOGW(TAG, "Photo album: %s", error.c_str());
+    if (!error.empty() || urls.empty()) {
+      ESP_LOGW(TAG, "Photo album: %s; again in %u min", error.empty() ? "no photos" : error.c_str(),
+               (unsigned) (this->album_retry_ms_ / 60000));
+      // Again soon, not in 2 hours (a TLS handshake can fail for want of
+      // memory just after a boot), but less often while it keeps failing.
+      this->last_album_ = now - ALBUM_EVERY_MS + this->album_retry_ms_;
+      this->album_retry_ms_ = std::min<uint32_t>(this->album_retry_ms_ * 2, ALBUM_EVERY_MS);
+    }
     if (!urls.empty() && h != 0) {
       // Shuffled, so each photo shows once a round.
       for (size_t i = urls.size() - 1; i > 0; i--)
         std::swap(urls[i], urls[random_uint32() % (i + 1)]);
       this->photo_urls_.swap(urls);
       this->photo_index_ = 0;
+      this->photo_errors_ = 0;
+      this->album_retry_ms_ = 60000;
+      this->album_broken_ = false;
       ESP_LOGI(TAG, "Photo album: %u photos", (unsigned) this->photo_urls_.size());
     }
   }
   bool due = !this->album_asked_ || now - this->last_album_ > ALBUM_EVERY_MS;
-  if (h != 0 && !this->album_busy_ && due && network::is_connected()) {
+  // The album waits 20 s after WiFi comes up: the speakers come first, and
+  // the TLS handshakes of a fetch slow the first screens (kitchen panel).
+  // Signed: net_since_ is now | 1, which can be 1 ms ahead.
+  bool settled = this->net_since_ != 0 && (int32_t) (now - this->net_since_) > 20000;
+  if (h != 0 && !this->album_busy_ && due && settled && !this->photo_->is_decoding()) {
     this->album_asked_ = true;
     this->last_album_ = now;
+    ESP_LOGI(TAG, "Photo album: listing (WiFi up %u s, internal DMA RAM free %u, largest %u)",
+             (unsigned) ((int32_t) (now - this->net_since_) / 1000),
+             (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
     if (this->album_.start(link))
       this->album_busy_ = true;
   }
 }
 
 void SonosUi::next_photo_() {
-  if (this->photo_urls_.empty() || this->photo_ == nullptr || this->photo_->is_decoding())
+  // One TLS connection at a time: two run out of internal DMA memory.
+  if (this->photo_urls_.empty() || this->photo_ == nullptr || this->photo_->is_decoding() || this->album_busy_)
+    return;
+  // One photo that already shows: no need to load it again each minute.
+  if (this->photo_urls_.size() == 1 && this->photo_shown_)
     return;
   if (this->photo_index_ >= this->photo_urls_.size())
     this->photo_index_ = 0;
@@ -1652,6 +1703,13 @@ void SonosUi::close_saver_() {
 }
 
 void SonosUi::check_saver_(const State &s, uint32_t now) {
+  // The first photo loads before the screensaver may start, so an album
+  // that gives none never shows a black screen.
+  if (!this->saver_on_ && !this->photo_shown_ && !this->album_broken_ && !this->photo_urls_.empty() &&
+      (this->last_photo_ == 0 || now - this->last_photo_ > PHOTO_EVERY_MS)) {
+    this->last_photo_ = now;
+    this->next_photo_();
+  }
   if (!this->saver_on_) {
     if (!this->saver_ready_() || !this->alarm_coord_.empty() || this->page_now_ == SETUP)
       return;
@@ -1991,6 +2049,17 @@ void SonosUi::run_debug_() {
           this->tap_steps_.push_back({(int16_t) c[2], (int16_t) c[3], false, 80});
         }
         this->note_("press " + k + " " + v);
+      } else if (k == "photo") {
+        // One test image in place of the album, to check the screen.
+        this->saver_test_ = !v.empty();
+        this->photo_urls_.clear();
+        this->photo_shown_ = false;
+        show(this->saver_img_, false);
+        this->album_hash_ = v.empty() ? 0 : 1;
+        if (!v.empty())
+          this->photo_urls_.push_back(PString(v.c_str()));
+        else
+          this->close_saver_();
       } else if (k == "saver") {
         if (v == "1" && this->saver_ready_())
           this->open_saver_();
