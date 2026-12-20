@@ -1,0 +1,167 @@
+#include "gena.h"
+
+#include <chrono>
+#include <cstdlib>
+
+#include "xml.h"
+
+namespace sonos {
+
+namespace {
+
+int64_t now_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// "Second-1200" -> 1200
+int parse_timeout(const std::string &h, int fallback) {
+  size_t dash = h.find('-');
+  if (dash == std::string::npos)
+    return fallback;
+  int v = atoi(h.c_str() + dash + 1);
+  return v > 0 ? v : fallback;
+}
+
+// Renew a minute early, or at 80 % for short timeouts.
+int64_t renew_time(int timeout_s) {
+  int64_t lead = timeout_s > 300 ? 60 : timeout_s / 5;
+  return now_ms() + (timeout_s - lead) * 1000;
+}
+
+}  // namespace
+
+void parse_notify_body(const std::string &body, GenaEvent &ev) {
+  ev.properties.clear();
+  ev.last_change.clear();
+  size_t pos = 0;
+  XmlElement prop;
+  while (xml_find(body, "property", prop, pos)) {
+    for (const auto &var : xml_children(prop.inner)) {
+      std::string value = var.text();
+      if (var.name == "LastChange") {
+        // <Event><InstanceID val="0"><TransportState val="PLAYING"/>...</InstanceID></Event>
+        XmlElement inst;
+        if (xml_first(value, "InstanceID", inst)) {
+          for (const auto &c : xml_children(inst.inner))
+            ev.last_change.push_back({c.name, c.attr("val"), c.attr("channel")});
+        }
+      }
+      ev.properties.emplace_back(var.name, std::move(value));
+    }
+  }
+}
+
+bool GenaClient::start(uint16_t port) { return this->server_.start(port); }
+
+void GenaClient::stop() {
+  this->unsubscribe_all();
+  this->server_.stop();
+}
+
+bool GenaClient::subscribe(const std::string &ip, Service service, std::string *error, int timeout_s) {
+  if (!this->server_.running()) {
+    if (error != nullptr)
+      *error = "NOTIFY server not started";
+    return false;
+  }
+  std::string local = local_ip_for(ip);
+  if (local.empty()) {
+    if (error != nullptr)
+      *error = "no local address for " + ip;
+    return false;
+  }
+  std::string callback =
+      "<http://" + local + ":" + std::to_string(this->server_.port()) + "/notify/" + std::to_string(this->next_path_++) + ">";
+  HttpResponse resp;
+  Headers h = {{"CALLBACK", callback}, {"NT", "upnp:event"}, {"TIMEOUT", "Second-" + std::to_string(timeout_s)}};
+  if (!http_request(ip, 1400, "SUBSCRIBE", service_info(service).event, h, "", resp, 4000, error))
+    return false;
+  std::string sid = resp.header("sid");
+  if (resp.status != 200 || sid.empty()) {
+    if (error != nullptr)
+      *error = "SUBSCRIBE " + std::string(service_info(service).name) + ": HTTP " + std::to_string(resp.status);
+    return false;
+  }
+  int granted = parse_timeout(resp.header("timeout"), timeout_s);
+  this->unsubscribe(ip, service);  // replace an older one
+  this->subs_.push_back({ip, service, sid, granted, renew_time(granted)});
+  return true;
+}
+
+bool GenaClient::renew_(Sub &sub) {
+  HttpResponse resp;
+  Headers h = {{"SID", sub.sid}, {"TIMEOUT", "Second-" + std::to_string(sub.timeout_s)}};
+  if (!http_request(sub.ip, 1400, "SUBSCRIBE", service_info(sub.service).event, h, "", resp, 4000, nullptr) ||
+      resp.status != 200)
+    return false;
+  sub.timeout_s = parse_timeout(resp.header("timeout"), sub.timeout_s);
+  sub.renew_at_ms = renew_time(sub.timeout_s);
+  return true;
+}
+
+bool GenaClient::unsubscribe(const std::string &ip, Service service) {
+  for (auto it = this->subs_.begin(); it != this->subs_.end(); ++it) {
+    if (it->ip == ip && it->service == service) {
+      HttpResponse resp;
+      http_request(ip, 1400, "UNSUBSCRIBE", service_info(service).event, {{"SID", it->sid}}, "", resp, 2000,
+                   nullptr);
+      this->subs_.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+void GenaClient::unsubscribe_all() {
+  while (!this->subs_.empty()) {
+    Sub s = this->subs_.back();
+    this->unsubscribe(s.ip, s.service);
+  }
+}
+
+bool GenaClient::is_subscribed(const std::string &ip, Service service) const {
+  for (const auto &s : this->subs_)
+    if (s.ip == ip && s.service == service)
+      return true;
+  return false;
+}
+
+void GenaClient::poll(int timeout_ms, const Callback &on_event,
+                      const std::function<void(const std::string &, Service)> &on_lost) {
+  this->server_.poll(timeout_ms, [&](const HttpRequest &req) {
+    if (req.method != "NOTIFY")
+      return 405;
+    std::string sid = req.headers.count("sid") ? req.headers.at("sid") : "";
+    for (const auto &s : this->subs_) {
+      if (s.sid != sid)
+        continue;
+      GenaEvent ev;
+      ev.ip = s.ip;
+      ev.service = s.service;
+      ev.sid = sid;
+      ev.seq = req.headers.count("seq") ? static_cast<uint32_t>(strtoul(req.headers.at("seq").c_str(), nullptr, 10)) : 0;
+      parse_notify_body(req.body, ev);
+      if (on_event)
+        on_event(ev);
+      return 200;
+    }
+    return 412;  // unknown SID: Precondition Failed, the speaker drops it
+  });
+
+  int64_t now = now_ms();
+  for (size_t i = 0; i < this->subs_.size();) {
+    Sub &s = this->subs_[i];
+    if (now >= s.renew_at_ms && !this->renew_(s)) {
+      std::string ip = s.ip;
+      Service svc = s.service;
+      this->subs_.erase(this->subs_.begin() + static_cast<long>(i));
+      if (on_lost)
+        on_lost(ip, svc);
+      continue;
+    }
+    i++;
+  }
+}
+
+}  // namespace sonos

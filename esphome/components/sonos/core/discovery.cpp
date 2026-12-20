@@ -1,0 +1,356 @@
+#include "discovery.h"
+
+#include <arpa/inet.h>
+#include <cstring>
+#include <map>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
+
+#include "http.h"
+#include "xml.h"
+
+namespace sonos {
+
+namespace {
+
+int64_t now_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+void set_error(std::string *error, const std::string &msg) {
+  if (error != nullptr)
+    *error = msg;
+}
+
+// Receives datagrams on `fd` until `deadline`, calling `on_packet` for each.
+template<typename F> void receive_until(int fd, int64_t deadline, F on_packet) {
+  uint8_t buf[2048];
+  while (true) {
+    int64_t left = deadline - now_ms();
+    if (left <= 0)
+      return;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    timeval tv{static_cast<long>(left / 1000), static_cast<int>((left % 1000) * 1000)};
+    if (select(fd + 1, &rfds, nullptr, nullptr, &tv) <= 0)
+      return;
+    sockaddr_in from{};
+    socklen_t len = sizeof(from);
+    ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&from), &len);
+    if (n <= 0)
+      continue;
+    char ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+    on_packet(buf, static_cast<size_t>(n), std::string(ip));
+  }
+}
+
+// ---- mDNS (RFC 6762) ----
+
+void put_name(std::string &pkt, const char *dotted) {
+  const char *p = dotted;
+  while (*p) {
+    const char *dot = strchr(p, '.');
+    size_t len = dot ? static_cast<size_t>(dot - p) : strlen(p);
+    pkt += static_cast<char>(len);
+    pkt.append(p, len);
+    if (!dot)
+      break;
+    p = dot + 1;
+  }
+  pkt += '\0';
+}
+
+// Reads a (possibly compressed) DNS name at `off`. Moves `off` past it.
+bool read_name(const uint8_t *pkt, size_t len, size_t &off, std::string &out) {
+  out.clear();
+  size_t pos = off;
+  bool jumped = false;
+  int hops = 0;
+  while (pos < len) {
+    uint8_t l = pkt[pos];
+    if (l == 0) {
+      if (!jumped)
+        off = pos + 1;
+      return true;
+    }
+    if ((l & 0xC0) == 0xC0) {
+      if (pos + 1 >= len || ++hops > 16)
+        return false;
+      size_t ptr = ((l & 0x3F) << 8) | pkt[pos + 1];
+      if (!jumped)
+        off = pos + 2;
+      jumped = true;
+      pos = ptr;
+      continue;
+    }
+    if (pos + 1 + l > len)
+      return false;
+    if (!out.empty())
+      out += '.';
+    out.append(reinterpret_cast<const char *>(pkt + pos + 1), l);
+    pos += 1 + l;
+  }
+  return false;
+}
+
+uint16_t rd16(const uint8_t *p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
+
+struct MdnsRecords {
+  std::map<std::string, std::string> srv_target;  // instance -> host
+  std::map<std::string, std::string> a;           // host -> ip
+  std::vector<std::string> instances;             // from PTR
+};
+
+void parse_mdns(const uint8_t *pkt, size_t len, MdnsRecords &recs) {
+  if (len < 12)
+    return;
+  uint16_t qd = rd16(pkt + 4), an = rd16(pkt + 6), ns = rd16(pkt + 8), ar = rd16(pkt + 10);
+  size_t off = 12;
+  std::string name;
+  for (int i = 0; i < qd; i++) {
+    if (!read_name(pkt, len, off, name) || off + 4 > len)
+      return;
+    off += 4;
+  }
+  int total = an + ns + ar;
+  for (int i = 0; i < total; i++) {
+    if (!read_name(pkt, len, off, name) || off + 10 > len)
+      return;
+    uint16_t type = rd16(pkt + off);
+    uint16_t rdlen = rd16(pkt + off + 8);
+    off += 10;
+    if (off + rdlen > len)
+      return;
+    size_t rd = off;
+    if (type == 12) {  // PTR
+      std::string target;
+      size_t t = rd;
+      if (read_name(pkt, len, t, target) && name == "_sonos._tcp.local")
+        recs.instances.push_back(target);
+    } else if (type == 33 && rdlen > 6) {  // SRV
+      std::string target;
+      size_t t = rd + 6;
+      if (read_name(pkt, len, t, target))
+        recs.srv_target[name] = target;
+    } else if (type == 1 && rdlen == 4) {  // A
+      char ip[INET_ADDRSTRLEN];
+      inet_ntop(AF_INET, pkt + rd, ip, sizeof(ip));
+      recs.a[name] = ip;
+    }
+    off += rdlen;
+  }
+}
+
+// "RINCON_347E5C988BE401400@Kitchen._sonos._tcp.local" -> "RINCON_347E5C988BE401400"
+std::string uuid_from_instance(const std::string &instance) {
+  size_t at = instance.find('@');
+  if (at == std::string::npos || instance.compare(0, 7, "RINCON_") != 0)
+    return "";
+  return instance.substr(0, at);
+}
+
+int open_udp(std::string *error) {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) {
+    set_error(error, "socket failed");
+    return -1;
+  }
+  sockaddr_in local{};
+  local.sin_family = AF_INET;
+  local.sin_addr.s_addr = htonl(INADDR_ANY);
+  local.sin_port = 0;
+  if (::bind(fd, reinterpret_cast<sockaddr *>(&local), sizeof(local)) != 0) {
+    ::close(fd);
+    set_error(error, "bind failed");
+    return -1;
+  }
+  uint8_t ttl = 4;
+  setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+  return fd;
+}
+
+void send_to(int fd, const char *group, uint16_t port, const std::string &data) {
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons(port);
+  inet_pton(AF_INET, group, &dst.sin_addr);
+  sendto(fd, data.data(), data.size(), 0, reinterpret_cast<sockaddr *>(&dst), sizeof(dst));
+}
+
+void merge(std::vector<DiscoveredPlayer> &into, const DiscoveredPlayer &p) {
+  for (auto &q : into) {
+    if (q.ip == p.ip) {
+      if (q.uuid.empty())
+        q.uuid = p.uuid;
+      if (q.household.empty())
+        q.household = p.household;
+      return;
+    }
+  }
+  into.push_back(p);
+}
+
+}  // namespace
+
+std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) {
+  std::vector<DiscoveredPlayer> out;
+  int fd = open_udp(error);
+  if (fd < 0)
+    return out;
+  // A query from a port other than 5353 is a "legacy unicast" query: the
+  // responders answer to our port directly (RFC 6762 section 6.7).
+  std::string q;
+  q.append("\0\0\0\0\0\1\0\0\0\0\0\0", 12);  // id 0, flags 0, 1 question
+  put_name(q, "_sonos._tcp.local");
+  q.append("\0\x0c\0\x01", 4);  // PTR, IN
+  send_to(fd, "224.0.0.251", 5353, q);
+
+  MdnsRecords recs;
+  std::map<std::string, std::string> instance_from_ip;  // fallback by source address
+  int64_t deadline = now_ms() + timeout_ms;
+  int64_t resend = now_ms() + timeout_ms / 3;
+  bool resent = false;
+  while (now_ms() < deadline) {
+    int64_t until = resent ? deadline : std::min(deadline, resend);
+    receive_until(fd, until, [&](const uint8_t *pkt, size_t len, const std::string &from) {
+      size_t before = recs.instances.size();
+      parse_mdns(pkt, len, recs);
+      for (size_t i = before; i < recs.instances.size(); i++)
+        instance_from_ip[recs.instances[i]] = from;
+    });
+    if (!resent) {
+      send_to(fd, "224.0.0.251", 5353, q);
+      resent = true;
+    }
+  }
+  ::close(fd);
+
+  for (const auto &inst : recs.instances) {
+    DiscoveredPlayer p;
+    p.uuid = uuid_from_instance(inst);
+    auto srv = recs.srv_target.find(inst);
+    if (srv != recs.srv_target.end()) {
+      auto a = recs.a.find(srv->second);
+      if (a != recs.a.end())
+        p.ip = a->second;
+    }
+    if (p.ip.empty())
+      p.ip = instance_from_ip[inst];
+    if (!p.ip.empty())
+      merge(out, p);
+  }
+  return out;
+}
+
+std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) {
+  std::vector<DiscoveredPlayer> out;
+  int fd = open_udp(error);
+  if (fd < 0)
+    return out;
+  const std::string msg =
+      "M-SEARCH * HTTP/1.1\r\n"
+      "HOST: 239.255.255.250:1900\r\n"
+      "MAN: \"ssdp:discover\"\r\n"
+      "MX: 1\r\n"
+      "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n";
+  send_to(fd, "239.255.255.250", 1900, msg);
+  auto handle = [&](const uint8_t *pkt, size_t len, const std::string &from) {
+    std::string s(reinterpret_cast<const char *>(pkt), len);
+    DiscoveredPlayer p;
+    p.ip = from;
+    size_t pos = 0;
+    while (pos < s.size()) {
+      size_t eol = s.find("\r\n", pos);
+      std::string line = s.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+      pos = eol == std::string::npos ? s.size() : eol + 2;
+      size_t colon = line.find(':');
+      if (colon == std::string::npos)
+        continue;
+      std::string key = line.substr(0, colon);
+      for (auto &c : key)
+        c = static_cast<char>(toupper(c));
+      std::string val = line.substr(colon + 1);
+      val.erase(0, val.find_first_not_of(' '));
+      if (key == "X-RINCON-HOUSEHOLD") {
+        p.household = val;
+      } else if (key == "USN") {
+        // uuid:RINCON_...::urn:...
+        size_t a = val.find("uuid:");
+        size_t b = val.find("::");
+        if (a != std::string::npos)
+          p.uuid = val.substr(a + 5, b == std::string::npos ? std::string::npos : b - a - 5);
+      } else if (key == "LOCATION") {
+        std::string host, path;
+        uint16_t port;
+        if (parse_url(val, host, port, path))
+          p.ip = host;
+      }
+    }
+    if (s.find("ZonePlayer") != std::string::npos)
+      merge(out, p);
+  };
+  int64_t half = now_ms() + timeout_ms / 2;
+  receive_until(fd, half, handle);
+  send_to(fd, "239.255.255.250", 1900, msg);
+  receive_until(fd, now_ms() + timeout_ms / 2, handle);
+  ::close(fd);
+  return out;
+}
+
+std::vector<DiscoveredPlayer> discover(int timeout_ms, std::string *error) {
+  std::vector<DiscoveredPlayer> out = mdns_discover(timeout_ms, error);
+  if (out.empty())
+    out = ssdp_discover(timeout_ms, error);
+  return out;
+}
+
+bool parse_device_description(const std::string &xml, DeviceInfo &info) {
+  XmlElement device;
+  if (!xml_first(xml, "device", device))
+    return false;
+  // The first <device> holds the player's own fields; nested devices follow
+  // in <deviceList>, so read the fields before it.
+  std::string_view own = device.inner;
+  size_t list = own.find("<deviceList");
+  if (list != std::string_view::npos)
+    own = own.substr(0, list);
+  info.room = xml_text(own, "roomName");
+  info.model = xml_text(own, "modelName");
+  info.model_number = xml_text(own, "modelNumber");
+  info.software_version = xml_text(own, "softwareVersion");
+  info.display_version = xml_text(own, "displayVersion");
+  std::string gen = xml_text(own, "swGen");
+  info.sw_gen = gen.empty() ? 0 : atoi(gen.c_str());
+  std::string udn = xml_text(own, "UDN");
+  info.uuid = udn.compare(0, 5, "uuid:") == 0 ? udn.substr(5) : udn;
+  return !info.uuid.empty();
+}
+
+bool read_device_info(const std::string &ip, DeviceInfo &info, std::string *error) {
+  HttpResponse resp;
+  if (!http_request(ip, 1400, "GET", "/xml/device_description.xml", {}, "", resp, 4000, error))
+    return false;
+  if (resp.status != 200) {
+    set_error(error, "HTTP " + std::to_string(resp.status));
+    return false;
+  }
+  info.ip = ip;
+  if (!parse_device_description(resp.body, info)) {
+    set_error(error, "bad device description");
+    return false;
+  }
+  return true;
+}
+
+}  // namespace sonos

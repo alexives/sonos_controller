@@ -1,0 +1,86 @@
+// UPnP event subscriptions (GENA): SUBSCRIBE, renew, UNSUBSCRIBE, and a
+// small HTTP server that receives NOTIFY messages.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "http.h"
+#include "soap.h"
+
+namespace sonos {
+
+struct LastChangeValue {
+  std::string name;  // "TransportState", "Volume", ...
+  std::string val;   // decoded
+  std::string channel;  // RenderingControl: "Master", "LF", ...; else empty
+};
+
+struct GenaEvent {
+  std::string ip;    // speaker the subscription is on
+  Service service = Service::AV_TRANSPORT;
+  std::string sid;
+  uint32_t seq = 0;
+  std::vector<std::pair<std::string, std::string>> properties;  // top-level variables, decoded
+  std::vector<LastChangeValue> last_change;                      // from LastChange, if present
+
+  std::string property(const std::string &name) const {
+    for (const auto &p : this->properties)
+      if (p.first == name)
+        return p.second;
+    return "";
+  }
+  std::string change(const std::string &name, const std::string &channel = "") const {
+    for (const auto &c : this->last_change)
+      if (c.name == name && (channel.empty() || c.channel == channel))
+        return c.val;
+    return "";
+  }
+};
+
+// Decodes a NOTIFY body (e:propertyset) into `ev`.
+void parse_notify_body(const std::string &body, GenaEvent &ev);
+
+class GenaClient {
+ public:
+  using Callback = std::function<void(const GenaEvent &)>;
+
+  // Opens the NOTIFY server. Port 0 picks a free port.
+  bool start(uint16_t port = 0);
+  void stop();  // unsubscribes everything, closes the server
+  uint16_t port() const { return this->server_.port(); }
+
+  // Subscribes; returns false and fills `error` on failure.
+  bool subscribe(const std::string &ip, Service service, std::string *error = nullptr,
+                 int timeout_s = 1200);
+  bool unsubscribe(const std::string &ip, Service service);
+  void unsubscribe_all();
+  bool is_subscribed(const std::string &ip, Service service) const;
+
+  // Handles waiting NOTIFY messages (up to `timeout_ms`) and renews
+  // subscriptions that are due. A failed renewal drops the subscription and
+  // calls `on_lost`, so the caller can fall back to polling.
+  void poll(int timeout_ms, const Callback &on_event,
+            const std::function<void(const std::string &ip, Service)> &on_lost = nullptr);
+
+  size_t count() const { return this->subs_.size(); }
+
+ private:
+  struct Sub {
+    std::string ip;
+    Service service;
+    std::string sid;
+    int timeout_s;
+    int64_t renew_at_ms;
+  };
+  bool renew_(Sub &sub);
+
+  HttpServer server_;
+  std::vector<Sub> subs_;
+  uint32_t next_path_ = 1;
+};
+
+}  // namespace sonos

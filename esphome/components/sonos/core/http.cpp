@@ -1,0 +1,349 @@
+#include "http.h"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+namespace sonos {
+
+namespace {
+
+std::string lower(std::string s) {
+  for (auto &c : s)
+    if (c >= 'A' && c <= 'Z')
+      c = static_cast<char>(c - 'A' + 'a');
+  return s;
+}
+
+std::string trim(const std::string &s) {
+  size_t a = s.find_first_not_of(" \t\r\n");
+  if (a == std::string::npos)
+    return "";
+  size_t b = s.find_last_not_of(" \t\r\n");
+  return s.substr(a, b - a + 1);
+}
+
+void set_error(std::string *error, const std::string &msg) {
+  if (error != nullptr)
+    *error = msg;
+}
+
+void set_timeouts(int fd, int timeout_ms) {
+  timeval tv{};
+  tv.tv_sec = timeout_ms / 1000;
+  tv.tv_usec = (timeout_ms % 1000) * 1000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+bool send_all(int fd, const std::string &data) {
+  size_t sent = 0;
+  while (sent < data.size()) {
+    ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+    if (n <= 0)
+      return false;
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  int rc = ::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+  if (rc < 0 && errno != EINPROGRESS) {
+    fcntl(fd, F_SETFL, flags);
+    return false;
+  }
+  if (rc < 0) {
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET(fd, &wfds);
+    timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
+    if (rc <= 0) {
+      fcntl(fd, F_SETFL, flags);
+      return false;
+    }
+    int err = 0;
+    socklen_t len = sizeof(err);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+    if (err != 0) {
+      fcntl(fd, F_SETFL, flags);
+      return false;
+    }
+  }
+  fcntl(fd, F_SETFL, flags);
+  return true;
+}
+
+// Reads a message head (start line + headers) and its body from `fd`.
+// `start_line` gets the first line, `headers` the lower-case header map.
+// `has_body_by_default`: a reply with no length is read to close; a request
+// with no length has no body.
+bool read_message(int fd, std::string &start_line, std::map<std::string, std::string> &headers, std::string &body,
+                  bool read_to_close, std::string *error) {
+  std::string buf;
+  char chunk[1024];
+  size_t head_end;
+  while ((head_end = buf.find("\r\n\r\n")) == std::string::npos) {
+    ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+    if (n <= 0) {
+      set_error(error, n == 0 ? "connection closed before headers" : "recv failed or timed out");
+      return false;
+    }
+    buf.append(chunk, static_cast<size_t>(n));
+    if (buf.size() > 16384) {
+      set_error(error, "headers too large");
+      return false;
+    }
+  }
+  std::string head = buf.substr(0, head_end);
+  std::string rest = buf.substr(head_end + 4);
+
+  size_t pos = 0;
+  size_t eol = head.find("\r\n");
+  start_line = head.substr(0, eol);
+  pos = eol == std::string::npos ? head.size() : eol + 2;
+  while (pos < head.size()) {
+    eol = head.find("\r\n", pos);
+    std::string line = head.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+    pos = eol == std::string::npos ? head.size() : eol + 2;
+    size_t colon = line.find(':');
+    if (colon == std::string::npos)
+      continue;
+    headers[lower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+  }
+
+  auto te = headers.find("transfer-encoding");
+  auto cl = headers.find("content-length");
+  if (te != headers.end() && lower(te->second).find("chunked") != std::string::npos) {
+    // Decode chunks as they arrive.
+    std::string raw = rest;
+    size_t p = 0;
+    while (true) {
+      size_t line_end;
+      while ((line_end = raw.find("\r\n", p)) == std::string::npos) {
+        ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (n <= 0) {
+          set_error(error, "chunked body cut short");
+          return false;
+        }
+        raw.append(chunk, static_cast<size_t>(n));
+      }
+      size_t size = strtoul(raw.substr(p, line_end - p).c_str(), nullptr, 16);
+      p = line_end + 2;
+      if (size == 0)
+        break;
+      while (raw.size() < p + size + 2) {
+        ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+        if (n <= 0) {
+          set_error(error, "chunked body cut short");
+          return false;
+        }
+        raw.append(chunk, static_cast<size_t>(n));
+      }
+      body.append(raw, p, size);
+      p += size + 2;
+    }
+  } else if (cl != headers.end()) {
+    size_t want = strtoul(cl->second.c_str(), nullptr, 10);
+    body = rest;
+    while (body.size() < want) {
+      ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+      if (n <= 0) {
+        set_error(error, "body cut short");
+        return false;
+      }
+      body.append(chunk, static_cast<size_t>(n));
+    }
+    body.resize(want);
+  } else if (read_to_close) {
+    body = rest;
+    while (true) {
+      ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+      if (n <= 0)
+        break;
+      body.append(chunk, static_cast<size_t>(n));
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
+                  const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms,
+                  std::string *error) {
+  out = HttpResponse{};
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+    set_error(error, "not an IPv4 address: " + host);
+    return false;
+  }
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    set_error(error, "socket failed");
+    return false;
+  }
+  if (!connect_timeout(fd, addr, timeout_ms)) {
+    ::close(fd);
+    set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");
+    return false;
+  }
+  set_timeouts(fd, timeout_ms);
+
+  std::string req = method + " " + path + " HTTP/1.1\r\n";
+  req += "HOST: " + host + ":" + std::to_string(port) + "\r\n";
+  req += "Connection: close\r\n";
+  for (const auto &h : headers)
+    req += h.first + ": " + h.second + "\r\n";
+  if (!body.empty() || method == "POST")
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  req += "\r\n";
+  req += body;
+  if (!send_all(fd, req)) {
+    ::close(fd);
+    set_error(error, "send failed");
+    return false;
+  }
+
+  std::string status_line;
+  bool ok = read_message(fd, status_line, out.headers, out.body, true, error);
+  ::close(fd);
+  if (!ok)
+    return false;
+  // "HTTP/1.1 200 OK"
+  size_t sp = status_line.find(' ');
+  if (sp == std::string::npos) {
+    set_error(error, "bad status line: " + status_line);
+    return false;
+  }
+  out.status = atoi(status_line.c_str() + sp + 1);
+  return true;
+}
+
+bool parse_url(const std::string &url, std::string &host, uint16_t &port, std::string &path) {
+  const std::string scheme = "http://";
+  if (url.compare(0, scheme.size(), scheme) != 0)
+    return false;
+  size_t start = scheme.size();
+  size_t slash = url.find('/', start);
+  std::string hostport = url.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+  path = slash == std::string::npos ? "/" : url.substr(slash);
+  size_t colon = hostport.find(':');
+  if (colon == std::string::npos) {
+    host = hostport;
+    port = 80;
+  } else {
+    host = hostport.substr(0, colon);
+    port = static_cast<uint16_t>(atoi(hostport.c_str() + colon + 1));
+  }
+  return !host.empty();
+}
+
+std::string local_ip_for(const std::string &remote_ip) {
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(1400);
+  if (inet_pton(AF_INET, remote_ip.c_str(), &addr.sin_addr) != 1)
+    return "";
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return "";
+  std::string result;
+  if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+    sockaddr_in local{};
+    socklen_t len = sizeof(local);
+    if (getsockname(fd, reinterpret_cast<sockaddr *>(&local), &len) == 0) {
+      char buf[INET_ADDRSTRLEN];
+      if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf)) != nullptr)
+        result = buf;
+    }
+  }
+  ::close(fd);
+  return result;
+}
+
+HttpServer::~HttpServer() { this->stop(); }
+
+bool HttpServer::start(uint16_t port) {
+  this->stop();
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0)
+    return false;
+  int yes = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(port);
+  if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(fd, 4) != 0) {
+    ::close(fd);
+    return false;
+  }
+  socklen_t len = sizeof(addr);
+  getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len);
+  this->port_ = ntohs(addr.sin_port);
+  this->fd_ = fd;
+  return true;
+}
+
+void HttpServer::stop() {
+  if (this->fd_ >= 0)
+    ::close(this->fd_);
+  this->fd_ = -1;
+  this->port_ = 0;
+}
+
+int HttpServer::poll(int timeout_ms, const Handler &handler) {
+  if (this->fd_ < 0)
+    return 0;
+  int handled = 0;
+  int wait_ms = timeout_ms;
+  while (true) {
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(this->fd_, &rfds);
+    timeval tv{wait_ms / 1000, (wait_ms % 1000) * 1000};
+    int rc = select(this->fd_ + 1, &rfds, nullptr, nullptr, &tv);
+    if (rc <= 0)
+      return handled;
+    sockaddr_in peer{};
+    socklen_t len = sizeof(peer);
+    int cfd = ::accept(this->fd_, reinterpret_cast<sockaddr *>(&peer), &len);
+    if (cfd < 0)
+      return handled;
+    set_timeouts(cfd, 2000);
+    HttpRequest req;
+    char ip[INET_ADDRSTRLEN];
+    if (inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)) != nullptr)
+      req.peer_ip = ip;
+    std::string start_line;
+    if (read_message(cfd, start_line, req.headers, req.body, false, nullptr)) {
+      size_t a = start_line.find(' ');
+      size_t b = start_line.find(' ', a + 1);
+      if (a != std::string::npos) {
+        req.method = start_line.substr(0, a);
+        req.path = start_line.substr(a + 1, b == std::string::npos ? std::string::npos : b - a - 1);
+      }
+      int status = handler(req);
+      std::string reply = "HTTP/1.1 " + std::to_string(status) + (status == 200 ? " OK" : " Error") +
+                          "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+      send_all(cfd, reply);
+      handled++;
+    }
+    ::close(cfd);
+    wait_ms = 0;  // drain other waiting connections, then return
+  }
+}
+
+}  // namespace sonos
