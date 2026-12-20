@@ -1,0 +1,276 @@
+# The panel UI: fonts, images and LVGL pages. The widgets on the pages
+# are made in components/sonos_ui (layout from docs/plans/2026-12-20-mockups.md).
+# Font keys: f<size><m|s|b> = Fredoka 500/600/700, n<size> = numbers,
+# d120 = alarm clock digits, i<size> = MDI icons (components/sonos_ui/icons.h).
+
+substitutions:
+  text_glyphs: "°·…–—’‘“”•×"
+
+font:
+  - {id: f14b, size: 14, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 700}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f14m, size: 14, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f15m, size: 15, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f16s, size: 16, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f17m, size: 17, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f17s, size: 17, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f18m, size: 18, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f18s, size: 18, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f19s, size: 19, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f20s, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f21s, size: 21, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f22s, size: 22, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f24s, size: 24, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f26s, size: 26, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f28s, size: 28, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f30s, size: 30, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f32s, size: 32, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f36s, size: 36, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: n18, size: 18, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 700}, glyphs: "0123456789"}
+  - {id: n20, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 700}, glyphs: "0123456789"}
+  - {id: d120, size: 120, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "0123456789:"}
+  - id: i14
+    size: 14
+    bpp: 4
+    file: &mdi {type: web, url: "https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/fonts/materialdesignicons-webfont.ttf"}
+    glyphs: &icons ["\U000F0493", "\U000F040A", "\U000F03E4", "\U000F04AE", "\U000F04AD", "\U000F049F", "\U000F0456", "\U000F0458", "\U000F095B", "\U000F057E", "\U000F0141", "\U000F04D2", "\U000F0415", "\U000F11D9", "\U000F0387", "\U000F038A", "\U000F05AA", "\U000F0502", "\U000F0025", "\U000F11D1", "\U000F0020", "\U000F04C3", "\U000F012C"]
+  - {id: i18, size: 18, bpp: 4, file: *mdi, glyphs: *icons}
+  - {id: i20, size: 20, bpp: 4, file: *mdi, glyphs: *icons}
+  - {id: i24, size: 24, bpp: 4, file: *mdi, glyphs: *icons}
+  - {id: i26, size: 26, bpp: 4, file: *mdi, glyphs: *icons}
+  - {id: i34, size: 34, bpp: 4, file: *mdi, glyphs: *icons}
+  - {id: i56, size: 56, bpp: 4, file: *mdi, glyphs: *icons}
+  - {id: i88, size: 88, bpp: 4, file: *mdi, glyphs: *icons}
+
+http_request:
+  id: http
+  verify_ssl: false
+  timeout: 10s
+
+# Album art: one 256 px image for home, and a pool of 56 px images for the
+# favorite tiles. Speakers serve art over plain HTTP on port 1400.
+image:
+  - platform: online_image
+    id: art_image
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 256x256
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_1
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_2
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_3
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_4
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_5
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_6
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_7
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_8
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_9
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_10
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_11
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_12
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_13
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_14
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_15
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_16
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_17
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_18
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_19
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+  - platform: online_image
+    id: fav_art_20
+    url: "http://127.0.0.1/none.jpg"
+    format: AUTO
+    type: RGB565
+    resize: 56x56
+    update_interval: never
+    http_request_id: http
+
+lvgl:
+  displays: [main_display]
+  touchscreens: [main_touch]
+  buffer_size: 25%
+  style_definitions:
+    - id: page_style
+      bg_color: 0x0E1433
+      bg_opa: COVER
+  pages:
+    - {id: page_home, styles: page_style}
+    - {id: page_groups, styles: page_style}
+    - {id: page_favorites, styles: page_style}
+    - {id: page_settings, styles: page_style}
+    - {id: page_setup, styles: page_style}
+
+sonos_ui:
+  time_id: sntp_time
+  art: art_image
+  favorite_art: [fav_art_1, fav_art_2, fav_art_3, fav_art_4, fav_art_5, fav_art_6, fav_art_7, fav_art_8, fav_art_9, fav_art_10, fav_art_11, fav_art_12, fav_art_13, fav_art_14, fav_art_15, fav_art_16, fav_art_17, fav_art_18, fav_art_19, fav_art_20]
+  version: ${version}
+  fonts:
+    f14b: f14b
+    f14m: f14m
+    f15m: f15m
+    f16s: f16s
+    f17m: f17m
+    f17s: f17s
+    f18m: f18m
+    f18s: f18s
+    f19s: f19s
+    f20s: f20s
+    f21s: f21s
+    f22s: f22s
+    f24s: f24s
+    f26s: f26s
+    f28s: f28s
+    f30s: f30s
+    f32s: f32s
+    f36s: f36s
+    n18: n18
+    n20: n20
+    d120: d120
+    i14: i14
+    i18: i18
+    i20: i20
+    i24: i24
+    i26: i26
+    i34: i34
+    i56: i56
+    i88: i88
+  pages:
+    home: page_home
+    groups: page_groups
+    favorites: page_favorites
+    settings: page_settings
+    setup: page_setup

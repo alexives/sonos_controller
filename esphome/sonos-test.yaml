@@ -2,7 +2,7 @@
 # Sonos; discovery, state, events and the per-kind change triggers show in
 # the log (web log at http://sonos-panel.local/ or USB).
 packages:
-  base: !include sonos-panel.yaml
+  base: !include base.yaml
 
 external_components:
   - source:
@@ -84,3 +84,34 @@ sonos:
     - lambda: |-
         id(sonos_counts)[6]++;
         ESP_LOGW("ui", "command failed: %s", text.c_str());
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: ip_address
+      on_value:
+        - lvgl.label.update:
+            id: status_label
+            text: !lambda 'return "Sonos panel test build\nIP: " + x;'
+
+font:
+  - {id: f20, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}}
+
+lvgl:
+  displays: [main_display]
+  touchscreens: [main_touch]
+  buffer_size: 25%
+  style_definitions:
+    - id: page_style
+      bg_color: 0x0E1433
+  pages:
+    - id: page_main
+      styles: page_style
+      widgets:
+        - label:
+            id: status_label
+            align: CENTER
+            text_align: CENTER
+            text_font: f20
+            text_color: 0xFFFFFF
+            text: "Sonos panel test build"
