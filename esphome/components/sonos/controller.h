@@ -1,0 +1,179 @@
+// The Sonos controller: discovery, state, event subscriptions, polling
+// fallback, liveness, and a command queue. Plain C++; the ESPHome layer
+// and the Mac test program both run it.
+//
+// Threads: one worker thread calls start() once and then step() in a loop.
+// Every speaker call runs there, so a slow speaker cannot block the UI.
+// Any other thread may call snapshot(), take_changes(), the settings and
+// the commands; commands only queue work for the worker.
+#pragma once
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "discovery.h"
+#include "gena.h"
+#include "model.h"
+#include "services.h"
+#include "topology.h"
+
+namespace sonos_core {
+
+enum class Change : uint8_t {
+  TOPOLOGY,        // rooms or groups changed (layout, names, online, hidden); id ""
+  GROUP,           // now playing / transport / play mode / group volume; id = coordinator
+  ROOM_VOLUME,     // room volume, mute or fixed volume; id = room uuid
+  FAVORITES,       // favorites list; id = household
+  ALARM_STARTED,   // id = coordinator
+  ALARM_ENDED,     // id = coordinator
+  COMMAND_FAILED,  // id = target uuid; text = what failed
+};
+const char *change_name(Change c);
+
+struct ChangeEvent {
+  Change kind;
+  std::string id;
+  std::string text;
+};
+
+enum class LogLevel : uint8_t { ERROR, WARN, INFO, DEBUG };
+
+struct ControllerConfig {
+  uint32_t discovery_interval_ms = 300000;
+  uint16_t event_port = 1401;  // 0: any free port
+  uint32_t poll_interval_ms = 10000;
+  uint32_t offline_after_ms = 270000;
+  uint32_t probe_after_ms = 120000;  // a room this long without activity gets a GetVolume
+  bool listen_ssdp = true;           // ssdp:byebye marks a room offline at once
+};
+
+class Controller {
+ public:
+  using LogFn = std::function<void(LogLevel, const char *)>;
+
+  explicit Controller(ControllerConfig cfg = {}) : cfg_(cfg) {}
+
+  void set_log(LogFn fn) { this->log_fn_ = std::move(fn); }
+  // The address the speakers send events to. Empty: found per speaker.
+  void set_callback_host(const std::string &ip) { this->gena_.set_callback_host(ip); }
+
+  // ---- Worker thread ----
+  void start();  // opens the event server and the SSDP listener
+  void step();   // one pass; waits up to 200 ms for events
+  void stop();   // unsubscribes everything
+  uint16_t event_port() const { return this->gena_.port(); }
+  size_t subscription_count() const { return this->gena_.count(); }
+  void log_state();
+
+  // ---- Any thread ----
+  State snapshot();
+  uint32_t version();
+  // The changes since the last call, oldest first, without duplicates.
+  std::vector<ChangeEvent> take_changes();
+
+  // Settings (the settings page stores them and sets them at boot).
+  void set_room_hidden(const std::string &room_uuid, bool hidden);
+  void set_default_room(const std::string &room_uuid);
+
+  // Commands. Each one is queued and sent by the worker; a failure gives a
+  // COMMAND_FAILED change. Group commands take the coordinator uuid.
+  void play(const std::string &coordinator);
+  void pause(const std::string &coordinator);
+  void stop_playback(const std::string &coordinator);
+  void next(const std::string &coordinator);
+  void previous(const std::string &coordinator);
+  // Call when a group volume drag starts, then set_group_volume() while it
+  // moves. Volume calls coalesce: only the newest value is sent.
+  void begin_group_volume(const std::string &coordinator);
+  void set_group_volume(const std::string &coordinator, int volume);
+  void set_room_volume(const std::string &room_uuid, int volume);
+  void set_play_mode(const std::string &coordinator, bool shuffle, Repeat repeat);
+  void set_crossfade(const std::string &coordinator, bool on);
+  void join(const std::string &room_uuid, const std::string &coordinator);
+  void leave(const std::string &room_uuid);  // never the coordinator of a group with members
+  void group_all(const std::string &coordinator);
+  void play_favorite(const std::string &coordinator, const std::string &favorite_id);
+  void snooze_alarm(const std::string &coordinator, int minutes = 10);
+  void stop_alarm(const std::string &coordinator);
+
+ private:
+  struct Command {
+    std::string label;
+    std::string target;
+    std::function<bool(std::string &error)> run;
+  };
+  // Worker-only extras per group, not shown to the UI.
+  struct GroupRaw {
+    std::string enqueued_uri;
+    std::string valid_play_modes;
+    bool valid_play_modes_known = false;
+    bool group_subscribed = false;
+    bool av_subscribed = false;
+  };
+
+  void log_(LogLevel level, const char *fmt, ...);
+  void note_(Change kind, const std::string &id, const std::string &text = "");  // lock held
+  void enqueue_(Command cmd);
+  void run_commands_();
+
+  void discover_();
+  void read_household_(const std::string &household, const std::string &ip);
+  bool refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed = nullptr);
+  void rebuild_layout_();  // lock held
+  void read_room_(const std::string &uuid, const std::string &ip, bool first);
+  void read_group_(const std::string &coordinator, const std::string &ip);
+  void read_favorites_(const std::string &household, const std::string &ip);
+  void read_alarms_(const std::string &household, const std::string &ip);
+  void sync_subscriptions_();
+  void handle_event_(const GenaEvent &ev);
+  void handle_ssdp_(const SsdpNotify &n);
+  void poll_unsubscribed_();
+  void check_liveness_();
+  void seen_(const std::string &ip);  // activity from a speaker
+  void set_alarm_running_(const std::string &coordinator, const std::string &ip, bool running, bool snooze);
+  void derive_group_(GroupState &g, const GroupRaw &raw);  // lock held
+  std::vector<DidlItem> favorite_items_(const std::string &household);  // lock held
+
+  std::string household_of_ip_(const std::string &ip) const;
+  std::string coordinator_of_ip_(const std::string &ip) const;
+  std::string ip_of_(const std::string &uuid) const;
+  std::string household_of_(const std::string &uuid) const;
+
+  ControllerConfig cfg_;
+  LogFn log_fn_;
+
+  std::mutex lock_;  // guards everything below up to the worker-only part
+  State state_;
+  std::vector<ChangeEvent> changes_;
+  std::deque<Command> queue_;
+  std::map<std::string, int> pending_group_volume_;  // coordinator -> newest value
+  std::map<std::string, int> pending_room_volume_;   // room -> newest value
+  std::set<std::string> hidden_;
+  std::map<std::string, GroupRaw> raw_;                         // by coordinator
+  std::map<std::string, std::vector<DidlItem>> favorites_raw_;  // by household
+  std::map<std::string, Alarms> alarms_;                        // by household
+
+  // Worker only.
+  GenaClient gena_;
+  SsdpListener ssdp_;
+  std::map<std::string, std::string> household_ip_;  // household -> a speaker IP in it
+  std::map<std::string, std::string> household_of_uuid_;
+  std::map<std::string, Topology> topology_;            // by household
+  std::map<std::string, int64_t> last_seen_;            // room uuid -> ms
+  std::map<std::string, std::string> favorites_update_;  // household -> last FavoritesUpdateID event value
+  std::set<std::string> room_subscribed_;               // room uuids with RenderingControl events
+  int64_t last_discovery_ = 0;
+  int64_t last_poll_ = 0;
+  int64_t last_resubscribe_ = 0;
+  int64_t last_liveness_ = 0;
+  bool started_ = false;
+  bool discovered_ = false;
+};
+
+}  // namespace sonos_core

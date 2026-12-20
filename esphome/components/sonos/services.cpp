@@ -118,6 +118,22 @@ bool get_mute(const std::string &ip, bool &muted, std::string *error) {
   return true;
 }
 
+bool get_output_fixed(const std::string &ip, bool &fixed, std::string *error) {
+  SoapResult r;
+  if (!call(ip, Service::RENDERING_CONTROL, "GetOutputFixed", INSTANCE0, r, error))
+    return false;
+  fixed = r.get("CurrentFixed") == "1";
+  return true;
+}
+
+bool get_transport_actions(const std::string &ip, std::string &actions, std::string *error) {
+  SoapResult r;
+  if (!call(ip, Service::AV_TRANSPORT, "GetCurrentTransportActions", INSTANCE0, r, error))
+    return false;
+  actions = r.get("Actions");
+  return true;
+}
+
 bool get_crossfade_mode(const std::string &ip, bool &on, std::string *error) {
   SoapResult r;
   if (!call(ip, Service::AV_TRANSPORT, "GetCrossfadeMode", INSTANCE0, r, error))
@@ -293,10 +309,12 @@ bool set_group_volume(const std::string &ip, int volume, std::string *error) {
     volume = 0;
   if (volume > 100)
     volume = 100;
-  if (!call(ip, Service::GROUP_RENDERING_CONTROL, "SnapshotGroupVolume", INSTANCE0, error))
-    return false;
   return call(ip, Service::GROUP_RENDERING_CONTROL, "SetGroupVolume",
               {{"InstanceID", "0"}, {"DesiredVolume", std::to_string(volume)}}, error);
+}
+
+bool snapshot_group_volume(const std::string &ip, std::string *error) {
+  return call(ip, Service::GROUP_RENDERING_CONTROL, "SnapshotGroupVolume", INSTANCE0, error);
 }
 
 bool set_group_mute(const std::string &ip, bool muted, std::string *error) {

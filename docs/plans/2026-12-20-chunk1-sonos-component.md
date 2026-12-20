@@ -1,8 +1,12 @@
 # Plan: chunk 1, the `sonos` component
 
-Status: **2026-12-20, steps 1–8 done; step 9 waits for the panel's WiFi
-setup.** The panel runs `sonos-test.yaml` (the base build plus `sonos:`) with
-its C6 on esp-hosted 3.1.0. Overview plan:
+Status: **2026-12-20, steps 1–12 done.** Steps 1–9 built the protocol core
+and the test build; steps 10–12 add the UI API that
+[`../handover/2026-12-20-ui-backend-requirements.md`](../handover/2026-12-20-ui-backend-requirements.md)
+asks for. The API for chunk 3 is in
+[`../handover/2026-12-20-sonos-component-api.md`](../handover/2026-12-20-sonos-component-api.md).
+The panel runs `sonos-test.yaml` (the base build plus `sonos:`) with its C6
+on esp-hosted 3.1.0. Overview plan:
 [`2026-12-19-sonos-panel.md`](2026-12-19-sonos-panel.md) (chunk 1).
 
 ## Goal
@@ -29,6 +33,9 @@ esphome/components/sonos/
   __init__.py, sonos_component.{h,cpp}   ESPHome layer (thin)
   http, xml, soap, discovery, topology,  protocol core: plain C++17, no
   didl, services, gena (.h/.cpp)         ESPHome types
+  model (.h/.cpp)                        UI data and rules (pure functions)
+  controller (.h/.cpp)                   state, events, polling, liveness,
+                                         command queue (plain C++)
 tools/sonosctl/
   Makefile, main.cpp     Mac test program
 tests/
@@ -62,6 +69,18 @@ on both. The Mac build uses Apple clang and make; no other tools.
    `esphome/sonos-test.yaml` (base build + `sonos:`), no LVGL.
 9. On the panel (needs the C6 update and WiFi): the same reads and events in
    the log. This also tests multicast through `esp32_hosted` (risk 3).
+10. UI API, part 1: `model.{h,cpp}` with the UI data (`State`, `RoomState`,
+    `GroupState`, `Favorite`) and the rules (source, transport actions, play
+    mode and valid play modes, eligibility, playing favorite, emoji strip,
+    instantPlay filter). New reads: `GetOutputFixed`,
+    `GetCurrentTransportActions`. SSDP NOTIFY listener for alive and byebye.
+11. UI API, part 2: `controller.{h,cpp}` takes the state logic out of the
+    ESPHome layer, so the Mac program runs the same code. Per-kind changes,
+    room volume by RenderingControl events, offline marking, the running
+    alarm from `AlarmRunning` in AVTransport events, coalesced volume
+    commands. `sonosctl watch <s>` prints changes and the UI state.
+12. ESPHome layer: runs the controller; one YAML trigger per change kind.
+    `sonos-test.yaml` logs each trigger.
 
 ## Not in this chunk
 
@@ -75,21 +94,36 @@ UI, the settings page, the password and setup flow, CI.
 - `sonosctl state`, `favorites` (25), `alarms` (3), `actions`: all work.
 - `sonosctl events 20`: 18 subscriptions, 18 initial NOTIFY messages, all
   decoded.
-- `make test`: 73 checks pass (inline samples and 6 recorded replies).
 - `esphome compile sonos-test.yaml`: builds.
+- Panel, step 9: discovery finds 11 players by mDNS through the C6. The first
+  build crashed (`std::bad_alloc`: new/malloc stayed in internal RAM) until
+  the board file set `CONFIG_SPIRAM_USE_MALLOC`. Every SUBSCRIBE then got
+  HTTP 412, because lwIP's `getsockname()` gave a 0.0.0.0 callback address;
+  the callback host now comes from ESPHome. After that: 19 subscriptions,
+  no group polled.
+- `sonosctl watch 25` (steps 10–11): 27 subscriptions (8 coordinators × 2,
+  8 rooms, 3 per household); one `topology`, 8 `room_volume`, 1 `favorites`,
+  and `group` changes for all 8 groups. Turntable (Port) shows fixed volume;
+  Kitchen and Upstairs Bath show their playing favorite (MPR News, The
+  Current); the queue group shows all six actions and all play modes, the
+  radio groups `play stop` and `crossfade` only (Apple Music radio) or none.
+- `make test`: 145 checks pass (inline samples and 6 recorded replies;
+  18 playable and 7 shortcut favorites).
 
 ## Findings for later chunks
 
-1. Room names can start with an emoji ("🍳 Kitchen"). Fredoka has no emoji,
-   so the UI needs an emoji fallback font, or must strip them.
+1. Room names can start with an emoji ("🍳 Kitchen"). Fredoka has no emoji;
+   the component gives `label` with the emoji removed.
 2. `ZoneGroupTopology` events carry `AlarmRunSequence`; it may show when an
    alarm starts, as a hint for running-alarm detection (risk 2).
-3. Most favorites are "shortcut" items with no `<res>`; their queue URI is
-   built from the resMD container ID (`x-rincon-cpcontainer:<id>`). Not yet
-   played on a speaker (needs Alex's approval).
+3. 7 of 25 favorites are "shortcut" items with no `<res>`. The UI leaves them
+   out (handover decision). The other 18 are `instantPlay`: 5 play direct, 13
+   through the queue. None played on a speaker yet (needs Alex's approval).
 4. A TV source (`x-sonos-htastream`) reports `NOT_IMPLEMENTED` position and an
    empty title; the UI should show "TV".
-5. Not yet in the component: offline marking after 270 s and SSDP `byebye`.
+5. Offline marking: 270 s with no activity, or SSDP `byebye`. Discovery
+   runs every 5 minutes, which is more than 270 s, so a room idle for 2
+   minutes gets a `GetVolume` as a liveness check.
 6. The core namespace is `sonos_core`: a global `sonos` namespace collides with
    `esphome::sonos` in ESPHome's generated `main.cpp`.
 7. Pre-work on this panel (MAC 80:f1:b2:d8:43:ef, P4 rev v3.2): the C6 came
@@ -100,3 +134,11 @@ UI, the settings page, the password and setup flow, CI.
    build is on, esptool reaches the chip with its normal reset, and
    `--after watchdog-reset` restarts it (the RTS reset leaves it in the
    flasher stub).
+8. AVTransport events carry `CurrentValidPlayModes`
+   (`SHUFFLE,REPEAT,REPEATONE,CROSSFADE`), `AlarmRunning` and `SnoozeRunning`;
+   GroupRenderingControl events carry `GroupVolumeChangeable` (0 for the
+   Port). These give the "applies" flags and the alarm signal without
+   guesswork. A polled stream can show the stream file name (with the
+   location query) as its title; the controller shows the station then.
+9. The Browse `UpdateID` ("8") and the event's `FavoritesUpdateID`
+   ("RINCON_...,1175") have different forms; compare event values only.
