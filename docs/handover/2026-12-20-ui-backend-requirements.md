@@ -5,9 +5,9 @@ Date: 2026-12-20. Source: the mockup plan,
 overview plan, [`../plans/2026-12-19-sonos-panel.md`](../plans/2026-12-19-sonos-panel.md).
 
 This file lists what the LVGL UI (chunk 3) needs from the `sonos` component
-(chunk 1) and from the settings page (chunk 4). Where this file and the
-overview plan disagree, this file is newer; section 6 lists the overview plan
-edits, which Alex approves before they go in.
+(chunk 1) and from the settings page (chunk 4). The overview plan already
+carries the edits in section 6. The mockups are approved; the canvas is
+https://claude.ai/artifact/6UwEhR3SLtpUTg2qGQn4Cr.
 
 ## 1. What the UI shows (for context)
 
@@ -155,7 +155,7 @@ the service description lists its action" in section 4 of the overview plan.
 4. **Default room** (already in the overview plan) is the room the timeout
    returns to.
 
-## 6. Overview plan edits (Alex approves before they go in)
+## 6. Overview plan edits (approved and applied 2026-12-20)
 
 1. Section 4: replace the service description rule with the probe rule
    (section 4 above).

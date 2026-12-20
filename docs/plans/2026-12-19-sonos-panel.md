@@ -21,9 +21,9 @@ for releases.
 - **Design:** the "Modern" design of the kitchen panel in `~/repos/smac_hass`
   (mockups: the "Modern" page of the Kitchen Panel Mockups canvas; code:
   `kitchen_panel/components/kitchen/kitchen_ui.cpp`). Same colors, Fredoka
-  fonts and Material Design Icons, resized for 480×800 portrait. The kitchen
-  Music screen (group list left, selected group right) becomes two pages: the
-  room list, then the selected group.
+  fonts and Material Design Icons, resized for 480×800 portrait. Pages,
+  layout and sizes: the approved mockups plan,
+  [`2026-12-20-mockups.md`](2026-12-20-mockups.md).
 - **Firmware:** ESPHome with one custom C++ component, `sonos`. LVGL pages in
   YAML. No `api:` block. `web_server_base` serves the custom settings page; the
   standard `web_server` entity page is not used.
@@ -66,9 +66,12 @@ for releases.
   the UI.
 - Album art comes from `/getaa` on port 1400 and is decoded by the P4 hardware
   JPEG decoder (as `jpeg_stream` does for cameras on the LCARS panel).
-- Show a control only if the speaker's service description (e.g.
-  `/xml/AVTransport1.xml`) lists its action. This covers S1 speakers, which
-  lack some actions.
+- Show a control only if the speaker answers for it. The service description
+  is not enough: the Port's `/xml/RenderingControl1.xml` lists `NightMode`,
+  but `GetEQ NightMode` returns error 402 on it. Read each value at startup
+  (and on its event) and hide the control on an error. Transport buttons
+  follow `CurrentTransportActions`; a fixed-volume room (`GetOutputFixed` =
+  1) has no volume slider. This also covers S1 speakers.
 
 ## 5. Features
 
@@ -79,8 +82,7 @@ for releases.
 | Transport | `Play`, `Pause`, `Next`, `Previous`, `Seek` |
 | Volume | `SetGroupVolume`, `SetVolume` per room, `SetMute` |
 | Alarm alert | Full-screen overlay with Snooze (`SnoozeAlarm`) and Stop |
-| Alarm list | One combined list with room names. `ListAlarms`, `UpdateAlarm` (on/off, time) |
-| Settings | `SetCrossfadeMode`, `SetPlayMode` (shuffle/repeat), `ConfigureSleepTimer`, `SetEQ` (night mode, speech) |
+| Playback options | `SetCrossfadeMode`, `SetPlayMode` (shuffle/repeat) |
 
 ## 6. Settings page (`http://<panel>/`, one page)
 
@@ -89,7 +91,10 @@ All configuration lives on one page so it is easy to find.
 - **Speakers:** show/hide switch per room, stored by UUID. New rooms are shown
   by default. A hidden room does not appear on the panel and cannot be grouped
   from it.
-- **Panel:** default room, screen dim time, time zone.
+- **Favorites:** show/hide switch per playable favorite, stored by its `res`
+  URI. New favorites are shown by default.
+- **Panel:** default room, "Return to default room after" (default 60 s),
+  screen dim time, time zone.
 - **Updates:** "Update available" with an Install button, an "Automatic
   updates" switch (on by default), and the automatic install time.
 - **Password:** "Change password" (asks for the current one; warns that the
@@ -105,8 +110,9 @@ All configuration lives on one page so it is easy to find.
    name, the password and a WiFi QR code until WiFi setup completes. Write the
    password on the back of the display.
 3. The phone joins the AP; the captive portal takes the home WiFi credentials.
-4. The same password protects the settings page (HTTP Basic, user `admin`),
-   network flash (`ota: platform: esphome` with `password: ""`, then
+4. The same password protects the settings page (a login form; the panel's
+   settings QR page also gives a sign-in token, `http://<panel IP>/?token=…`;
+   either sets a login cookie), network flash (`ota: platform: esphome` with `password: ""`, then
    `set_auth_password()` at boot) and the fallback AP.
 5. A USB flash with "erase" on the ESP Web Tools page clears NVS: the panel
    starts as new, with a new password.
@@ -179,3 +185,6 @@ line of work with its own plan, so it can go on beside chunk 1.
 - "Send diagnostics" button for remote support of family panels.
 - Local websocket API (port 1443) as a second transport.
 - 10.1" panel (JC8012P4A1C, landscape 1280×800) as a second board.
+- Alarm list (`ListAlarms`, `UpdateAlarm`), sleep timer
+  (`ConfigureSleepTimer`), night mode and speech enhancement (`SetEQ`):
+  dropped from v1 in the mockup review, 2026-12-20.
