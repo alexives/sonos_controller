@@ -38,7 +38,7 @@ room setting.
 
 | Field | Notes |
 |---|---|
-| `uuid`, `name` | Name for display only; never a key. |
+| `uuid`, `name` | Name for display only; never a key. Room names (and favorite titles) can hold emoji (Alex's rooms: "🍳 Kitchen", "🛋 Living Room"); the Fredoka font has no emoji glyphs, so strip emoji or expose a display name without them. |
 | `household_id` | Internal; used for eligibility. |
 | `online` | Offline after 270 s with no activity, or SSDP `byebye`. |
 | `hidden` | From the settings page show/hide switch. A hidden room is not in any list. |
