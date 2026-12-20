@@ -10,6 +10,12 @@ esp32:
     advanced:
       # LVGL builds every widget in one setup call on the loop task
       loop_task_stack_size: 16384
+    sdkconfig_options:
+      # malloc/new may use PSRAM (ESP-IDF keeps small and DMA allocations in
+      # internal RAM). With the default (caps alloc only) the Sonos replies
+      # (40 KB of favorites XML and its parse copies) run internal RAM out
+      # and std::bad_alloc aborts.
+      CONFIG_SPIRAM_USE_MALLOC: y
 
 psram:
   speed: 200MHz

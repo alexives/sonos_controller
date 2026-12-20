@@ -65,8 +65,8 @@ bool GenaClient::subscribe(const std::string &ip, Service service, std::string *
       *error = "NOTIFY server not started";
     return false;
   }
-  std::string local = local_ip_for(ip);
-  if (local.empty()) {
+  std::string local = this->callback_host_.empty() ? local_ip_for(ip) : this->callback_host_;
+  if (local.empty() || local == "0.0.0.0") {
     if (error != nullptr)
       *error = "no local address for " + ip;
     return false;
@@ -80,7 +80,8 @@ bool GenaClient::subscribe(const std::string &ip, Service service, std::string *
   std::string sid = resp.header("sid");
   if (resp.status != 200 || sid.empty()) {
     if (error != nullptr)
-      *error = "SUBSCRIBE " + std::string(service_info(service).name) + ": HTTP " + std::to_string(resp.status);
+      *error = "SUBSCRIBE " + std::string(service_info(service).name) + ": HTTP " + std::to_string(resp.status) +
+               " (callback " + callback + ")";
     return false;
   }
   int granted = parse_timeout(resp.header("timeout"), timeout_s);

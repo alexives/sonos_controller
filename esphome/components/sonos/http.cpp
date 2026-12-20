@@ -265,7 +265,7 @@ std::string local_ip_for(const std::string &remote_ip) {
     socklen_t len = sizeof(local);
     if (getsockname(fd, reinterpret_cast<sockaddr *>(&local), &len) == 0) {
       char buf[INET_ADDRSTRLEN];
-      if (inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf)) != nullptr)
+      if (local.sin_addr.s_addr != htonl(INADDR_ANY) && inet_ntop(AF_INET, &local.sin_addr, buf, sizeof(buf)) != nullptr)
         result = buf;
     }
   }
