@@ -1,13 +1,25 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "esphome/components/web_server_base/web_server_base.h"
 #include "esphome/core/component.h"
+#include "esphome/core/defines.h"
+#include "esphome/core/helpers.h"
 #include "esphome/core/preferences.h"
+
+#ifdef USE_OTA
+#include "esphome/components/ota/ota_backend_factory.h"
+#endif
+#ifdef USE_OTA_PASSWORD
+#include "esphome/components/esphome/ota/ota_esphome.h"
+#endif
 
 namespace esphome::sonos {
 class SonosComponent;
@@ -15,32 +27,52 @@ class SonosComponent;
 
 namespace esphome::panel_settings {
 
-// The panel's settings, kept in NVS: the password, the sign-in token, the
-// default room, the return timeout, hidden rooms and favorites. A USB flash
-// with "erase" clears them, and the panel starts as new.
-class PanelSettings : public Component {
+// The time zones the settings page offers, by IANA name.
+extern const char *const ZONES[];
+extern const size_t ZONE_COUNT;
+// Sets the clock's time zone from a name in ZONES. False for an unknown name.
+bool apply_zone(const std::string &name);
+
+// The panel's settings, kept in NVS, and the web settings page that changes
+// them (GET / on the panel, docs/plans/2026-12-20-chunk4-web-settings.md).
+//
+// Threads: the web handler runs in the httpd task. The state JSON is made on
+// the main loop; changes go through a queue that the main loop applies. The
+// password and token have their own lock.
+class PanelSettings : public Component, public AsyncWebHandler {
  public:
   void setup() override;
+  void loop() override;
   void dump_config() override;
-  // Before WiFi and the sonos component: they read the password and the
-  // hidden rooms at their setup.
+  // Before WiFi and the sonos component: WiFi takes the AP password, and the
+  // controller the hidden rooms, at their setup.
   float get_setup_priority() const override { return setup_priority::HARDWARE; }
 
   void set_sonos(sonos::SonosComponent *s) { this->sonos_ = s; }
+  void set_base(web_server_base::WebServerBase *b) { this->base_ = b; }
+  void set_version(const std::string &v) { this->version_ = v; }
+  void set_wifi_ap(bool on) { this->wifi_ap_ = on; }
+#ifdef USE_OTA_PASSWORD
+  void set_ota(esphome::ESPHomeOTAComponent *ota) { this->ota_ = ota; }
+#endif
 
-  // A 12-character password made at first boot ("k7m2p9qx4rtv").
-  const std::string &password() const { return this->password_; }
-  // Written as on the back of the panel: "k7m2 p9qx 4rtv".
+  // The password made at first boot: 12 characters ("k7m2p9qx4rtv").
+  std::string password() const;
+  // As on the back of the panel: "k7m2 p9qx 4rtv".
   std::string password_grouped() const;
-  bool set_password(const std::string &current, const std::string &next, std::string &error);
-  bool check_password(const std::string &p) const { return !p.empty() && p == this->password_; }
+  bool check_password(const std::string &p) const;
   // The sign-in token in the settings QR code. A new password makes a new one.
-  const std::string &token() const { return this->token_; }
+  std::string token() const;
+  bool check_token(const std::string &t) const;
+  // The panel's WiFi AP name: "Sonos Panel" and the last 4 MAC digits.
+  std::string ap_name() const;
 
   const std::string &default_room() const { return this->default_room_; }
   void set_default_room(const std::string &uuid);
+  // 0 = never.
   uint32_t return_timeout_s() const { return this->return_timeout_s_; }
   void set_return_timeout_s(uint32_t s);
+  // 0 = never.
   uint32_t dim_after_s() const { return this->dim_after_s_; }
   void set_dim_after_s(uint32_t s);
   const std::string &time_zone() const { return this->time_zone_; }
@@ -51,32 +83,68 @@ class PanelSettings : public Component {
 
   bool room_hidden(const std::string &uuid) const { return this->hidden_rooms_.count(uuid) != 0; }
   void set_room_hidden(const std::string &uuid, bool hidden);
-  // Favorites are hidden by their res URI: the FV:2 item id changes when
-  // favorites are edited in the Sonos app.
-  bool favorite_hidden(const std::string &uri) const;
-  void set_favorite_hidden(const std::string &uri, bool hidden);
+  // Favorites are hidden by a hash of their res URI: the FV:2 item id
+  // changes when favorites are edited in the Sonos app.
+  bool favorite_hidden(const std::string &uri) const { return this->hidden_favorites_.count(uri_hash(uri)) != 0; }
+  void set_favorite_hidden(uint32_t hash, bool hidden);
+  static uint32_t uri_hash(const std::string &uri);
 
   // Called on the main loop after any change.
   void add_on_change_callback(std::function<void()> cb) { this->callbacks_.push_back(std::move(cb)); }
 
+  // AsyncWebHandler (httpd task).
+  bool canHandle(AsyncWebServerRequest *request) const override;
+  void handleRequest(AsyncWebServerRequest *request) override;
+  void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) override;
+  bool isRequestHandlerTrivial() const override { return false; }
+
  protected:
   void save_();
   void push_to_sonos_();
-  static uint32_t uri_hash_(const std::string &uri);
+  bool set_password_(const std::string &current, const std::string &next, std::string &error);
+  void apply_(const std::string &key, const std::string &value);
+  std::string state_json_();
+  void on_log_(uint8_t level, const char *tag, const char *message, size_t len);
+  bool authed_(AsyncWebServerRequest *request) const;
+  void send_login_(AsyncWebServerRequest *request, const char *error);
 
   sonos::SonosComponent *sonos_{nullptr};
+  web_server_base::WebServerBase *base_{nullptr};
+  bool handler_added_{false};
+  bool wifi_ap_{false};
+  std::string version_;
+#ifdef USE_OTA_PASSWORD
+  esphome::ESPHomeOTAComponent *ota_{nullptr};
+#endif
   ESPPreferenceObject pref_;
+
+  mutable Mutex secret_lock_;
   std::string password_;
   std::string token_;
+
   std::string default_room_;
   uint32_t return_timeout_s_{60};
-  uint32_t dim_after_s_{0};
+  uint32_t dim_after_s_{120};
   std::string time_zone_;
   bool auto_update_{true};
   uint8_t update_hour_{3};
   std::set<std::string> hidden_rooms_;
   std::set<uint32_t> hidden_favorites_;
   std::vector<std::function<void()>> callbacks_;
+
+  // Shared with the httpd task, under io_lock_.
+  Mutex io_lock_;
+  std::vector<std::pair<std::string, std::string>> changes_;
+  std::string state_cache_;
+  std::deque<std::string> log_lines_;
+  uint32_t last_state_{0};
+
+#ifdef USE_OTA
+  // Firmware upload (httpd task only).
+  ota::OTABackendPtr ota_backend_;
+  bool ota_failed_{false};
+  size_t ota_bytes_{0};
+#endif
 };
 
 std::string random_text(size_t n);

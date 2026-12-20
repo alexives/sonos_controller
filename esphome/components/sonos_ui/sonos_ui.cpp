@@ -73,6 +73,18 @@ class DebugHandler : public AsyncWebHandler {
     return request->method() == HTTP_GET && request->url_to(buf) == "/ui";
   }
   void handleRequest(AsyncWebServerRequest *request) override {
+    if (request->hasArg("idle")) {
+      char buf[48];
+      snprintf(buf, sizeof buf, "idle %u ms\n", (unsigned) lv_display_get_inactive_time(nullptr));
+      request->send(200, "text/plain", buf);
+      return;
+    }
+    if (request->hasArg("token") || request->hasArg("password")) {
+      // Development only: the sign-in token or password, for testing the
+      // settings page.
+      request->send(200, "text/plain", this->ui_->debug_secret(request->hasArg("password")).c_str());
+      return;
+    }
     std::string q;
     for (const char *k : {"page", "row", "add", "alarm", "toast", "room", "demo"}) {
       if (request->hasParam(k))
@@ -800,6 +812,7 @@ void SonosUi::loop() {
   this->refresh_clock_();
   this->refresh_setup_();
 
+  this->check_dim_();
   State s = this->sonos_->snapshot();
   this->check_timeout_(s);
   if (this->dirty_alarm_) {
@@ -844,7 +857,7 @@ void SonosUi::check_timeout_(const State &s) {
   // Idle time: since the last touch, or the last page change or tap.
   uint32_t idle = std::min<uint32_t>(lv_display_get_inactive_time(nullptr), millis() - this->last_action_);
   uint32_t timeout = (this->settings_ != nullptr ? this->settings_->return_timeout_s() : 60) * 1000;
-  if (idle < timeout || this->page_now_ == SETUP || !this->alarm_coord_.empty())
+  if (timeout == 0 || idle < timeout || this->page_now_ == SETUP || !this->alarm_coord_.empty())
     return;
   std::string def = this->settings_ != nullptr ? this->settings_->default_room() : "";
   const GroupState *cur = this->selected_(s);
@@ -859,6 +872,25 @@ void SonosUi::check_timeout_(const State &s) {
   this->adding_ = false;
   this->dirty_home_ = true;
   this->show_page_(HOME);
+}
+
+// Dim the screen after the "Dim the screen after" time with no touch; a
+// touch, or an alarm, brings it back.
+void SonosUi::check_dim_() {
+  if (this->backlight_ == nullptr || this->settings_ == nullptr)
+    return;
+  uint32_t idle = lv_display_get_inactive_time(nullptr);
+  uint32_t after = this->settings_->dim_after_s() * 1000;
+  bool dim = after != 0 && idle >= after && this->alarm_coord_.empty() && this->page_now_ != SETUP;
+  if (dim == this->dimmed_)
+    return;
+  this->dimmed_ = dim;
+  ESP_LOGI(TAG, "Screen %s", dim ? "dimmed" : "bright");
+  auto call = this->backlight_->make_call();
+  call.set_state(true);
+  call.set_brightness(dim ? 0.15f : 1.0f);
+  call.set_transition_length(dim ? 1500 : 200);
+  call.perform();
 }
 
 void SonosUi::refresh_setup_() {
@@ -1532,6 +1564,12 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
 // ---------------------------------------------------------------- debug
 
 #ifdef USE_SONOS_UI_DEBUG
+std::string SonosUi::debug_secret(bool password) {
+  if (this->settings_ == nullptr)
+    return "";
+  return password ? this->settings_->password() : this->settings_->token();
+}
+
 void SonosUi::debug_request(const std::string &query) {
   LockGuard guard(this->debug_lock_);
   this->debug_queue_.push_back(query);

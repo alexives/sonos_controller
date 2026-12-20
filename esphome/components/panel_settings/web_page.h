@@ -1,0 +1,124 @@
+// The web settings page and the sign-in page (design: canvas Web.dc.html).
+// One HTML file each; the settings page reads /api/state and sends each
+// change at once to /api/set.
+#pragma once
+
+namespace esphome::panel_settings {
+
+static const char STYLE[] = R"CSS(
+*{box-sizing:border-box}
+body{margin:0;background:#0E1433;color:#fff;font:16px/1.3 Fredoka,system-ui,-apple-system,sans-serif}
+main{max-width:520px;margin:0 auto;padding:24px 16px 32px;display:flex;flex-direction:column;gap:16px}
+h1{margin:0;font-size:28px;font-weight:600}h2{margin:0 0 6px;font-size:20px;font-weight:600}
+.sub,.note{color:#AEB6D9;font-size:14px}.sub{font-size:15px}
+section{background:#1B2350;border-radius:24px;padding:16px;display:flex;flex-direction:column;gap:12px}
+.list{gap:0}.list .note{margin-bottom:4px}
+.row{display:flex;align-items:center;gap:12px;min-height:50px;border-top:2px solid rgba(255,255,255,.08)}
+.row .t{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.2}
+.row .n{font-size:17px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .s{font-size:13px;color:#AEB6D9}
+.art{width:36px;height:36px;border-radius:10px;flex:none;object-fit:cover;background:#26306A}
+input[type=checkbox]{width:24px;height:24px;flex:none;accent-color:#6FE3B5}
+label.f{display:flex;flex-direction:column;gap:6px;font-size:15px;font-weight:500;color:#AEB6D9}
+label.c{display:flex;align-items:center;justify-content:space-between;min-height:44px;font-size:17px;font-weight:600}
+select,input[type=password],input[type=time]{height:44px;border-radius:12px;border:0;padding:0 12px;font:inherit;font-size:17px;background:#26306A;color:#fff;width:100%}
+button{height:48px;border-radius:24px;border:0;background:#fff;color:#1C1E4A;font:inherit;font-size:17px;font-weight:600}
+button:disabled{opacity:.6}
+.msg{font-size:15px;min-height:1em}.err{color:#FF8FA3}.ok{color:#6FE3B5}
+pre{margin:0;background:#0A0F28;border-radius:14px;padding:12px;font:12px/1.5 ui-monospace,Menlo,monospace;color:#C9CFEA;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow:auto}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#fff;color:#0E1433;border-radius:24px;padding:10px 20px;font-weight:600;display:none}
+)CSS";
+
+static const char LOGIN_HEAD[] = R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sonos panel: sign in</title><style>)HTML";
+
+static const char LOGIN_BODY[] = R"HTML(</style></head><body><main>
+<div><h1>Sonos panel</h1><div class="sub">Sign in to change the settings.</div></div>
+<section><form method="post" action="/login" style="display:flex;flex-direction:column;gap:12px">
+<label class="f">Password<input type="password" name="password" autocomplete="current-password" autofocus></label>
+<div class="msg err">%ERROR%</div>
+<button type="submit">Sign in</button></form>
+<div class="note">The password is on the back of the panel. Or tap the gear on the panel and scan its code.</div>
+</section></main></body></html>)HTML";
+
+static const char PAGE_HEAD[] = R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Sonos panel settings</title><style>)HTML";
+
+static const char PAGE_BODY[] = R"HTML(</style></head><body><main>
+<div><h1>Sonos panel</h1><div class="sub" id="info"></div></div>
+<section class="list"><h2>Speakers</h2>
+<span class="note">A hidden room does not show on the panel. New rooms show by default.</span>
+<div id="rooms"></div></section>
+<section class="list"><h2>Favorites</h2>
+<span class="note">A hidden favorite does not show on the panel. Sonos artists and folders cannot play from the panel, so this list leaves them out.</span>
+<div id="favs"></div></section>
+<section><h2>Panel</h2>
+<label class="f">Default room<select id="default_room"></select></label>
+<label class="f">Return to default room after<select id="return_timeout">
+<option value="30">30 seconds</option><option value="60">60 seconds</option><option value="120">2 minutes</option>
+<option value="300">5 minutes</option><option value="0">Never</option></select></label>
+<label class="f">Dim the screen after<select id="dim_after">
+<option value="60">1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option>
+<option value="0">Never</option></select></label>
+<label class="f">Time zone<select id="tz"></select></label>
+</section>
+<section id="updates"><h2>Updates</h2>
+<label class="c">Automatic updates<input type="checkbox" id="auto_update"></label>
+<label class="f">Install time<input type="time" id="update_time" step="3600"></label>
+</section>
+<section><h2>Password</h2>
+<span class="note">The password protects this page, network updates and the panel's setup WiFi. After a change, the label on the back of the panel is out of date.</span>
+<label class="f">Current password<input type="password" id="pw_cur" autocomplete="current-password"></label>
+<label class="f">New password<input type="password" id="pw_new" autocomplete="new-password"></label>
+<div class="msg" id="pw_msg"></div>
+<button type="button" id="pw_btn">Change password</button>
+</section>
+<section><h2>Firmware</h2>
+<label class="f">Upload a firmware file (.bin)<input type="file" id="fw" accept=".bin"></label>
+<div class="msg" id="fw_msg"></div>
+<button type="button" id="fw_btn">Upload and restart</button>
+</section>
+<section><h2>Logs</h2><pre id="log"></pre></section>
+</main><div id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+let toastT;function toast(t){const e=$('toast');e.textContent=t;e.style.display='block';clearTimeout(toastT);toastT=setTimeout(()=>e.style.display='none',2500)}
+async function post(url,data){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)});
+ if(r.status==401){location.reload();throw new Error('signed out')}return r}
+async function set(k,v){try{const r=await post('/api/set',{k,v});toast(r.ok?'Saved':'Not saved')}catch(e){toast('Not saved')}}
+function hue(i){const h=(i*47+200)%360;return 'linear-gradient(135deg,hsl('+h+' 70% 62%),hsl('+((h+50)%360)+' 65% 38%))'}
+let busy=false;
+function render(s){
+ $('info').textContent='Sonos panel \u00b7 '+s.ip+' \u00b7 version '+s.version;
+ $('rooms').innerHTML=s.rooms.map(r=>'<label class="row"><span class="t"><span class="n">'+esc(r.name)+'</span><span class="s">'+esc(r.note)+'</span></span><input type="checkbox" data-room="'+esc(r.uuid)+'"'+(r.shown?' checked':'')+'></label>').join('')||'<div class="note">Looking for speakers\u2026</div>';
+ $('favs').innerHTML=s.favs.map((f,i)=>'<label class="row">'+(f.art?'<img class="art" loading="lazy" src="'+esc(f.art)+'" alt="">':'<span class="art" style="background:'+hue(i)+'"></span>')+'<span class="t"><span class="n">'+esc(f.t)+'</span><span class="s">'+esc(f.svc)+'</span></span><input type="checkbox" data-fav="'+f.key+'"'+(f.shown?' checked':'')+'></label>').join('');
+ document.querySelectorAll('[data-room]').forEach(e=>e.onchange=()=>set('room:'+e.dataset.room,e.checked?'0':'1'));
+ document.querySelectorAll('[data-fav]').forEach(e=>e.onchange=()=>set('fav:'+e.dataset.fav,e.checked?'0':'1'));
+ $('default_room').innerHTML='<option value="">First room</option>'+s.rooms.filter(r=>r.shown).map(r=>'<option value="'+esc(r.uuid)+'">'+esc(r.name)+'</option>').join('');
+ $('default_room').value=s.default_room;
+ $('return_timeout').value=String(s.return_timeout);
+ $('dim_after').value=String(s.dim_after);
+ $('tz').innerHTML=s.zones.map(z=>'<option>'+esc(z)+'</option>').join('');$('tz').value=s.tz;
+ $('auto_update').checked=s.auto_update;$('update_time').value=String(s.update_hour).padStart(2,'0')+':00';
+ $('updates').style.display=s.updates?'':'none';
+}
+let last='';
+async function load(){if(busy)return;try{const r=await fetch('/api/state');if(r.status==401){location.reload();return}
+ const t=await r.text();if(t==last||(document.activeElement&&document.activeElement.tagName=='SELECT'))return;last=t;render(JSON.parse(t))}catch(e){}}
+async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
+for(const k of ['default_room','return_timeout','dim_after','tz'])$(k).onchange=e=>set(k,e.target.value);
+$('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
+$('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));
+$('pw_btn').onclick=async()=>{const m=$('pw_msg');m.className='msg';m.textContent='';
+ const r=await post('/api/password',{current:$('pw_cur').value,next:$('pw_new').value});const t=await r.text();
+ m.className='msg '+(r.ok?'ok':'err');m.textContent=r.ok?'Password changed. Old QR codes no longer sign in.':t;if(r.ok){$('pw_cur').value='';$('pw_new').value=''}};
+$('fw_btn').onclick=async()=>{const f=$('fw').files[0],m=$('fw_msg');if(!f){m.className='msg err';m.textContent='Pick a .bin file first.';return}
+ busy=true;$('fw_btn').disabled=true;m.className='msg';m.textContent='Uploading\u2026 Do not close this page.';
+ try{const r=await fetch('/api/firmware',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});const t=await r.text();
+  m.className='msg '+(r.ok?'ok':'err');m.textContent=r.ok?'Done. The panel restarts now.':t}catch(e){m.className='msg err';m.textContent='Upload failed.'}
+ busy=false;$('fw_btn').disabled=false};
+load();logs();setInterval(load,5000);setInterval(logs,3000);
+</script></body></html>)HTML";
+
+}  // namespace esphome::panel_settings

@@ -1,6 +1,6 @@
 # Shared base for the panel builds: board, WiFi through the captive portal,
-# network flash, web log, time. sonos-panel.yaml adds Sonos and the UI;
-# sonos-test.yaml adds Sonos with a log-only screen.
+# network flash, time. sonos-panel.yaml adds Sonos, the UI and the settings
+# page on port 80; sonos-test.yaml adds Sonos, web_server and a log screen.
 
 substitutions:
   name: sonos-panel
@@ -38,10 +38,6 @@ ota:
       - light.turn_on: backlight
 
 safe_mode:
-
-web_server:
-  port: 80
-  version: 3
 
 time:
   - platform: sntp
