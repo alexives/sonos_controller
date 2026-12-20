@@ -12,11 +12,13 @@
 #include "esphome/components/time/real_time_clock.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
+#include "esphome/core/preferences.h"
 #ifdef USE_SONOS_UI_DEBUG
 #include "esphome/components/web_server_base/web_server_base.h"
 #endif
 
 #include "esphome/components/panel_settings/panel_settings.h"
+#include "album.h"
 #include "esphome/components/sonos/sonos_component.h"
 
 namespace esphome::sonos_ui {
@@ -39,6 +41,7 @@ class SonosUi : public Component {
   void set_settings(panel_settings::PanelSettings *s) { this->settings_ = s; }
   void set_time(time::RealTimeClock *t) { this->time_ = t; }
   void set_art(online_image::OnlineImage *img) { this->art_ = img; }
+  void set_photo(online_image::OnlineImage *img) { this->photo_ = img; }
   void add_favorite_art(online_image::OnlineImage *img) { this->fav_art_.push_back(img); }
   void add_font(const std::string &key, font::Font *f) { this->fonts_[key] = f; }
   void add_page(lvgl::LvPageType *p) { this->pages_.push_back(p); }
@@ -54,6 +57,10 @@ class SonosUi : public Component {
   void set_debug_base(web_server_base::WebServerBase *b) { this->debug_base_ = b; }
   void debug_request(const std::string &query);
   std::string debug_secret(bool password);
+  // The last UI events and dry-run lines, one per line, for tap tests.
+  std::string debug_events();
+  // Read callback of the debug input device (tap=, drag=).
+  void debug_indev_read_(lv_indev_data_t *data);
 #endif
 
   struct EventData {
@@ -87,7 +94,19 @@ class SonosUi : public Component {
   void check_timeout_(const sonos_core::State &s);
   void check_dim_();
   void load_art_(const std::string &url);
+  // Screensaver (docs/plans/2026-12-20-chunk6-screensaver.md).
+  void build_saver_();
+  void check_album_(uint32_t now);
+  void check_saver_(const sonos_core::State &s, uint32_t now);
+  void open_saver_();
+  void close_saver_();
+  void next_photo_();
+  bool saver_ready_() const;
   void load_next_fav_art_();
+  // False in a dry run: the command is logged, not sent.
+  bool may_send_(const char *what, const std::string &target);
+  void note_(const std::string &line);
+  void save_last_room_();
 
   const sonos_core::GroupState *selected_(const sonos_core::State &s) const;
   std::string group_name_(const sonos_core::State &s, const sonos_core::GroupState &g) const;
@@ -104,6 +123,21 @@ class SonosUi : public Component {
   light::LightState *backlight_{nullptr};
   bool dimmed_{false};
 
+  // Screensaver.
+  online_image::OnlineImage *photo_{nullptr};
+  AlbumFetcher album_;
+  PStringList photo_urls_;
+  size_t photo_index_{0};
+  uint32_t album_hash_{0};      // hash of the album link in use, 0 = none
+  bool album_busy_{false}, album_asked_{false};
+  uint32_t last_album_{0}, last_photo_{0};
+  int photo_errors_{0};
+  bool photo_shown_{false};     // a photo is in the image
+  bool saver_on_{false};
+  uint32_t saver_shown_at_{0};
+  lv_obj_t *saver_{nullptr}, *saver_img_{nullptr}, *saver_clock_{nullptr}, *saver_ampm_{nullptr},
+      *saver_np_{nullptr}, *saver_offline_{nullptr};
+
   // State of the UI.
   Page page_now_{HOME};
   std::string sel_room_;     // the selected group is the group of this room
@@ -116,6 +150,8 @@ class SonosUi : public Component {
   int last_minute_{-1};
   bool setup_shown_{false};
   uint32_t boot_ms_{0};
+  ESPPreferenceObject last_room_pref_;
+  std::string last_room_saved_;
 
   // Home widgets.
   struct {
@@ -142,6 +178,11 @@ class SonosUi : public Component {
   std::vector<bool> fav_art_ok_;
   std::map<std::string, int> art_slot_of_;  // art URL -> pool slot
   int fav_art_busy_{-1};
+  bool fav_art_new_{false};                // an image loaded; put it in its tiles
+  std::vector<lv_obj_t *> fav_tile_art_;   // tile index -> art box
+  std::vector<int> fav_tile_slot_;         // tile index -> pool slot, or -1
+  std::vector<bool> fav_tile_img_;         // tile index -> shows the image
+  void place_fav_art_();
 
   // Settings QR and setup pages.
   lv_obj_t *qr_settings_{nullptr}, *url_label_{nullptr}, *info_room_{nullptr}, *info_wifi_{nullptr},
@@ -160,6 +201,18 @@ class SonosUi : public Component {
   web_server_base::WebServerBase *debug_base_{nullptr};
   Mutex debug_lock_;
   std::vector<std::string> debug_queue_;
+  std::deque<std::string> debug_events_;  // guarded by debug_lock_
+  uint32_t dry_until_{0};                  // dry run until this millis(), 0 = off
+  struct TapStep {
+    int16_t x, y;
+    bool pressed;
+    uint16_t ms;
+  };
+  std::deque<TapStep> tap_steps_;
+  uint32_t tap_step_start_{0};
+  bool tap_started_{false};
+  int16_t tap_x_{0}, tap_y_{0};
+  lv_indev_t *tap_indev_{nullptr};
 #endif
 };
 

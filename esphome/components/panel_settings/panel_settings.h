@@ -85,6 +85,13 @@ class PanelSettings : public Component, public AsyncWebHandler {
   void set_dim_after_s(uint32_t s);
   const std::string &time_zone() const { return this->time_zone_; }
   void set_time_zone(const std::string &tz);
+  // The screensaver: a public iCloud shared album link ("" = none) and the
+  // idle time before photos show (0 = never). Kept apart from the other
+  // settings, and never logged or sent back to the page.
+  std::string album_link() const;
+  void set_album_link(const std::string &link);
+  uint32_t photos_after_s() const { return this->photos_after_s_; }
+  void set_photos_after_s(uint32_t s);
   bool auto_update() const { return this->auto_update_; }
   uint8_t update_hour() const { return this->update_hour_; }
   void set_auto_update(bool on, uint8_t hour);
@@ -130,6 +137,10 @@ class PanelSettings : public Component, public AsyncWebHandler {
   uint32_t last_update_check_{0};
 #endif
   ESPPreferenceObject pref_;
+  ESPPreferenceObject album_pref_;
+  void save_album_();
+  std::string album_link_;  // under secret_lock_
+  uint32_t photos_after_s_{120};
 
   mutable Mutex secret_lock_;
   std::string password_;
