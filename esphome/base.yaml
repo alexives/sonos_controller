@@ -33,16 +33,6 @@ wifi:
 
 captive_portal:
 
-ota:
-  - platform: esphome
-    id: ota_main
-    on_begin:
-      - light.turn_off: {id: backlight, transition_length: 0s}
-    on_error:
-      - light.turn_on: backlight
-
-safe_mode:
-
 time:
   - platform: sntp
     id: sntp_time
