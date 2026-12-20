@@ -20,6 +20,9 @@
 #ifdef USE_OTA_PASSWORD
 #include "esphome/components/esphome/ota/ota_esphome.h"
 #endif
+#ifdef USE_UPDATE
+#include "esphome/components/update/update_entity.h"
+#endif
 
 namespace esphome::sonos {
 class SonosComponent;
@@ -54,6 +57,11 @@ class PanelSettings : public Component, public AsyncWebHandler {
   void set_wifi_ap(bool on) { this->wifi_ap_ = on; }
 #ifdef USE_OTA_PASSWORD
   void set_ota(esphome::ESPHomeOTAComponent *ota) { this->ota_ = ota; }
+#endif
+#ifdef USE_UPDATE
+  // The release manifest check. With "Automatic updates" on, a new version
+  // installs in the install hour.
+  void set_update(update::UpdateEntity *u) { this->update_ = u; }
 #endif
 
   // The password made at first boot: 12 characters ("k7m2p9qx4rtv").
@@ -115,6 +123,11 @@ class PanelSettings : public Component, public AsyncWebHandler {
   std::string version_;
 #ifdef USE_OTA_PASSWORD
   esphome::ESPHomeOTAComponent *ota_{nullptr};
+#endif
+#ifdef USE_UPDATE
+  void check_auto_update_();
+  update::UpdateEntity *update_{nullptr};
+  uint32_t last_update_check_{0};
 #endif
   ESPPreferenceObject pref_;
 

@@ -1,0 +1,83 @@
+# Release: a tag v<version> builds esphome/release.yaml, attaches the
+# firmware to a GitHub release, and publishes the install page with
+# manifest.json on GitHub Pages. Panels in the field read that manifest for
+# updates, so the Pages deploy waits for approval in the "github-pages"
+# environment (set a required reviewer in the repository settings).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # the GitHub release
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install ESPHome (the version in mise.toml)
+        run: pip install "esphome==2026.12.1"
+
+      - name: Version from the tag
+        id: v
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the ESP-IDF build
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: esphome-2026.12.1-${{ runner.os }}
+
+      - name: Build
+        working-directory: esphome
+        run: >
+          esphome
+          -s version "${{ steps.v.outputs.version }}"
+          -s manifest_url "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/manifest.json"
+          compile release.yaml
+
+      - name: Make the install site
+        run: >
+          python3 tools/release/make_site.py
+          esphome/.esphome/build/sonos-panel/build site
+          "${{ steps.v.outputs.version }}"
+          "https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${{ github.ref_name }}"
+          site/sonos-panel.factory.bin site/sonos-panel.ota.bin site/manifest.json
+          --title "Sonos Panel ${{ steps.v.outputs.version }}"
+          --generate-notes
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4

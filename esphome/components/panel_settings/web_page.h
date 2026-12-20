@@ -63,6 +63,10 @@ static const char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <label class="f">Time zone<select id="tz"></select></label>
 </section>
 <section id="updates"><h2>Updates</h2>
+<div id="upd" style="display:none;background:linear-gradient(135deg,#FFD36B,#FF9F6B);color:#2A1400;border-radius:18px;padding:12px 14px;align-items:center;justify-content:space-between;gap:12px">
+<span style="display:flex;flex-direction:column;line-height:1.2"><span style="font-size:17px;font-weight:600" id="upd_t">Update available</span><span style="font-size:14px;font-weight:500" id="upd_v"></span></span>
+<button type="button" id="upd_btn" style="height:44px;padding:0 18px;border-radius:22px;font-size:16px;flex:none">Install</button></div>
+<div class="note" id="upd_none"></div>
 <label class="c">Automatic updates<input type="checkbox" id="auto_update"></label>
 <label class="f">Install time<input type="time" id="update_time" step="3600"></label>
 </section>
@@ -102,12 +106,18 @@ function render(s){
  $('tz').innerHTML=s.zones.map(z=>'<option>'+esc(z)+'</option>').join('');$('tz').value=s.tz;
  $('auto_update').checked=s.auto_update;$('update_time').value=String(s.update_hour).padStart(2,'0')+':00';
  $('updates').style.display=s.updates?'':'none';
+ const u=s.update||{};$('upd').style.display=(u.state=='available'||u.state=='installing')?'flex':'none';
+ $('upd_t').textContent=u.state=='installing'?'Installing\u2026':'Update available';
+ $('upd_v').innerHTML='Version '+esc(u.latest||'')+(u.notes?' \u00b7 <a style="color:#2A1400" target="_blank" rel="noopener" href="'+esc(u.notes)+'">what is new</a>':'');
+ $('upd_btn').style.display=u.state=='available'?'':'none';
+ $('upd_none').textContent=u.state=='none'?'This panel has the newest version.':'';
 }
 let last='';
 async function load(){if(busy)return;try{const r=await fetch('/api/state');if(r.status==401){location.reload();return}
  const t=await r.text();if(t==last||(document.activeElement&&document.activeElement.tagName=='SELECT'))return;last=t;render(JSON.parse(t))}catch(e){}}
 async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
 for(const k of ['default_room','return_timeout','dim_after','tz'])$(k).onchange=e=>set(k,e.target.value);
+$('upd_btn').onclick=()=>{set('install','1');toast('Installing. The panel restarts when it is done.')};
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
 $('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));
 $('pw_btn').onclick=async()=>{const m=$('pw_msg');m.className='msg';m.textContent='';

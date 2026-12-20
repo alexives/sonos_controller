@@ -41,9 +41,10 @@ font:
   - {id: i56, size: 56, bpp: 4, file: *mdi, glyphs: *icons}
   - {id: i88, size: 88, bpp: 4, file: *mdi, glyphs: *icons}
 
+# verify_ssl: the release build downloads firmware over this too.
 http_request:
   id: http
-  verify_ssl: false
+  verify_ssl: true
   timeout: 10s
 
 # Album art: one 256 px image for home, and a pool of 56 px images for the
