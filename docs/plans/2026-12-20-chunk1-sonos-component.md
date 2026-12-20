@@ -107,6 +107,11 @@ UI, the settings page, the password and setup flow, CI.
   Kitchen and Upstairs Bath show their playing favorite (MPR News, The
   Current); the queue group shows all six actions and all play modes, the
   radio groups `play stop` and `crossfade` only (Apple Music radio) or none.
+- Panel, step 12 (network flash of commit 400e4f6 plus trigger counters):
+  `triggers since boot: topology=1 group=24 room_volume=8 favorites=1
+  alarm_started=0 alarm_ended=0 command_failed=0; 8 rooms (1 fixed), 8
+  groups, 18 favorites, 27 subscriptions`, and no warnings. The alarm
+  triggers wait for a real alarm (alarm #1398 runs daily at 08:00).
 - `make test`: 145 checks pass (inline samples and 6 recorded replies;
   18 playable and 7 shortcut favorites).
 

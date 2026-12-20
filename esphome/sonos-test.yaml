@@ -14,6 +14,27 @@ logger:
   logs:
     sonos: DEBUG
 
+# Trigger counts since boot: the web log starts after the first burst.
+globals:
+  - id: sonos_counts
+    type: std::array<int, 7>
+    initial_value: 'std::array<int, 7>{}'
+
+interval:
+  - interval: 30s
+    then:
+      - lambda: |-
+          auto &c = id(sonos_counts);
+          auto s = id(sonos_ctl).snapshot();
+          int fixed = 0;
+          for (auto &r : s.rooms) fixed += r.fixed_volume;
+          ESP_LOGI("ui", "triggers since boot: topology=%d group=%d room_volume=%d favorites=%d "
+                   "alarm_started=%d alarm_ended=%d command_failed=%d; %u rooms (%d fixed), %u groups, "
+                   "%u favorites, %u subscriptions",
+                   c[0], c[1], c[2], c[3], c[4], c[5], c[6], (unsigned) s.rooms.size(), fixed,
+                   (unsigned) s.groups.size(), (unsigned) s.favorites.size(),
+                   (unsigned) id(sonos_ctl).controller().subscription_count());
+
 sonos:
   id: sonos_ctl
   discovery_interval: 5min
@@ -21,6 +42,7 @@ sonos:
   # Each trigger logs the fields the UI would redraw, read from snapshot().
   on_topology_change:
     - lambda: |-
+        id(sonos_counts)[0]++;
         auto s = id(sonos_ctl).snapshot();
         int offline = 0;
         for (auto &r : s.rooms) offline += !r.online;
@@ -28,6 +50,7 @@ sonos:
                  (unsigned) s.rooms.size(), offline);
   on_group_change:
     - lambda: |-
+        id(sonos_counts)[1]++;
         auto s = id(sonos_ctl).snapshot();
         auto *g = s.group(id);
         if (g == nullptr) return;
@@ -37,20 +60,27 @@ sonos:
                  g->play_modes.crossfade, g->playing_favorite.c_str(), g->title.c_str());
   on_room_volume_change:
     - lambda: |-
+        id(sonos_counts)[2]++;
         auto s = id(sonos_ctl).snapshot();
         auto *r = s.room(id);
         if (r == nullptr) return;
         ESP_LOGI("ui", "room %s: vol %d%s", r->label.c_str(), r->volume, r->fixed_volume ? " (fixed)" : "");
   on_favorites_change:
     - lambda: |-
+        id(sonos_counts)[3]++;
         auto s = id(sonos_ctl).snapshot();
         ESP_LOGI("ui", "favorites: %u playable", (unsigned) s.favorites.size());
   on_alarm_started:
     - lambda: |-
+        id(sonos_counts)[4]++;
         auto s = id(sonos_ctl).snapshot();
         auto *g = s.group(id);
         if (g) ESP_LOGI("ui", "alarm started: %s %s", g->alarm.room_label.c_str(), g->alarm.start_time.c_str());
   on_alarm_ended:
-    - lambda: 'ESP_LOGI("ui", "alarm ended: %s", id.c_str());'
+    - lambda: |-
+        id(sonos_counts)[5]++;
+        ESP_LOGI("ui", "alarm ended: %s", id.c_str());
   on_command_failed:
-    - lambda: 'ESP_LOGW("ui", "command failed: %s", text.c_str());' 
+    - lambda: |-
+        id(sonos_counts)[6]++;
+        ESP_LOGW("ui", "command failed: %s", text.c_str());
