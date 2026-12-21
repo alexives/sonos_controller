@@ -3,9 +3,25 @@
 // change at once to /api/set.
 #pragma once
 
+#include <array>
+#include <cstddef>
+
 namespace esphome::panel_settings {
 
-static const char STYLE[] = R"CSS(
+// Joins the parts of a page at compile time, so that it is sent from flash:
+// a joined std::string takes 30 KB of RAM.
+template<size_t... N> constexpr auto join(const char (&...part)[N]) {
+  std::array<char, (0 + ... + (N - 1))> out{};
+  size_t at = 0;
+  auto add = [&](const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++)
+      out[at++] = s[i];
+  };
+  (add(part, N - 1), ...);
+  return out;
+}
+
+static constexpr char STYLE[] = R"CSS(
 *{box-sizing:border-box}
 body{margin:0;background:#0E1433;color:#fff;font:16px/1.3 Fredoka,system-ui,-apple-system,sans-serif}
 main{max-width:520px;margin:0 auto;padding:24px 16px 32px;display:flex;flex-direction:column;gap:16px}
@@ -41,30 +57,33 @@ static const char LOGIN_BODY[] = R"HTML(</style></head><body><main>
 <div class="note">Tap the gear on the panel and scan its code.</div>
 </section></main></body></html>)HTML";
 
-static const char PAGE_HEAD[] = R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
+static constexpr char PAGE_HEAD[] = R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Sonos panel settings</title><style>)HTML";
 
-static const char PAGE_BODY[] = R"HTML(</style></head><body><main>
+static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <div><h1>Sonos panel</h1><div class="sub" id="info"></div></div>
-<section class="list"><h2>Speakers</h2>
+<section class="list" id="speakers"><h2>Speakers</h2>
 <span class="note">A hidden room does not show on the panel. New rooms show by default.</span>
 <div id="rooms"></div></section>
 <section class="list"><h2>Favorites</h2>
-<span class="note">A hidden favorite does not show on the panel. Sonos artists and folders cannot play from the panel, so this list leaves them out.</span>
+<span class="note">A hidden favorite does not show on this device. Sonos artists and folders cannot play from it, so this list leaves them out.</span>
 <div id="favs"></div></section>
-<section><h2>Panel</h2>
-<label class="f">Default room<select id="default_room"></select></label>
-<label class="f">Return to default room after<select id="return_timeout">
+<section><h2 id="panel_h">Panel</h2>
+<label class="f"><span id="room_t">Default room</span><select id="default_room"></select></label>
+<label class="f" id="ring_l" style="display:none">In a group, the ring changes<select id="ring_group">
+<option value="0">This room</option><option value="1">The full group</option></select></label>
+<label class="f" id="return_l">Return to default room after<select id="return_timeout">
 <option value="30">30 seconds</option><option value="60">60 seconds</option><option value="120">2 minutes</option>
 <option value="300">5 minutes</option><option value="0">Never</option></select></label>
 <label class="f">Dim the screen after<select id="dim_after">
 <option value="60">1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option>
 <option value="0">Never</option></select></label>
 <label class="f">Time zone<select id="tz"></select></label>
-<label class="f">Screen orientation<select id="upside_down">
+<label class="f" id="turn_l">Screen orientation<select id="upside_down">
 <option value="0">Normal</option><option value="1">Upside down</option></select></label>
+<span class="note" id="dial_note" style="display:none">With nothing playing, the Dial shows the clock after this time.</span>
 </section>
-<section><h2>Photo album</h2>
+<section id="photos"><h2>Photo album</h2>
 <span class="note">Photos from a shared iCloud album show when nobody uses the panel. In the Photos app, turn on "Public Website" for the album and copy its link.</span>
 <label class="f">Album link<input id="album" type="url" autocomplete="off" placeholder="https://www.icloud.com/sharedalbum/#..."></label>
 <div style="display:flex;gap:10px;align-items:center"><button type="button" id="album_btn">Save link</button><button type="button" id="album_rm">Remove link</button><span class="note" id="album_st"></span></div>
@@ -104,13 +123,21 @@ async function post(url,data){const r=await fetch(url,{method:'POST',headers:{'C
 async function set(k,v){try{const r=await post('/api/set',{k,v});toast(r.ok?'Saved':'Not saved')}catch(e){toast('Not saved')}}
 function hue(i){const h=(i*47+200)%360;return 'linear-gradient(135deg,hsl('+h+' 70% 62%),hsl('+((h+50)%360)+' 65% 38%))'}
 let busy=false;
+function dial(s){
+ document.title='Sonos Dial settings';document.querySelector('h1').textContent='Sonos Dial';$('panel_h').textContent='Dial';
+ for(const k of ['speakers','return_l','turn_l','photos'])$(k).style.display='none';
+ for(const k of ['ring_l','dial_note'])$(k).style.display='';
+ $('room_t').textContent='Room';$('ring_group').value=String(s.ring_group);
+ $('default_room').options[0].textContent='Choose a room';
+}
 function render(s){
- $('info').textContent='Sonos panel \u00b7 '+s.ip+' \u00b7 version '+s.version;
+ $('info').textContent='Sonos '+(s.dial?'Dial':'panel')+' \u00b7 '+s.ip+' \u00b7 version '+s.version;
  $('rooms').innerHTML=s.rooms.map(r=>'<label class="row"><span class="t"><span class="n">'+esc(r.name)+'</span><span class="s">'+esc(r.note)+'</span></span><input type="checkbox" data-room="'+esc(r.uuid)+'"'+(r.shown?' checked':'')+'></label>').join('')||'<div class="note">Looking for speakers\u2026</div>';
  $('favs').innerHTML=s.favs.map((f,i)=>'<label class="row">'+(f.art?'<img class="art" loading="lazy" src="'+esc(f.art)+'" alt="">':'<span class="art" style="background:'+hue(i)+'"></span>')+'<span class="t"><span class="n">'+esc(f.t)+'</span><span class="s">'+esc(f.svc)+'</span></span><input type="checkbox" data-fav="'+f.key+'"'+(f.shown?' checked':'')+'></label>').join('');
  document.querySelectorAll('[data-room]').forEach(e=>e.onchange=()=>set('room:'+e.dataset.room,e.checked?'0':'1'));
  document.querySelectorAll('[data-fav]').forEach(e=>e.onchange=()=>set('fav:'+e.dataset.fav,e.checked?'0':'1'));
  $('default_room').innerHTML='<option value="">Last selected room</option>'+s.rooms.filter(r=>r.shown).map(r=>'<option value="'+esc(r.uuid)+'">'+esc(r.name)+'</option>').join('');
+ if(s.dial)dial(s);
  $('default_room').value=s.default_room;
  $('return_timeout').value=String(s.return_timeout);
  $('dim_after').value=String(s.dim_after);
@@ -132,7 +159,7 @@ async function load(){if(busy)return;try{const r=await fetch('/api/state');if(r.
 async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
 $('album_btn').onclick=()=>{const v=$('album').value.trim();if(v){set('album',v);$('album').value='';setTimeout(load,800)}};
 $('album_rm').onclick=()=>{set('album','');setTimeout(load,800)};
-for(const k of ['default_room','return_timeout','dim_after','photos_after','tz','upside_down'])$(k).onchange=e=>set(k,e.target.value);
+for(const k of ['default_room','return_timeout','dim_after','photos_after','tz','upside_down','ring_group'])$(k).onchange=e=>set(k,e.target.value);
 $('upd_btn').onclick=()=>{set('install','1');toast('Installing. The panel restarts when it is done.')};
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
 $('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));
@@ -146,5 +173,15 @@ $('fw_btn').onclick=async()=>{const f=$('fw').files[0],m=$('fw_msg');if(!f){m.cl
  busy=false;$('fw_btn').disabled=false};
 load();logs();setInterval(load,5000);setInterval(logs,3000);
 </script></body></html>)HTML";
+
+static constexpr auto PAGE = join(PAGE_HEAD, STYLE, PAGE_BODY);
+
+// The sign-in page on the Dial: what to replace, and with what.
+static const char *const DIAL_LOGIN_TEXTS[][2] = {
+    {"Sonos panel: sign in", "Sonos Dial: sign in"},
+    {"<h1>Sonos panel", "<h1>Sonos Dial"},
+    {"Tap the gear on the panel and scan its code.",
+     "On the Dial, swipe up, turn to Settings and press the ring. Then scan the code."},
+};
 
 }  // namespace esphome::panel_settings

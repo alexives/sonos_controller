@@ -10,6 +10,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#ifdef ESP_PLATFORM
+#include <esp_heap_caps.h>
+#endif
+
 namespace sonos_core {
 
 namespace {
@@ -83,6 +87,26 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
   return true;
 }
 
+// Whether a body of `size` fits in RAM with the decoded copies its parser
+// makes. A chip with no PSRAM can be short for a moment (a picture decodes):
+// waits up to 3 s. A failed allocation restarts the chip, so ask first.
+bool wait_for_memory(size_t size) {
+#ifdef ESP_PLATFORM
+  if (size < 4096)
+    return true;
+  for (int i = 0; i < 60; i++) {
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) > size + 1024 &&
+        heap_caps_get_free_size(MALLOC_CAP_8BIT) > 3 * size + 8192)
+      return true;
+    usleep(50000);
+  }
+  return false;
+#else
+  (void) size;
+  return true;
+#endif
+}
+
 // Reads a message head (start line + headers) and its body from `fd`.
 // `start_line` gets the first line, `headers` the lower-case header map.
 // `has_body_by_default`: a reply with no length is read to close; a request
@@ -154,6 +178,12 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
     }
   } else if (cl != headers.end()) {
     size_t want = strtoul(cl->second.c_str(), nullptr, 10);
+    if (!wait_for_memory(want)) {
+      set_error(error, "no memory for a body of " + std::to_string(want) + " bytes");
+      return false;
+    }
+    // The full size at once: growth by doubling needs up to three times it.
+    body.reserve(want);
     body = rest;
     while (body.size() < want) {
       ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
@@ -340,6 +370,8 @@ int HttpServer::poll(int timeout_ms, const Handler &handler) {
                           "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
       send_all(cfd, reply);
       handled++;
+    } else {
+      this->failed_++;
     }
     ::close(cfd);
     wait_ms = 0;  // drain other waiting connections, then return

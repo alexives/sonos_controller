@@ -52,6 +52,8 @@ class GenaClient {
   bool start(uint16_t port = 0);
   void stop();  // unsubscribes everything, closes the server
   uint16_t port() const { return this->server_.port(); }
+  // Events that could not be read: the state may be old.
+  uint32_t failed_events() const { return this->server_.failed(); }
   // The address the speakers send NOTIFY messages to. Empty: found per
   // speaker with local_ip_for().
   void set_callback_host(const std::string &ip) { this->callback_host_ = ip; }

@@ -27,7 +27,9 @@ static const char *const TAG = "panel_settings";
 static const uint32_t MAGIC = 0x53504E31;  // "SPN1"
 static const size_t MAX_HIDDEN_ROOMS = 24;
 static const size_t MAX_HIDDEN_FAVORITES = 64;
-static const size_t LOG_LINES = 80;
+static const size_t LOG_LINES = 80, BOOT_LINES = 150, LINE_LENGTH = 240;
+// The same on the Dial: 8 KB in place of 40 KB.
+static const size_t DIAL_LOG_LINES = 25, DIAL_BOOT_LINES = 30, DIAL_LINE_LENGTH = 130;
 static const char *const COOKIE = "sonos_panel";
 
 // What NVS holds. Fixed size: ESPHome preferences store one blob per key.
@@ -61,6 +63,13 @@ static const uint32_t DISPLAY_MAGIC = 0x53504431;  // "SPD1"
 struct StoredDisplay {
   uint32_t magic;
   uint8_t upside_down;
+};
+
+// The Dial's own settings.
+static const uint32_t DIAL_MAGIC = 0x53504F31;  // "SPO1"
+struct StoredDial {
+  uint32_t magic;
+  uint8_t ring_group;
 };
 
 // ---------------------------------------------------------------- time zones
@@ -192,6 +201,12 @@ void PanelSettings::setup() {
   StoredDisplay sd{};
   if (this->display_pref_.load(&sd) && sd.magic == DISPLAY_MAGIC)
     this->upside_down_ = sd.upside_down != 0;
+  if (this->dial_) {
+    this->dial_pref_ = global_preferences->make_preference<StoredDial>(fnv1_hash("panel_settings_dial"), true);
+    StoredDial so{};
+    if (this->dial_pref_.load(&so) && so.magic == DIAL_MAGIC)
+      this->ring_group_ = so.ring_group != 0;
+  }
   if (this->password_.size() < 8) {
     // First boot (or erased NVS): a new password and token.
     this->password_ = random_text(12);
@@ -264,6 +279,17 @@ void PanelSettings::loop() {
     this->check_auto_update_();
   }
 #endif
+  if (this->dial_) {
+    const uint32_t asked = this->state_asked_;
+    if (asked == 0)
+      return;
+    if (now - asked > 20000) {
+      this->state_asked_ = 0;
+      LockGuard guard(this->io_lock_);
+      std::string().swap(this->state_cache_);
+      return;
+    }
+  }
   if (!changes.empty() || now - this->last_state_ > 2000) {
     this->last_state_ = now;
     std::string json = this->state_json_();
@@ -308,7 +334,7 @@ std::string PanelSettings::ap_name() const {
   uint8_t mac[6];
   get_mac_address_raw(mac);
   char buf[24];
-  snprintf(buf, sizeof buf, "Sonos Panel %02X%02X", mac[4], mac[5]);
+  snprintf(buf, sizeof buf, "Sonos %s %02X%02X", this->dial_ ? "Dial" : "Panel", mac[4], mac[5]);
   return buf;
 }
 
@@ -484,6 +510,17 @@ void PanelSettings::set_upside_down(bool on) {
     cb();
 }
 
+void PanelSettings::set_ring_group(bool on) {
+  if (on == this->ring_group_ || !this->dial_)
+    return;
+  this->ring_group_ = on;
+  StoredDial so{DIAL_MAGIC, (uint8_t) (on ? 1 : 0)};
+  if (!this->dial_pref_.save(&so) || !global_preferences->sync())
+    ESP_LOGW(TAG, "Could not save the ring setting");
+  for (auto &cb : this->callbacks_)
+    cb();
+}
+
 void PanelSettings::set_photos_after_s(uint32_t s) {
   if (s != 0)
     s = std::max<uint32_t>(10, std::min<uint32_t>(s, 3600));
@@ -528,6 +565,8 @@ void PanelSettings::apply_(const std::string &key, const std::string &value) {
     this->set_photos_after_s(strtoul(value.c_str(), nullptr, 10));
   } else if (key == "upside_down") {
     this->set_upside_down(value == "1");
+  } else if (key == "ring_group") {
+    this->set_ring_group(value == "1");
   } else if (key == "dim_after") {
     this->set_dim_after_s(strtoul(value.c_str(), nullptr, 10));
   } else if (key == "tz") {
@@ -591,7 +630,9 @@ std::string PanelSettings::state_json_() {
       break;
     }
   }
-  std::string j = "{\"ip\":";
+  std::string j;
+  j.reserve(this->state_cache_.size() + 128);  // growing it needs three times the RAM
+  j = "{\"ip\":";
   json_str(j, ip);
   j += ",\"version\":";
   json_str(j, this->version_);
@@ -645,6 +686,8 @@ std::string PanelSettings::state_json_() {
   j += ",\"return_timeout\":" + std::to_string(this->return_timeout_s_);
   j += ",\"dim_after\":" + std::to_string(this->dim_after_s_);
   j += std::string(",\"upside_down\":") + (this->upside_down_ ? "1" : "0");
+  if (this->dial_)
+    j += std::string(",\"dial\":true,\"ring_group\":") + (this->ring_group_ ? "1" : "0");
   j += ",\"album_set\":";
   j += this->album_link().empty() ? "false" : "true";
   j += ",\"photos_after\":" + std::to_string(this->photos_after_s_);
@@ -685,9 +728,10 @@ std::string PanelSettings::state_json_() {
 
 void PanelSettings::on_log_(uint8_t level, const char *tag, const char *message, size_t len) {
   // Strip the color codes the logger adds.
+  const size_t max = this->dial_ ? DIAL_LINE_LENGTH : LINE_LENGTH;
   std::string line;
-  line.reserve(std::min<size_t>(len, 240));
-  for (size_t i = 0; i < len && line.size() < 240; i++) {
+  line.reserve(std::min(len, max));
+  for (size_t i = 0; i < len && line.size() < max; i++) {
     if (message[i] == '\x1b') {
       while (i < len && message[i] != 'm')
         i++;
@@ -706,10 +750,10 @@ void PanelSettings::on_log_(uint8_t level, const char *tag, const char *message,
   }
   line = buf + line;
   LockGuard guard(this->io_lock_);
-  if (up < 90000 && this->boot_lines_.size() < 150)
+  if (up < 90000 && this->boot_lines_.size() < (this->dial_ ? DIAL_BOOT_LINES : BOOT_LINES))
     this->boot_lines_.push_back(line);
   this->log_lines_.push_back(std::move(line));
-  while (this->log_lines_.size() > LOG_LINES)
+  while (this->log_lines_.size() > (this->dial_ ? DIAL_LOG_LINES : LOG_LINES))
     this->log_lines_.pop_front();
 }
 
@@ -756,6 +800,11 @@ void PanelSettings::send_login_(AsyncWebServerRequest *request, const char *erro
   std::string body = std::string(LOGIN_HEAD) + STYLE + LOGIN_BODY;
   size_t p = body.find("%ERROR%");
   body.replace(p, 7, error);
+  if (this->dial_) {
+    for (const auto &r : DIAL_LOGIN_TEXTS)
+      if ((p = body.find(r[0])) != std::string::npos)
+        body.replace(p, strlen(r[0]), r[1]);
+  }
   auto *rsp = request->beginResponse(error[0] ? 401 : 200, "text/html; charset=utf-8", body);
   rsp->addHeader("Cache-Control", "no-store");
   request->send(rsp);
@@ -771,6 +820,20 @@ static void send_signed_in(AsyncWebServerRequest *request, const std::string &to
       std::string(COOKIE) + "=" + token + "; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict";
   rsp->addHeader("Set-Cookie", cookie.c_str());
   request->send(rsp);
+}
+
+std::string PanelSettings::cached_state_() {
+  this->state_asked_ = millis() | 1;
+  // On the Dial the first request waits until the main loop made it.
+  for (int i = 0; i < 40; i++) {
+    {
+      LockGuard guard(this->io_lock_);
+      if (!this->state_cache_.empty() || !this->dial_)
+        return this->state_cache_;
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  return "";
 }
 
 void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
@@ -810,16 +873,12 @@ void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
   }
 
   if (url == "/") {
-    auto *rsp = request->beginResponse(200, "text/html; charset=utf-8", std::string(PAGE_HEAD) + STYLE + PAGE_BODY);
+    auto *rsp = request->beginResponse(200, "text/html; charset=utf-8",
+                                       reinterpret_cast<const uint8_t *>(PAGE.data()), PAGE.size());
     rsp->addHeader("Cache-Control", "no-store");
     request->send(rsp);
   } else if (url == "/api/state") {
-    std::string json;
-    {
-      LockGuard guard(this->io_lock_);
-      json = this->state_cache_;
-    }
-    auto *rsp = request->beginResponse(200, "application/json", json);
+    auto *rsp = request->beginResponse(200, "application/json", this->cached_state_());
     rsp->addHeader("Cache-Control", "no-store");
     request->send(rsp);
   } else if (url == "/api/log") {

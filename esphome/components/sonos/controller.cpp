@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include <unistd.h>
+
 namespace sonos_core {
 
 namespace {
@@ -306,7 +308,28 @@ void Controller::stop() {
   this->started_ = false;
 }
 
+bool Controller::hold(bool on, int timeout_ms) {
+  this->hold_ = on;
+  if (!on)
+    return true;
+  const int64_t until = now_ms() + timeout_ms;
+  while (!this->held_) {
+    if (now_ms() >= until) {
+      this->hold_ = false;
+      return false;
+    }
+    usleep(20000);
+  }
+  return true;
+}
+
 void Controller::step() {
+  if (this->hold_) {
+    this->held_ = true;
+    while (this->hold_)
+      usleep(20000);
+    this->held_ = false;
+  }
   if (!this->started_)
     this->start();
   int64_t now = now_ms();
@@ -341,6 +364,11 @@ void Controller::step() {
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
 
   now = now_ms();
+  if (this->gena_.failed_events() != this->failed_events_) {
+    this->failed_events_ = this->gena_.failed_events();
+    this->log_(LogLevel::WARN, "Could not read an event; reading the state again in 5 s");
+    this->last_discovery_ = now - this->cfg_.discovery_interval_ms + 5000;
+  }
   if (now - this->last_poll_ >= static_cast<int64_t>(this->cfg_.poll_interval_ms)) {
     this->poll_unsubscribed_();
     this->last_poll_ = now_ms();

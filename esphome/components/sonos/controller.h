@@ -8,6 +8,7 @@
 // the commands; commands only queue work for the worker.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -67,6 +68,11 @@ class Controller {
   void start();  // opens the event server and the SSDP listener
   void step();   // one pass; waits up to 200 ms for events
   void stop();   // unsubscribes everything
+  // Any thread: the worker waits between two steps until hold(false), so that
+  // something else can use the RAM it needs for its messages. Returns once
+  // it waits; false (and no hold) if that takes more than `timeout_ms`.
+  // Commands and events wait too: keep it to a few seconds.
+  bool hold(bool on, int timeout_ms = 10000);
   uint16_t event_port() const { return this->gena_.port(); }
   size_t subscription_count() const { return this->gena_.count(); }
   void log_state();
@@ -157,7 +163,10 @@ class Controller {
   std::map<std::string, GroupRaw> raw_;                         // by coordinator
   std::map<std::string, Alarms> alarms_;                        // by household
 
+  std::atomic<bool> hold_{false}, held_{false};
+
   // Worker only.
+  uint32_t failed_events_ = 0;
   GenaClient gena_;
   SsdpListener ssdp_;
   std::map<std::string, std::string> household_ip_;  // household -> a speaker IP in it

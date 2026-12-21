@@ -4,6 +4,7 @@
       version: ${version}
       wifi_ap: true       # the setup AP takes the panel's name and password
       update_id: firmware_update   # automatic updates (release)
+      dial: true          # the M5 Dial: its own settings, and less RAM
 """
 
 import esphome.codegen as cg
@@ -19,6 +20,7 @@ AUTO_LOAD = ["web_server_base"]
 
 CONF_SONOS_ID = "sonos_id"
 CONF_WIFI_AP = "wifi_ap"
+CONF_DIAL = "dial"
 CONF_OTA_ID = "ota_id"
 CONF_UPDATE_ID = "update_id"
 
@@ -41,6 +43,7 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(CONF_WEB_SERVER_BASE_ID): cv.use_id(web_server_base.WebServerBase),
             cv.Optional(CONF_VERSION, default=""): cv.string,
             cv.Optional(CONF_WIFI_AP, default=False): cv.boolean,
+            cv.Optional(CONF_DIAL, default=False): cv.boolean,
             cv.Optional(CONF_OTA_ID): cv.use_id(ESPHomeOTAComponent),
             cv.Optional(CONF_UPDATE_ID): cv.use_id(UpdateEntity),
         }
@@ -56,6 +59,7 @@ async def to_code(config):
     cg.add(var.set_base(await cg.get_variable(config[CONF_WEB_SERVER_BASE_ID])))
     cg.add(var.set_version(config[CONF_VERSION]))
     cg.add(var.set_wifi_ap(config[CONF_WIFI_AP]))
+    cg.add(var.set_dial(config[CONF_DIAL]))
     if CONF_OTA_ID in config:
         cg.add(var.set_ota(await cg.get_variable(config[CONF_OTA_ID])))
     if CONF_UPDATE_ID in config:

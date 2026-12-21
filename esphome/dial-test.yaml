@@ -1,0 +1,161 @@
+# The memory test for the Dial: everything that uses RAM in sonos-dial.yaml
+# (Sonos, settings page, LVGL, art) and a plain screen that shows the free
+# RAM, its low point and the largest block. The log has the same every 10 s.
+#
+#   esphome run dial-test.yaml
+#
+# Set the WiFi first: join "Sonos Dial Setup" (no password) with a phone. The
+# Dial keeps the WiFi when it gets another build.
+#
+# It loads the art of what plays (HTTP) and the favorites art (HTTPS), and
+# shows touches, the ring and the press, so it also tests the board file.
+packages:
+  base: !include dial-base.yaml
+
+panel_settings:
+  id: settings
+  version: "test"
+  dial: true
+
+globals:
+  - id: turns
+    type: int
+    initial_value: "0"
+  - id: presses
+    type: int
+    initial_value: "0"
+  - id: last_touch
+    type: std::string
+
+esphome:
+  includes:
+    - <esp_chip_info.h>
+    - <esp_heap_caps.h>
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: |-
+            id(art).set_hold([](bool on) { return id(sonos_ctl).controller().hold(on); });
+            esp_chip_info_t info;
+            esp_chip_info(&info);
+            ESP_LOGI("mem", "ESP32-S3 revision %d.%d, PSRAM in the chip: %s", info.revision / 100,
+                     info.revision % 100, (info.features & CHIP_FEATURE_EMB_PSRAM) ? "YES" : "no");
+
+sensor:
+  - id: !extend ring
+    on_clockwise:
+      - lambda: id(turns)++;
+    on_anticlockwise:
+      - lambda: id(turns)--;
+
+binary_sensor:
+  - id: !extend ring_press
+    on_press:
+      - lambda: id(presses)++;
+
+touchscreen:
+  - id: !extend main_touch
+    on_touch:
+      - lambda: |-
+          char buf[24];
+          snprintf(buf, sizeof buf, "%d, %d", touch.x, touch.y);
+          id(last_touch) = buf;
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+          static uint32_t n = 0;
+          unsigned now_kb = heap_caps_get_free_size(caps) / 1024;
+          unsigned low_kb = heap_caps_get_minimum_free_size(caps) / 1024;
+          unsigned block_kb = heap_caps_get_largest_free_block(caps) / 1024;
+          auto s = id(sonos_ctl).snapshot();
+          // The art of the first room that plays, and of every favorite.
+          std::string home;
+          for (const auto &g : s.groups)
+            if (home.empty() && g.play_state == sonos_core::PlayState::PLAYING)
+              home = g.art_url;
+          id(art).set_home(home);
+          std::vector<std::string> urls;
+          for (const auto &f : s.favorites)
+            urls.push_back(f.album_art_uri);
+          static size_t had = 0;
+          if (urls.size() != had) {
+            had = urls.size();
+            id(art).set_favorites(urls);
+          }
+          unsigned stored = 0;
+          for (const auto &u : urls)
+            stored += id(art).favorite(u) != nullptr;
+          char buf[200];
+          if (!network::is_connected()) {
+            lv_label_set_text(id(status), "");
+            lv_obj_remove_flag(id(setup_qr), LV_OBJ_FLAG_HIDDEN);
+            return;
+          }
+          lv_obj_add_flag(id(setup_qr), LV_OBJ_FLAG_HIDDEN);
+          snprintf(buf, sizeof buf, "Free %u KB\nLow %u KB\nBlock %u KB\n%u rooms, art %u/%u\nRing %d  Press %d\nTouch %s",
+                   now_kb, low_kb, block_kb, (unsigned) s.rooms.size(), stored, (unsigned) urls.size(), id(turns),
+                   id(presses), id(last_touch).c_str());
+          lv_label_set_text(id(status), buf);
+          const lv_image_dsc_t *img = id(art).home();
+          if (img != nullptr) lv_image_set_src(id(picture), img);
+          lv_obj_set_flag(id(picture), LV_OBJ_FLAG_HIDDEN, img == nullptr);
+          if (n++ % 10 == 0)
+            ESP_LOGI("mem", "RAM: %u KB free, low point %u KB, largest block %u KB; %u rooms, %u of %u favorites art",
+                     now_kb, low_kb, block_kb, (unsigned) s.rooms.size(), stored, (unsigned) urls.size());
+
+font:
+  - {id: f16, size: 16, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}}
+
+lvgl:
+  displays: [main_display]
+  touchscreens: [main_touch]
+  buffer_size: 25%
+  pages:
+    - id: page_main
+      bg_color: 0x0E1433
+      widgets:
+        - image:
+            id: picture
+            src: blank
+            align: TOP_MID
+            y: 4
+            hidden: true
+        - label:
+            id: status
+            align: CENTER
+            y: 40
+            text_align: CENTER
+            text_font: f16
+            text_color: 0xFFFFFF
+            text: "Memory test"
+        # White on the dark page, with a line that says what to do.
+        - obj:
+            id: setup_qr
+            align: CENTER
+            width: 240
+            height: 240
+            bg_opa: TRANSP
+            border_width: 0
+            pad_all: 0
+            hidden: true
+            widgets:
+              - qrcode:
+                  align: TOP_MID
+                  y: 34
+                  size: 132
+                  light_color: 0x0E1433
+                  dark_color: 0xFFFFFF
+                  text: "WIFI:T:nopass;S:Sonos Dial Setup;;"
+              - label:
+                  align: TOP_MID
+                  y: 176
+                  text_align: CENTER
+                  text_font: f16
+                  text_color: 0xFFFFFF
+                  text: "Scan to set\nup the WiFi"
+
+image:
+  - {id: blank, file: "mdi:music", type: BINARY, resize: 24x24}

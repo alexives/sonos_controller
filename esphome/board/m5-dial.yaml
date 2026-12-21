@@ -1,0 +1,86 @@
+# M5Stack Dial (K130) and Dial v1.1 (K130-V11): ESP32-S3FN8, 8 MB flash, no
+# PSRAM, round 240x240 GC9A01 screen, FT3267 touch, ring with a press. Pins
+# from docs.m5stack.com and github.com/m5stack/esphome-yaml.
+#
+# Not used yet: the RFID reader (I2C 0x28), the clock chip (0x51) and the
+# buzzer (GPIO3).
+
+esp32:
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+    advanced:
+      loop_task_stack_size: 10240
+    sdkconfig_options:
+      # TLS takes its 16 KB buffers only while it uses them.
+      CONFIG_MBEDTLS_DYNAMIC_BUFFER: y
+
+output:
+  # Keeps the power on when the Dial runs from a battery.
+  - platform: gpio
+    id: power_hold
+    pin: GPIO46
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO9
+    frequency: 20kHz
+
+esphome:
+  on_boot:
+    - priority: 1000
+      then:
+        - output.turn_on: power_hold
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: Backlight
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+
+i2c:
+  sda: GPIO11
+  scl: GPIO12
+  frequency: 400kHz
+
+spi:
+  clk_pin: GPIO6
+  mosi_pin: GPIO5
+
+display:
+  - platform: mipi_spi
+    model: GC9A01A
+    id: main_display
+    cs_pin: GPIO7
+    dc_pin: GPIO4
+    reset_pin: GPIO8
+    invert_colors: true
+    data_rate: 40MHz
+    color_depth: 16
+    update_interval: never
+    auto_clear_enabled: false
+
+touchscreen:
+  - platform: ft63x6
+    id: main_touch
+    display: main_display
+    interrupt_pin: GPIO14
+
+# 16 clicks and 64 pulses in one turn: one A-B cycle for each click.
+sensor:
+  - platform: rotary_encoder
+    id: ring
+    internal: true
+    pin_a: {number: GPIO40, mode: INPUT_PULLUP}
+    pin_b: {number: GPIO41, mode: INPUT_PULLUP}
+    resolution: 1
+
+binary_sensor:
+  - platform: gpio
+    id: ring_press
+    internal: true
+    pin: {number: GPIO42, mode: INPUT_PULLUP, inverted: true}
+    filters:
+      - delayed_on: 10ms
+      - delayed_off: 10ms

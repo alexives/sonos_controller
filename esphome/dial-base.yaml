@@ -1,0 +1,59 @@
+# Shared base for the M5 Dial builds, as base.yaml is for the panel: board,
+# WiFi through the captive portal, network flash, time. sonos-dial.yaml adds
+# Sonos, the UI and the settings page; dial-test.yaml measures the RAM.
+
+substitutions:
+  name: sonos-dial
+  friendly_name: Sonos Dial
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  # One Dial for each room, all with the same firmware.
+  name_add_mac_suffix: true
+  project:
+    name: alexives.sonos-dial
+    version: "0.0.1-dev"
+  on_shutdown:
+    - output.turn_off: backlight_pwm
+
+packages:
+  board: !include board/m5-dial.yaml
+
+logger:
+  level: DEBUG
+
+wifi:
+  ap:
+    ssid: "Sonos Dial Setup"
+
+captive_portal:
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: America/Chicago
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [sonos, panel_settings, dial_art]
+
+ota:
+  - platform: esphome
+    id: ota_main
+    on_begin:
+      - light.turn_off: {id: backlight, transition_length: 0s}
+    on_error:
+      - light.turn_on: backlight
+
+safe_mode:
+
+sonos:
+  id: sonos_ctl
+  # Measured on a Dial: 6 KB used, with 8 rooms.
+  task_stack_size: 10240
+
+dial_art:
+  id: art

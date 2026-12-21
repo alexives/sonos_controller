@@ -1,0 +1,45 @@
+"""Album art for the M5 Dial, which has no PSRAM.
+
+Downloads run on their own task and decode the file while it arrives (JPEG or
+PNG, any size) to a 96 px picture. The home art is one picture in RAM. The
+favorites art is kept in a flash partition and drawn from there, so it needs
+no RAM and no wait for HTTPS.
+"""
+
+import esphome.codegen as cg
+from esphome.components import esp32, runtime_image
+import esphome.config_validation as cv
+from esphome.const import CONF_ID
+
+DEPENDENCIES = ["esp32", "network", "lvgl"]
+AUTO_LOAD = ["runtime_image"]
+
+CONF_BACKGROUND = "background"
+
+dial_art_ns = cg.esphome_ns.namespace("dial_art")
+DialArt = dial_art_ns.class_("DialArt", cg.Component)
+
+# The name and sizes in dial_art.cpp. 256 KB for one download, then 20 KB for
+# each of 64 pictures.
+PARTITION = "dial_art"
+PARTITION_SIZE = 256 * 1024 + 64 * 20 * 1024
+
+CONFIG_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(): cv.declare_id(DialArt),
+        # The page color behind the rounded corners.
+        cv.Optional(CONF_BACKGROUND, default=0x0E1433): cv.hex_uint32_t,
+    }
+).extend(cv.COMPONENT_SCHEMA)
+
+
+async def to_code(config):
+    var = cg.new_Pvariable(config[CONF_ID])
+    await cg.register_component(var, config)
+    cg.add(var.set_background(config[CONF_BACKGROUND]))
+    esp32.request_http_client()
+    esp32.require_certificate_bundle()
+    # ESPHome's versions of the decoder libraries (JPEGDEC, pngle).
+    runtime_image.enable_format("JPEG")
+    runtime_image.enable_format("PNG")
+    esp32.add_partition(PARTITION, "data", 0x80, PARTITION_SIZE)

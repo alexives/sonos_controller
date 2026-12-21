@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -55,6 +56,8 @@ class PanelSettings : public Component, public AsyncWebHandler {
   void set_base(web_server_base::WebServerBase *b) { this->base_ = b; }
   void set_version(const std::string &v) { this->version_ = v; }
   void set_wifi_ap(bool on) { this->wifi_ap_ = on; }
+  // The M5 Dial: its name, its settings on the page, and less RAM (no PSRAM).
+  void set_dial(bool on) { this->dial_ = on; }
 #ifdef USE_OTA_PASSWORD
   void set_ota(esphome::ESPHomeOTAComponent *ota) { this->ota_ = ota; }
 #endif
@@ -72,7 +75,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
   // The sign-in token in the settings QR code. A new password makes a new one.
   std::string token() const;
   bool check_token(const std::string &t) const;
-  // The panel's WiFi AP name: "Sonos Panel" and the last 4 MAC digits.
+  // The WiFi AP name: "Sonos Panel" or "Sonos Dial", and the last 4 MAC digits.
   std::string ap_name() const;
 
   const std::string &default_room() const { return this->default_room_; }
@@ -95,6 +98,9 @@ class PanelSettings : public Component, public AsyncWebHandler {
   bool upside_down() const { return this->upside_down_; }
   void set_upside_down(bool on);
   void set_photos_after_s(uint32_t s);
+  // Dial: in a group, the ring changes the full group, not this room.
+  bool ring_group() const { return this->ring_group_; }
+  void set_ring_group(bool on);
   bool auto_update() const { return this->auto_update_; }
   uint8_t update_hour() const { return this->update_hour_; }
   void set_auto_update(bool on, uint8_t hour);
@@ -130,6 +136,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
   web_server_base::WebServerBase *base_{nullptr};
   bool handler_added_{false};
   bool wifi_ap_{false};
+  bool dial_{false};
   std::string version_;
 #ifdef USE_OTA_PASSWORD
   esphome::ESPHomeOTAComponent *ota_{nullptr};
@@ -142,7 +149,9 @@ class PanelSettings : public Component, public AsyncWebHandler {
   ESPPreferenceObject pref_;
   ESPPreferenceObject album_pref_;
   ESPPreferenceObject display_pref_;
+  ESPPreferenceObject dial_pref_;
   bool upside_down_{false};
+  bool ring_group_{false};
   void save_album_();
   std::string album_link_;  // under secret_lock_
   uint32_t photos_after_s_{120};
@@ -165,6 +174,9 @@ class PanelSettings : public Component, public AsyncWebHandler {
   Mutex io_lock_;
   std::vector<std::pair<std::string, std::string>> changes_;
   std::string state_cache_;
+  // Dial: the state JSON (10 KB) is only in RAM while a page asks for it.
+  std::atomic<uint32_t> state_asked_{0};  // millis() of the last request, 0 = none
+  std::string cached_state_();            // httpd task
   std::deque<std::string> log_lines_;
   // The first 90 s after a boot, kept apart: the rolling log loses them
   // before anyone can open the page (as on the kitchen panel).

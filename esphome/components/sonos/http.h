@@ -61,10 +61,13 @@ class HttpServer {
   // Waits up to `timeout_ms` for connections and handles each one.
   // Returns the number of requests handled.
   int poll(int timeout_ms, const Handler &handler);
+  // Requests that could not be read (cut short, or too large for the RAM).
+  uint32_t failed() const { return this->failed_; }
 
  private:
   int fd_ = -1;
   uint16_t port_ = 0;
+  uint32_t failed_ = 0;
 };
 
 }  // namespace sonos_core
