@@ -112,6 +112,7 @@ class SonosUi : public Component {
   std::string group_name_(const sonos_core::State &s, const sonos_core::GroupState &g) const;
 
   lvgl::LvglComponent *lvgl_{nullptr};
+  int rotation_{-1};  // the rotation applied from the settings, in degrees
   sonos::SonosComponent *sonos_{nullptr};
   panel_settings::PanelSettings *settings_{nullptr};
   time::RealTimeClock *time_{nullptr};

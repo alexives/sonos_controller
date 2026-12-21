@@ -921,6 +921,14 @@ void SonosUi::loop() {
   if (now - this->last_refresh_ < 100)
     return;
   this->last_refresh_ = now;
+  if (this->settings_ != nullptr) {
+    int rot = this->settings_->upside_down() ? 180 : 0;
+    if (rot != this->rotation_) {
+      // LVGL turns the picture and the touch points with it.
+      this->lvgl_->set_rotation(rot);
+      this->rotation_ = rot;
+    }
+  }
 #ifdef USE_SONOS_UI_DEBUG
   // Added here, not in setup(): this component sets up before the web
   // server, and a handler added then does not take requests.

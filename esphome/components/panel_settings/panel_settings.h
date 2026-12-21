@@ -91,6 +91,9 @@ class PanelSettings : public Component, public AsyncWebHandler {
   std::string album_link() const;
   void set_album_link(const std::string &link);
   uint32_t photos_after_s() const { return this->photos_after_s_; }
+  // The screen turned 180 degrees (a panel mounted the other way up).
+  bool upside_down() const { return this->upside_down_; }
+  void set_upside_down(bool on);
   void set_photos_after_s(uint32_t s);
   bool auto_update() const { return this->auto_update_; }
   uint8_t update_hour() const { return this->update_hour_; }
@@ -138,6 +141,8 @@ class PanelSettings : public Component, public AsyncWebHandler {
 #endif
   ESPPreferenceObject pref_;
   ESPPreferenceObject album_pref_;
+  ESPPreferenceObject display_pref_;
+  bool upside_down_{false};
   void save_album_();
   std::string album_link_;  // under secret_lock_
   uint32_t photos_after_s_{120};
