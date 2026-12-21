@@ -41,6 +41,9 @@ CONF_DEBUG_WEB = "debug_web"
 def _use_lvgl_parts(config):
     # lv_conf.h holds only the LVGL parts that YAML widgets use.
     lv_defines.add_lv_use("label", "image", "arc", "font", "qrcode", "canvas")
+    # LVGL scales an RGB565 image (the side art) only with this one on;
+    # without it the pixels are garbage.
+    lv_defines.add_define("LV_DRAW_SW_SUPPORT_RGB565A8", "1")
     return config
 
 
