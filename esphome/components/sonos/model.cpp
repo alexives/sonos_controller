@@ -203,16 +203,18 @@ bool favorite_is_playable(const DidlItem &fav) {
   return fav.type.empty() && !fav.uri.empty();
 }
 
-std::string match_favorite(const std::vector<DidlItem> &favorites, const std::string &av_uri,
-                           const std::string &enqueued_uri) {
-  for (const auto *u : {&av_uri, &enqueued_uri}) {
-    if (u->empty() || starts_with(*u, "x-rincon-queue:"))
-      continue;
-    for (const auto &f : favorites)
-      if (!f.uri.empty() && f.uri == *u)
-        return f.id;
-  }
-  return "";
+Favorite make_favorite(DidlItem &&item, const std::string &household_id) {
+  Favorite f;
+  f.plays_direct = favorite_plays_direct(item);
+  f.household_id = household_id;
+  f.id = std::move(item.id);
+  f.title = std::move(item.title);
+  f.description = std::move(item.description);
+  f.album_art_uri = std::move(item.album_art);
+  f.type = std::move(item.type);
+  f.uri = std::move(item.uri);
+  f.res_md = std::move(item.res_md);
+  return f;
 }
 
 std::string absolute_art_url(const std::string &art, const std::string &ip) {

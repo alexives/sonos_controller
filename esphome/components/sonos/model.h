@@ -4,6 +4,8 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -68,9 +70,26 @@ std::string strip_emoji(const std::string &name);
 bool favorite_is_playable(const DidlItem &fav);
 
 // The favorite whose <res> matches the current AVTransportURI or
-// EnqueuedTransportURI. Returns its id, or "" if none matches.
-std::string match_favorite(const std::vector<DidlItem> &favorites, const std::string &av_transport_uri,
-                           const std::string &enqueued_uri);
+// EnqueuedTransportURI. Returns its id, or "" if none matches. `favorites`
+// is a list of anything with an id and a uri (DidlItem, Favorite); `use`
+// says which of them count.
+template<typename List, typename Use>
+std::string match_favorite(const List &favorites, const std::string &av_transport_uri,
+                           const std::string &enqueued_uri, Use use) {
+  for (const auto *u : {&av_transport_uri, &enqueued_uri}) {
+    if (u->empty() || u->rfind("x-rincon-queue:", 0) == 0)
+      continue;
+    for (const auto &f : favorites)
+      if (!f.uri.empty() && f.uri == *u && use(f))
+        return f.id;
+  }
+  return "";
+}
+template<typename List>
+std::string match_favorite(const List &favorites, const std::string &av_transport_uri,
+                           const std::string &enqueued_uri) {
+  return match_favorite(favorites, av_transport_uri, enqueued_uri, [](const auto &) { return true; });
+}
 
 // Album art: absolute URLs pass through; paths ("/getaa?...") get the
 // speaker's address on port 1400.
@@ -147,6 +166,28 @@ struct Favorite {
   std::string res_md;
   bool plays_direct = false;  // radio, line-in, audiobook: no queue
 };
+Favorite make_favorite(DidlItem &&item, const std::string &household_id);
+
+// The favorites list, read-only and shared: a copy (each snapshot() makes
+// one) points at the same items. The list is 20 KB or more with its
+// metadata, which is too much to copy on a chip with no PSRAM. New favorites
+// make a new list; the old one goes away with its last reader.
+class FavoriteList {
+ public:
+  FavoriteList() = default;
+  FavoriteList(std::initializer_list<Favorite> items) : FavoriteList(std::vector<Favorite>(items)) {}
+  explicit FavoriteList(std::vector<Favorite> &&items)
+      : items_(std::make_shared<const std::vector<Favorite>>(std::move(items))) {}
+
+  const Favorite *begin() const { return this->items_ ? this->items_->data() : nullptr; }
+  const Favorite *end() const { return this->begin() + this->size(); }
+  size_t size() const { return this->items_ ? this->items_->size() : 0; }
+  bool empty() const { return this->size() == 0; }
+  const Favorite &operator[](size_t i) const { return (*this->items_)[i]; }
+
+ private:
+  std::shared_ptr<const std::vector<Favorite>> items_;
+};
 
 enum class JoinReason : uint8_t { OK, IN_GROUP, HIDDEN, OTHER_HOUSEHOLD, OFFLINE, UNKNOWN };
 
@@ -160,7 +201,7 @@ struct Eligibility {
 struct State {
   std::vector<RoomState> rooms;    // visible rooms, by label
   std::vector<GroupState> groups;  // by display name
-  std::vector<Favorite> favorites;  // playable favorites, every household
+  FavoriteList favorites;          // playable favorites, every household
   std::string default_room;        // uuid, "" if not set
   uint32_t version = 0;            // goes up on every change
 

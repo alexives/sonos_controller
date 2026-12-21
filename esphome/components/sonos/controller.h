@@ -138,7 +138,6 @@ class Controller {
   void seen_(const std::string &ip);  // activity from a speaker
   void set_alarm_running_(const std::string &coordinator, const std::string &ip, bool running, bool snooze);
   void derive_group_(GroupState &g, const GroupRaw &raw);  // lock held
-  std::vector<DidlItem> favorite_items_(const std::string &household);  // lock held
 
   std::string household_of_ip_(const std::string &ip) const;
   std::string coordinator_of_ip_(const std::string &ip) const;
@@ -156,7 +155,6 @@ class Controller {
   std::map<std::string, int> pending_room_volume_;   // room -> newest value
   std::set<std::string> hidden_;
   std::map<std::string, GroupRaw> raw_;                         // by coordinator
-  std::map<std::string, std::vector<DidlItem>> favorites_raw_;  // by household
   std::map<std::string, Alarms> alarms_;                        // by household
 
   // Worker only.

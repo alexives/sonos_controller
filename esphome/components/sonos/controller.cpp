@@ -252,11 +252,15 @@ void Controller::play_favorite(const std::string &c, const std::string &fav_id) 
                     DidlItem item;
                     {
                       std::lock_guard<std::mutex> g(this->lock_);
-                      auto it = this->favorites_raw_.find(this->household_of_(c));
-                      if (it != this->favorites_raw_.end())
-                        for (const auto &f : it->second)
-                          if (f.id == fav_id)
-                            item = f;
+                      const std::string hh = this->household_of_(c);
+                      for (const auto &f : this->state_.favorites) {
+                        if (f.id != fav_id || f.household_id != hh)
+                          continue;
+                        item.id = f.id;
+                        item.title = f.title;
+                        item.uri = f.uri;
+                        item.res_md = f.res_md;
+                      }
                     }
                     if (item.id.empty()) {
                       e = "no favorite " + fav_id + " in this household";
@@ -621,43 +625,36 @@ void Controller::derive_group_(GroupState &g, const GroupRaw &raw) {
   g.source = classify_source(g.av_transport_uri);
   g.play_modes = raw.valid_play_modes_known ? parse_valid_play_modes(raw.valid_play_modes)
                                             : play_mode_support_for(g.source);
-  g.playing_favorite = match_favorite(this->favorite_items_(g.household_id), g.av_transport_uri, raw.enqueued_uri);
-}
-
-std::vector<DidlItem> Controller::favorite_items_(const std::string &household) {
-  auto it = this->favorites_raw_.find(household);
-  return it == this->favorites_raw_.end() ? std::vector<DidlItem>{} : it->second;
+  // Two households can hold the same station under different ids.
+  g.playing_favorite = match_favorite(this->state_.favorites, g.av_transport_uri, raw.enqueued_uri,
+                                      [&g](const Favorite &f) { return f.household_id == g.household_id; });
 }
 
 void Controller::read_favorites_(const std::string &household, const std::string &ip) {
-  Favorites favs;
+  // Only what can play is kept, as it arrives.
+  std::vector<Favorite> found;
   std::string err;
-  if (!browse_favorites(ip, favs, &err)) {
+  bool ok = browse_favorites(
+      ip,
+      [&](int index, DidlItem &&item) {
+        if (index == 0)
+          found.clear();
+        if (favorite_is_playable(item))
+          found.push_back(make_favorite(std::move(item), household));
+      },
+      &err);
+  if (!ok) {
     this->log_(LogLevel::WARN, "Favorites from %s: %s", ip.c_str(), err.c_str());
     return;
   }
   std::lock_guard<std::mutex> g(this->lock_);
-  this->favorites_raw_[household] = favs.items;
   std::vector<Favorite> all;
   for (const auto &f : this->state_.favorites)
     if (f.household_id != household)
       all.push_back(f);
-  for (const auto &item : favs.items) {
-    if (!favorite_is_playable(item))
-      continue;
-    Favorite f;
-    f.id = item.id;
-    f.household_id = household;
-    f.title = item.title;
-    f.description = item.description;
-    f.album_art_uri = item.album_art;
-    f.type = item.type;
-    f.uri = item.uri;
-    f.res_md = item.res_md;
-    f.plays_direct = favorite_plays_direct(item);
+  for (auto &f : found)
     all.push_back(std::move(f));
-  }
-  this->state_.favorites = std::move(all);
+  this->state_.favorites = FavoriteList(std::move(all));
   for (auto &gs : this->state_.groups) {
     if (gs.household_id != household)
       continue;

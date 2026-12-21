@@ -166,26 +166,58 @@ bool get_eq(const std::string &ip, const std::string &eq_type, int &value, std::
   return true;
 }
 
+bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string *error, int *total,
+                      std::string *update_id) {
+  static const int PAGE = 5, MAX_RESTARTS = 3;
+  int start = 0, restarts = 0;
+  std::string first_id;
+  while (true) {
+    int returned, all;
+    std::string id;
+    std::vector<DidlItem> items;
+    {
+      SoapResult r;
+      Args args = {{"ObjectID", "FV:2"},         {"BrowseFlag", "BrowseDirectChildren"},
+                   {"Filter", "*"},              {"StartingIndex", std::to_string(start)},
+                   {"RequestedCount", std::to_string(PAGE)}, {"SortCriteria", ""}};
+      if (!call(ip, Service::CONTENT_DIRECTORY, "Browse", args, r, error))
+        return false;
+      items = parse_didl(r.get("Result"));
+      returned = atoi(r.get("NumberReturned").c_str());
+      all = atoi(r.get("TotalMatches").c_str());
+      id = r.get("UpdateID");
+    }
+    if (start == 0) {
+      first_id = id;
+    } else if (id != first_id && restarts < MAX_RESTARTS) {
+      restarts++;
+      start = 0;
+      continue;
+    }
+    int index = start;
+    for (auto &i : items)
+      item(index++, std::move(i));
+    start += returned;
+    if (returned == 0 || start >= all) {
+      if (total != nullptr)
+        *total = all;
+      if (update_id != nullptr)
+        *update_id = id;
+      return true;
+    }
+  }
+}
+
 bool browse_favorites(const std::string &ip, Favorites &out, std::string *error) {
   out = Favorites{};
-  int start = 0;
-  while (true) {
-    SoapResult r;
-    Args args = {{"ObjectID", "FV:2"},         {"BrowseFlag", "BrowseDirectChildren"},
-                 {"Filter", "*"},              {"StartingIndex", std::to_string(start)},
-                 {"RequestedCount", "100"},    {"SortCriteria", ""}};
-    if (!call(ip, Service::CONTENT_DIRECTORY, "Browse", args, r, error))
-      return false;
-    auto items = parse_didl(r.get("Result"));
-    int returned = atoi(r.get("NumberReturned").c_str());
-    out.total = atoi(r.get("TotalMatches").c_str());
-    out.update_id = r.get("UpdateID");
-    for (auto &i : items)
-      out.items.push_back(std::move(i));
-    start += returned;
-    if (returned == 0 || start >= out.total)
-      return true;
-  }
+  return browse_favorites(
+      ip,
+      [&out](int index, DidlItem &&item) {
+        if (index == 0)
+          out.items.clear();
+        out.items.push_back(std::move(item));
+      },
+      error, &out.total, &out.update_id);
 }
 
 bool parse_alarm_list(const std::string &xml, std::vector<Alarm> &out) {

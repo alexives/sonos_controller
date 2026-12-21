@@ -261,6 +261,35 @@ static void test_state_rules() {
   s.favorites = {f1, f2};
   auto fk = s.favorites_for("K");
   CHECK(fk.size() == 1 && fk[0]->id == "FV:2/1");
+
+  // A copy of the state shares the favorites: no second list in RAM. A new
+  // list does not change the copy.
+  State copy = s;
+  CHECK(copy.favorites.size() == 2 && copy.favorites.begin() == s.favorites.begin());
+  s.favorites = FavoriteList(std::vector<Favorite>{f2});
+  CHECK(copy.favorites.size() == 2 && copy.favorites[0].id == "FV:2/1" && s.favorites.size() == 1);
+  FavoriteList none;
+  CHECK(none.empty() && none.begin() == none.end());
+
+  // The same station in two households: only the group's own one matches.
+  Favorite a, b;
+  a.id = "FV:2/7";
+  a.household_id = "H2";
+  a.uri = b.uri = "x-sonosapi-stream:s1";
+  b.id = "FV:2/9";
+  b.household_id = "H1";
+  FavoriteList both = {a, b};
+  CHECK(match_favorite(both, a.uri, "", [](const Favorite &f) { return f.household_id == "H1"; }) == "FV:2/9");
+
+  DidlItem item;
+  item.id = "FV:2/3";
+  item.title = "Station";
+  item.uri = "x-sonosapi-stream:s2";
+  item.res_md = "<DIDL-Lite/>";
+  item.album_art = "/getaa?x";
+  Favorite made = make_favorite(std::move(item), "H1");
+  CHECK(made.id == "FV:2/3" && made.household_id == "H1" && made.title == "Station" && made.plays_direct &&
+        made.res_md == "<DIDL-Lite/>" && made.album_art_uri == "/getaa?x");
 }
 
 static void test_ssdp_notify() {

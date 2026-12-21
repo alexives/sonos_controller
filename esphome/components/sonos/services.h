@@ -2,6 +2,7 @@
 // Every call blocks; the ESPHome layer runs them on a worker task.
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -84,6 +85,13 @@ bool get_sleep_timer(const std::string &ip, std::string &remaining, std::string 
 // eq_type: "NightMode" or "DialogLevel" (speech enhancement).
 bool get_eq(const std::string &ip, const std::string &eq_type, int &value, std::string *error = nullptr);
 bool browse_favorites(const std::string &ip, Favorites &out, std::string *error = nullptr);
+// The same, one favorite at a time in small pages, so that the whole reply
+// (40 KB for 25 favorites) is never in RAM. `item` gets each favorite and its
+// index; index 0 can come again: the favorites changed between two pages and
+// the read starts over.
+using FavoriteFn = std::function<void(int index, DidlItem &&item)>;
+bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string *error = nullptr,
+                      int *total = nullptr, std::string *update_id = nullptr);
 bool list_alarms(const std::string &ip, Alarms &out, std::string *error = nullptr);
 bool get_running_alarm(const std::string &ip, RunningAlarm &out, std::string *error = nullptr);
 
