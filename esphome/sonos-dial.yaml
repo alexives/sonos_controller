@@ -1,0 +1,43 @@
+# The Sonos controller for the M5 Dial,
+# development build: network flash without a password, and GET /ui to work
+# and see the UI from a computer (tools/dialshot.py).
+#
+#   esphome run sonos-dial.yaml
+#
+# The first flash is over USB, because it changes the partitions. The Dial
+# then shows a QR code to set its WiFi, and one to choose its room.
+substitutions:
+  version: "0.1.0-dev"
+
+packages:
+  base: !include dial-base.yaml
+  ui: !include dial-ui.yaml
+
+esphome:
+  project:
+    version: ${version}
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [sonos_dial_ui]
+
+panel_settings:
+  id: settings
+  version: ${version}
+  wifi_ap: true
+  dial: true
+
+sonos_dial_ui:
+  debug_web: true
+
+interval:
+  - interval: 30s
+    then:
+      - lambda: |-
+          const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+          ESP_LOGD("mem", "RAM: %u KB free, low point %u KB, largest block %u KB",
+                   (unsigned) (heap_caps_get_free_size(caps) / 1024),
+                   (unsigned) (heap_caps_get_minimum_free_size(caps) / 1024),
+                   (unsigned) (heap_caps_get_largest_free_block(caps) / 1024));

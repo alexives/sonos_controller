@@ -75,6 +75,8 @@ sensor:
     pin_a: {number: GPIO40, mode: INPUT_PULLUP}
     pin_b: {number: GPIO41, mode: INPUT_PULLUP}
     resolution: 1
+    # The default mode writes the position to flash after each turn.
+    restore_mode: ALWAYS_ZERO
 
 binary_sensor:
   - platform: gpio

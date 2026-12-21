@@ -9,7 +9,7 @@
 #include <vector>
 
 #include <JPEGDEC.h>
-#include <pngle.h>
+
 
 namespace dial_art_core {
 
@@ -181,6 +181,13 @@ struct PngJob {
   int row = -1;
   std::vector<uint32_t> sum;  // r, g, b, count for each column of `row`
 
+  void start(int width, int height) {
+    this->w = width;
+    this->h = height;
+    this->average = std::min(width, height) > this->t.size;
+    this->sum.assign(this->t.size * 4, 0);
+  }
+
   void flush() {
     if (this->row < 0 || this->row >= this->t.size)
       return;
@@ -191,87 +198,51 @@ struct PngJob {
     }
     std::fill(this->sum.begin(), this->sum.end(), 0);
   }
-};
 
-void png_init(pngle_t *p, uint32_t w, uint32_t h) {
-  auto *job = static_cast<PngJob *>(pngle_get_user_data(p));
-  job->w = w;
-  job->h = h;
-  // Interlaced rows do not come in order, so they cannot be averaged.
-  job->average = static_cast<int>(std::min(w, h)) > job->t.size && pngle_get_ihdr(p)->interlace == 0;
-}
-
-void png_draw(pngle_t *p, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t c[4]) {
-  auto *job = static_cast<PngJob *>(pngle_get_user_data(p));
-  const int size = job->t.size;
-  const Crop crop(job->w, job->h);
-  const int cx = static_cast<int>(x) - crop.x0, cy = static_cast<int>(y) - crop.y0;
-  auto mix = [&](int ch) {
-    uint32_t back = (job->t.bg >> (16 - 8 * ch)) & 255;
-    return (c[ch] * c[3] + back * (255 - c[3])) / 255;
-  };
-  if (job->average) {
+  void pixel(int x, int y, const uint8_t *c) {
+    const int size = this->t.size;
+    const Crop crop(this->w, this->h);
+    const int cx = x - crop.x0, cy = y - crop.y0;
     if (cx < 0 || cy < 0 || cx >= crop.side || cy >= crop.side)
       return;
-    const int row = cy * size / crop.side;
-    if (row != job->row) {
-      job->flush();
-      job->row = row;
+    auto mix = [&](int ch) {
+      const uint32_t back = (this->t.bg >> (16 - 8 * ch)) & 255;
+      return (c[ch] * c[3] + back * (255 - c[3])) / 255;
+    };
+    if (this->average) {
+      const int r = cy * size / crop.side;
+      if (r != this->row) {
+        this->flush();
+        this->row = r;
+      }
+      uint32_t *s = &this->sum[cx * size / crop.side * 4];
+      for (int ch = 0; ch < 3; ch++)
+        s[ch] += mix(ch);
+      s[3]++;
+      return;
     }
-    uint32_t *s = &job->sum[cx * size / crop.side * 4];
-    for (int ch = 0; ch < 3; ch++)
-      s[ch] += mix(ch);
-    s[3]++;
-    return;
+    // A picture smaller than the output: each pixel fills a block.
+    auto first = [&](int v) { return (v * size + crop.side - 1) / crop.side; };
+    const uint16_t px = rgb565(mix(0), mix(1), mix(2));
+    for (int oy = first(cy); oy < first(cy + 1); oy++)
+      for (int ox = first(cx); ox < first(cx + 1); ox++)
+        this->t.out[oy * size + ox] = px;
   }
-  auto first = [&](int v) { return std::max(0, std::min(size, (v * size + crop.side - 1) / crop.side)); };
-  const uint16_t px = rgb565(mix(0), mix(1), mix(2));
-  const int x1 = first(cx), x2 = first(cx + w), y2 = first(cy + h);
-  for (int oy = first(cy); oy < y2; oy++)
-    for (int ox = x1; ox < x2; ox++)
-      job->t.out[oy * size + ox] = px;
-}
+};
 
 bool decode_png(const ReadFn &read, Target &t, std::string &error) {
-  std::unique_ptr<pngle_t, void (*)(pngle_t *)> png(pngle_new(), pngle_destroy);
-  if (png == nullptr) {
-    error = "no memory for the PNG decoder";
-    return false;
-  }
-  if (!t.open(error))
-    return false;
   PngJob job;
-  job.t = t;
-  job.sum.assign(t.size * 4, 0);
-  pngle_set_user_data(png.get(), &job);
-  pngle_set_init_callback(png.get(), png_init);
-  pngle_set_draw_callback(png.get(), png_draw);
-  uint8_t buf[512];
-  int have = 0;
-  while (true) {
-    int n = read(buf + have, sizeof buf - have);
-    if (n < 0) {
-      error = "the download stopped";
-      return false;
-    }
-    if (n == 0)
-      break;
-    have += n;
-    int fed = pngle_feed(png.get(), buf, have);
-    if (fed < 0) {
-      error = std::string("PNG: ") + pngle_error(png.get());
-      return false;
-    }
-    have -= fed;
-    memmove(buf, buf + fed, have);
-    if (fed == 0 && have == static_cast<int>(sizeof buf))
-      break;
-  }
-  job.flush();
-  if (job.w == 0) {
-    error = "PNG: no picture";
+  const PngSink sink{[&](int w, int h) {
+                       if (!t.open(error))
+                         return false;
+                       job.t = t;
+                       job.start(w, h);
+                       return true;
+                     },
+                     [&](int x, int y, const uint8_t *c) { job.pixel(x, y, c); }};
+  if (!read_png(read, sink, error))
     return false;
-  }
+  job.flush();
   return true;
 }
 

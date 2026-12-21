@@ -19,10 +19,10 @@ CONF_BACKGROUND = "background"
 dial_art_ns = cg.esphome_ns.namespace("dial_art")
 DialArt = dial_art_ns.class_("DialArt", cg.Component)
 
-# The name and sizes in dial_art.cpp. 256 KB for one download, then 20 KB for
-# each of 64 pictures.
+# The name and sizes in dial_art.cpp. 704 KB for one download (a 3000 px
+# JPEG), then 20 KB for each of 41 pictures. Another size: flash over USB.
 PARTITION = "dial_art"
-PARTITION_SIZE = 256 * 1024 + 64 * 20 * 1024
+PARTITION_SIZE = 704 * 1024 + 41 * 20 * 1024
 
 CONFIG_SCHEMA = cv.Schema(
     {
@@ -39,7 +39,6 @@ async def to_code(config):
     cg.add(var.set_background(config[CONF_BACKGROUND]))
     esp32.request_http_client()
     esp32.require_certificate_bundle()
-    # ESPHome's versions of the decoder libraries (JPEGDEC, pngle).
+    # ESPHome's version of JPEGDEC. PNG files have png_small.cpp.
     runtime_image.enable_format("JPEG")
-    runtime_image.enable_format("PNG")
     esp32.add_partition(PARTITION, "data", 0x80, PARTITION_SIZE)

@@ -21,16 +21,16 @@ static const char *const TAG = "dial_art";
 // download, then the picture slots. A slot is a header, then the pixels.
 static const char *const PARTITION = "dial_art";
 static const uint32_t SECTOR = 4096;
-static const uint32_t SCRATCH_SIZE = 256 * 1024;
+static const uint32_t SCRATCH_SIZE = 704 * 1024;
 static const uint32_t SLOT_SIZE = 5 * SECTOR;
 static const uint32_t SLOT_DATA = 256;
-static const uint32_t SLOT_MAGIC = 0x44415231;  // "DAR1": change it when the format or the look changes
+static const uint32_t SLOT_MAGIC = 0x44415232;  // "DAR2": change it when the format or the look changes
 static const int RADIUS = 14;
 static const size_t PIXEL_BYTES = DialArt::SIZE * DialArt::SIZE * sizeof(uint16_t);
 static_assert(SLOT_DATA + PIXEL_BYTES <= SLOT_SIZE);
 
 // A favorite waits for this much free RAM: a TLS connection, or the PNG
-// decoder (45 KB in one block), with a margin for the rest of the firmware.
+// decoder (38 KB) and the picture, with a margin for the rest.
 static const size_t MIN_FREE = 75 * 1024;
 static const uint32_t RETRY_MS = 60 * 60 * 1000;
 
@@ -221,8 +221,10 @@ void DialArt::finish_() {
   if (this->cancel_ && !this->ok_) {
     // Something newer was asked for; a favorite gets its turn again.
   } else if (this->ok_) {
-    ESP_LOGI(TAG, "%s loaded in %u ms; RAM %u KB free, largest block %u KB", home ? "Home art" : "Favorite art",
-             (unsigned) ms, (unsigned) (free_heap() / 1024), (unsigned) (largest_block() / 1024));
+    ESP_LOGI(TAG, "%s loaded in %u ms; RAM %u KB free, low point %u KB, largest block %u KB", home ? "Home art" : "Favorite art",
+             (unsigned) ms, (unsigned) (free_heap() / 1024),
+             (unsigned) (heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
+             (unsigned) (largest_block() / 1024));
   } else {
     ESP_LOGW(TAG, "%s failed after %u ms: %s (%.80s)", home ? "Home art" : "Favorite art", (unsigned) ms,
              this->error_.c_str(), this->job_.url.c_str());
@@ -280,9 +282,25 @@ bool DialArt::run_(std::string &error) {
   return ok;
 }
 
+// Sonos's image service gives a size: some favorites ask it for 1242 px,
+// which comes as a progressive JPEG that does not fit in RAM. At this size
+// the same picture is a small PNG.
+static std::string request_url(std::string url) {
+  if (url.rfind("https://sali.sonos.", 0) != 0)
+    return url;
+  size_t at = url.find("?w=");
+  if (at == std::string::npos)
+    at = url.find("&w=");
+  if (at == std::string::npos)
+    return url;
+  const size_t end = url.find('&', at + 3);
+  return url.replace(at + 3, end == std::string::npos ? end : end - at - 3, "192");
+}
+
 esp_http_client_handle_t DialArt::open_(std::string &error) {
+  const std::string url = request_url(this->job_.url);
   esp_http_client_config_t cfg{};
-  cfg.url = this->job_.url.c_str();
+  cfg.url = url.c_str();
   cfg.timeout_ms = 8000;
   cfg.crt_bundle_attach = esp_crt_bundle_attach;
   cfg.buffer_size = 1536;
@@ -371,7 +389,7 @@ bool DialArt::decode_https_(const dial_art_core::OutFn &out, std::string &error)
       if (have == 0)
         break;
       if (size + have > SCRATCH_SIZE) {
-        error = "the file is larger than 256 KB";
+        error = "the file is larger than 704 KB";
         ok = false;
         break;
       }

@@ -1,0 +1,59 @@
+# The Dial UI: fonts, one empty LVGL page and sonos_dial_ui, which makes the
+# widgets (layout: the "Sonos dial mockups" canvas).
+# Font keys: f<size><m|s> = Fredoka 500/600, n<size> = digits, i<size> = MDI
+# icons (the list is in sonos_dial_ui.cpp).
+
+substitutions:
+  text_glyphs: "°·…–—’‘“”•×"
+
+font:
+  - {id: f14m, size: 14, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f15m, size: 15, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f15s, size: 15, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f18s, size: 18, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f19s, size: 19, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f20s, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f22s, size: 22, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "Snoze"}
+  - {id: n13, size: 13, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphs: "0123456789."}
+  - {id: n16, size: 16, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "0123456789"}
+  - {id: n50, size: 50, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "0123456789:"}
+  - {id: n56, size: 56, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 700}, glyphs: "0123456789"}
+  - {id: n62, size: 62, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "0123456789:"}
+  - id: i16
+    size: 16
+    bpp: 4
+    file: &mdi {type: web, url: "https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/fonts/materialdesignicons-webfont.ttf"}
+    glyphs: ["\U000F057E"]
+  - {id: i24, size: 24, bpp: 4, file: *mdi, glyphs: ["\U000F0493", "\U000F0387"]}
+  - {id: i48, size: 48, bpp: 4, file: *mdi, glyphs: ["\U000F0493", "\U000F03E4", "\U000F0387", "\U000F038A", "\U000F05AA", "\U000F0502", "\U000F0025", "\U000F04C3", "\U000F0156"]}
+
+lvgl:
+  displays: [main_display]
+  touchscreens: [main_touch]
+  buffer_size: 25%
+  pages:
+    - {id: page_main, bg_color: 0x0E1433}
+
+sonos_dial_ui:
+  id: dial_ui
+  time_id: sntp_time
+  page: page_main
+  ring: ring
+  press: ring_press
+  backlight: backlight
+  fonts:
+    f14m: f14m
+    f15m: f15m
+    f15s: f15s
+    f18s: f18s
+    f19s: f19s
+    f20s: f20s
+    f22s: f22s
+    n13: n13
+    n16: n16
+    n50: n50
+    n56: n56
+    n62: n62
+    i16: i16
+    i24: i24
+    i48: i48
