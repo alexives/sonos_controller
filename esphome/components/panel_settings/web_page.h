@@ -61,6 +61,8 @@ static const char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <option value="60">1 minute</option><option value="120">2 minutes</option><option value="300">5 minutes</option>
 <option value="0">Never</option></select></label>
 <label class="f">Time zone<select id="tz"></select></label>
+<label class="f">Screen orientation<select id="upside_down">
+<option value="0">Normal</option><option value="1">Upside down</option></select></label>
 </section>
 <section><h2>Photo album</h2>
 <span class="note">Photos from a shared iCloud album show when nobody uses the panel. In the Photos app, turn on "Public Website" for the album and copy its link.</span>
@@ -112,6 +114,7 @@ function render(s){
  $('default_room').value=s.default_room;
  $('return_timeout').value=String(s.return_timeout);
  $('dim_after').value=String(s.dim_after);
+ $('upside_down').value=String(s.upside_down);
  $('photos_after').value=String(s.photos_after);
  $('album_st').textContent=s.album_set?'A link is saved.':'No link saved.';$('album_rm').style.display=s.album_set?'':'none';
  $('tz').innerHTML=s.zones.map(z=>'<option>'+esc(z)+'</option>').join('');$('tz').value=s.tz;
@@ -129,7 +132,7 @@ async function load(){if(busy)return;try{const r=await fetch('/api/state');if(r.
 async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
 $('album_btn').onclick=()=>{const v=$('album').value.trim();if(v){set('album',v);$('album').value='';setTimeout(load,800)}};
 $('album_rm').onclick=()=>{set('album','');setTimeout(load,800)};
-for(const k of ['default_room','return_timeout','dim_after','photos_after','tz'])$(k).onchange=e=>set(k,e.target.value);
+for(const k of ['default_room','return_timeout','dim_after','photos_after','tz','upside_down'])$(k).onchange=e=>set(k,e.target.value);
 $('upd_btn').onclick=()=>{set('install','1');toast('Installing. The panel restarts when it is done.')};
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
 $('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));

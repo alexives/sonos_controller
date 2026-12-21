@@ -237,6 +237,8 @@ image:
 lvgl:
   displays: [main_display]
   touchscreens: [main_touch]
+  # Turns on runtime rotation: the settings page can turn the screen 180°.
+  rotation: 0
   buffer_size: 25%
   style_definitions:
     - id: page_style

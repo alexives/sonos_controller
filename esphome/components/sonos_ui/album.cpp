@@ -179,7 +179,17 @@ void AlbumFetcher::run_() {
   }
   std::string zone_json, access_token, partition;
   {
-    JsonDocument doc = json::parse_json((const uint8_t *) reply.data(), reply.size());
+    // In PSRAM, with only the fields used: an album's first reply can be
+    // over 100 KB (the album's photo list), too much for internal RAM.
+    JsonDocument filter;
+    filter["results"][0]["zoneID"] = true;
+    filter["results"][0]["anonymousPublicAccess"]["token"] = true;
+    filter["results"][0]["anonymousPublicAccess"]["databasePartition"] = true;
+    JsonDocument doc(&psram_alloc);
+    DeserializationError de =
+        deserializeJson(doc, reply.data(), reply.size(), DeserializationOption::Filter(filter));
+    if (de != DeserializationError::Ok)
+      ESP_LOGW(TAG, "Album reply did not parse: %s (%u bytes)", de.c_str(), (unsigned) reply.size());
     JsonObjectConst r = doc["results"][0];
     if (r.isNull() || r["anonymousPublicAccess"].isNull()) {
       error = "Album is not public";
@@ -212,7 +222,16 @@ void AlbumFetcher::run_() {
       finish();
       return;
     }
-    JsonDocument doc = json::parse_json((const uint8_t *) reply.data(), reply.size());
+    JsonDocument filter;
+    filter["zones"][0]["records"][0]["recordType"] = true;
+    filter["zones"][0]["records"][0]["recordName"] = true;
+    filter["zones"][0]["records"][0]["deleted"] = true;
+    filter["zones"][0]["syncToken"] = true;
+    filter["zones"][0]["moreComing"] = true;
+    JsonDocument doc(&psram_alloc);
+    if (deserializeJson(doc, reply.data(), reply.size(), DeserializationOption::Filter(filter)) !=
+        DeserializationError::Ok)
+      ESP_LOGW(TAG, "Post list did not parse (%u bytes)", (unsigned) reply.size());
     JsonObjectConst z = doc["zones"][0];
     for (JsonObjectConst rec : z["records"].as<JsonArrayConst>()) {
       if (rec["recordType"] == "CPLPost" && !rec["deleted"].as<bool>())

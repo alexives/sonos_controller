@@ -81,7 +81,8 @@ Findings:
    so photo URLs stay out of the log.
 5. An album whose first reply is large (Alex's one-photo test album:
    124 KB) does not parse with `json::parse_json` ("Can not allocate more
-   memory"); the kitchen album's is 7 KB. Not fixed: the kitchen code is
-   kept as it is.
+   memory"); the kitchen album's is 7 KB. Fixed later on 2026-12-20: the
+   first two replies parse in PSRAM with a filter, as the photo list
+   already did; the test album lists its 3 photos.
 6. Starting a photo download blocks the main loop for 0.4–0.9 s (TLS
    connect), once a minute while photos show.

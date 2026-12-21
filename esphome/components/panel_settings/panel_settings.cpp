@@ -56,6 +56,13 @@ struct StoredAlbum {
   uint32_t photos_after_s;
 };
 
+// The screen orientation, in its own blob for the same reason.
+static const uint32_t DISPLAY_MAGIC = 0x53504431;  // "SPD1"
+struct StoredDisplay {
+  uint32_t magic;
+  uint8_t upside_down;
+};
+
 // ---------------------------------------------------------------- time zones
 
 const char *const ZONES[] = {
@@ -181,6 +188,10 @@ void PanelSettings::setup() {
     this->album_link_ = copy_from(sa.link, sizeof(sa.link));
     this->photos_after_s_ = sa.photos_after_s;
   }
+  this->display_pref_ = global_preferences->make_preference<StoredDisplay>(fnv1_hash("panel_settings_display"), true);
+  StoredDisplay sd{};
+  if (this->display_pref_.load(&sd) && sd.magic == DISPLAY_MAGIC)
+    this->upside_down_ = sd.upside_down != 0;
   if (this->password_.size() < 8) {
     // First boot (or erased NVS): a new password and token.
     this->password_ = random_text(12);
@@ -461,6 +472,18 @@ void PanelSettings::set_album_link(const std::string &link) {
   this->save_album_();
 }
 
+void PanelSettings::set_upside_down(bool on) {
+  if (on == this->upside_down_)
+    return;
+  this->upside_down_ = on;
+  StoredDisplay sd{DISPLAY_MAGIC, (uint8_t) (on ? 1 : 0)};
+  if (!this->display_pref_.save(&sd) || !global_preferences->sync())
+    ESP_LOGW(TAG, "Could not save the screen orientation");
+  ESP_LOGI(TAG, "Screen %s", on ? "upside down" : "normal");
+  for (auto &cb : this->callbacks_)
+    cb();
+}
+
 void PanelSettings::set_photos_after_s(uint32_t s) {
   if (s != 0)
     s = std::max<uint32_t>(10, std::min<uint32_t>(s, 3600));
@@ -503,6 +526,8 @@ void PanelSettings::apply_(const std::string &key, const std::string &value) {
     this->set_album_link(value);
   } else if (key == "photos_after") {
     this->set_photos_after_s(strtoul(value.c_str(), nullptr, 10));
+  } else if (key == "upside_down") {
+    this->set_upside_down(value == "1");
   } else if (key == "dim_after") {
     this->set_dim_after_s(strtoul(value.c_str(), nullptr, 10));
   } else if (key == "tz") {
@@ -619,6 +644,7 @@ std::string PanelSettings::state_json_() {
   json_str(j, this->default_room_);
   j += ",\"return_timeout\":" + std::to_string(this->return_timeout_s_);
   j += ",\"dim_after\":" + std::to_string(this->dim_after_s_);
+  j += std::string(",\"upside_down\":") + (this->upside_down_ ? "1" : "0");
   j += ",\"album_set\":";
   j += this->album_link().empty() ? "false" : "true";
   j += ",\"photos_after\":" + std::to_string(this->photos_after_s_);
