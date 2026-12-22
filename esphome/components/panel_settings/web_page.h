@@ -70,6 +70,7 @@ static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <div id="favs"></div></section>
 <section><h2 id="panel_h">Panel</h2>
 <label class="f"><span id="room_t">Default room</span><select id="default_room"></select></label>
+<label class="f" id="max_l" style="display:none">Maximum volume from the ring<select id="max_volume"></select></label>
 <label class="f" id="ring_l" style="display:none">In a group, the ring changes<select id="ring_group">
 <option value="0">This room</option><option value="1">The full group</option></select></label>
 <label class="f" id="return_l">Return to default room after<select id="return_timeout">
@@ -126,8 +127,10 @@ let busy=false;
 function dial(s){
  document.title='Sonos Dial settings';document.querySelector('h1').textContent='Sonos Dial';$('panel_h').textContent='Dial';
  for(const k of ['speakers','return_l','turn_l','photos'])$(k).style.display='none';
- for(const k of ['ring_l','dial_note'])$(k).style.display='';
+ for(const k of ['max_l','ring_l','dial_note'])$(k).style.display='';
  $('room_t').textContent='Room';$('ring_group').value=String(s.ring_group);
+ if(!$('max_volume').length)for(let v=100;v>=10;v-=5)$('max_volume').add(new Option(v==100?'No limit':v,v));
+ $('max_volume').value=String(s.max_volume);
  $('default_room').options[0].textContent='Choose a room';
 }
 function render(s){
@@ -159,7 +162,7 @@ async function load(){if(busy)return;try{const r=await fetch('/api/state');if(r.
 async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
 $('album_btn').onclick=()=>{const v=$('album').value.trim();if(v){set('album',v);$('album').value='';setTimeout(load,800)}};
 $('album_rm').onclick=()=>{set('album','');setTimeout(load,800)};
-for(const k of ['default_room','return_timeout','dim_after','photos_after','tz','upside_down','ring_group'])$(k).onchange=e=>set(k,e.target.value);
+for(const k of ['default_room','return_timeout','dim_after','photos_after','tz','upside_down','ring_group','max_volume'])$(k).onchange=e=>set(k,e.target.value);
 $('upd_btn').onclick=()=>{set('install','1');toast('Installing. The panel restarts when it is done.')};
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
 $('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));

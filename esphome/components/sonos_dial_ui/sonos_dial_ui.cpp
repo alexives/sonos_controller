@@ -826,7 +826,12 @@ void SonosDialUi::turn(int steps) {
   }
   const uint32_t now = millis();
   const bool group = this->group_target_();
-  const int to = std::max(0, std::min(100, from + steps * VOLUME_STEP));
+  // A volume that is above the maximum already (set in the Sonos app) stays
+  // until the ring turns it down.
+  const int top = std::max<int>(from, this->settings_->max_volume());
+  const int to = std::max(0, std::min(top, from + steps * VOLUME_STEP));
+  if (to == from && steps > 0 && top < 100)
+    this->note_("Maximum volume");
   const bool first = this->asked_volume_ < 0;
   this->asked_volume_ = to;
   this->turned_at_ = now;
@@ -974,7 +979,7 @@ void SonosDialUi::stop_alarm_() {
 // ---------------------------------------------------------------- debug
 
 #ifdef USE_SONOS_DIAL_UI_DEBUG
-// GET /ui?turn=2, ?press=1, ?tap=x,y, ?swipe=up, ?demo=alarm, ?room=Kitchen, ?dry=1 and
+// GET /ui?turn=2, ?press=1, ?tap=x,y, ?swipe=up, ?demo=alarm, ?room=Kitchen, ?max=40, ?dry=1 and
 // ?shot=<row>. A demo ends with ?demo= (empty), a dry run after 10 minutes.
 class DebugHandler : public AsyncWebHandler {
  public:
@@ -996,7 +1001,7 @@ class DebugHandler : public AsyncWebHandler {
       free(px);
       return;
     }
-    for (const char *k : {"dry", "demo", "room", "turn", "press", "swipe", "tap"})
+    for (const char *k : {"dry", "demo", "room", "turn", "press", "swipe", "tap", "max"})
       if (request->hasParam(k))
         this->ui_->debug_request(std::string(k) + "=" + request->arg(k).c_str());
     request->send(200, "text/plain", "ok\n");
@@ -1039,6 +1044,8 @@ void SonosDialUi::run_debug_() {
         if (r.label == v)
           this->debug_room_ = r.uuid;
       this->stale_ = true;
+    } else if (k == "max") {
+      this->settings_->set_max_volume(atoi(v.c_str()));  // saved
     } else if (k == "turn") {
       this->turn(atoi(v.c_str()));
     } else if (k == "press") {

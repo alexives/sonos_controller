@@ -101,6 +101,9 @@ class PanelSettings : public Component, public AsyncWebHandler {
   // Dial: in a group, the ring changes the full group, not this room.
   bool ring_group() const { return this->ring_group_; }
   void set_ring_group(bool on);
+  // Dial: the ring does not go above this volume. 100 = no limit.
+  uint8_t max_volume() const { return this->max_volume_; }
+  void set_max_volume(uint8_t v);
   bool auto_update() const { return this->auto_update_; }
   uint8_t update_hour() const { return this->update_hour_; }
   void set_auto_update(bool on, uint8_t hour);
@@ -124,6 +127,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
 
  protected:
   void save_();
+  void save_dial_();
   void push_to_sonos_();
   bool set_password_(const std::string &current, const std::string &next, std::string &error);
   void apply_(const std::string &key, const std::string &value);
@@ -152,6 +156,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
   ESPPreferenceObject dial_pref_;
   bool upside_down_{false};
   bool ring_group_{false};
+  uint8_t max_volume_{100};
   void save_album_();
   std::string album_link_;  // under secret_lock_
   uint32_t photos_after_s_{120};

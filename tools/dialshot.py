@@ -4,7 +4,7 @@
 
 Each key=value goes to GET /ui first, for example dry=1 turn=2 swipe=up
 press=1 tap=120,30 demo=alarm (demo= ends it) room=Kitchen (until a
-restart, not saved). Use dry=1 to send nothing to
+restart, not saved) max=40 (the maximum volume, saved). Use dry=1 to send nothing to
 the speakers. sleep=<seconds> waits here.
 """
 

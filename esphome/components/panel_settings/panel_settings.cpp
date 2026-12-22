@@ -66,10 +66,12 @@ struct StoredDisplay {
 };
 
 // The Dial's own settings.
-static const uint32_t DIAL_MAGIC = 0x53504F31;  // "SPO1"
+static const uint32_t DIAL_MAGIC_1 = 0x53504F31;  // "SPO1": no max_volume yet
+static const uint32_t DIAL_MAGIC = 0x53504F32;    // "SPO2"
 struct StoredDial {
   uint32_t magic;
   uint8_t ring_group;
+  uint8_t max_volume;  // took a padding byte: the size is the one of SPO1
 };
 
 // ---------------------------------------------------------------- time zones
@@ -204,8 +206,11 @@ void PanelSettings::setup() {
   if (this->dial_) {
     this->dial_pref_ = global_preferences->make_preference<StoredDial>(fnv1_hash("panel_settings_dial"), true);
     StoredDial so{};
-    if (this->dial_pref_.load(&so) && so.magic == DIAL_MAGIC)
+    if (this->dial_pref_.load(&so) && (so.magic == DIAL_MAGIC || so.magic == DIAL_MAGIC_1)) {
       this->ring_group_ = so.ring_group != 0;
+      if (so.magic == DIAL_MAGIC && so.max_volume >= 1 && so.max_volume <= 100)
+        this->max_volume_ = so.max_volume;
+    }
   }
   if (this->password_.size() < 8) {
     // First boot (or erased NVS): a new password and token.
@@ -514,9 +519,20 @@ void PanelSettings::set_ring_group(bool on) {
   if (on == this->ring_group_ || !this->dial_)
     return;
   this->ring_group_ = on;
-  StoredDial so{DIAL_MAGIC, (uint8_t) (on ? 1 : 0)};
+  this->save_dial_();
+}
+
+void PanelSettings::set_max_volume(uint8_t v) {
+  if (v < 1 || v > 100 || v == this->max_volume_ || !this->dial_)
+    return;
+  this->max_volume_ = v;
+  this->save_dial_();
+}
+
+void PanelSettings::save_dial_() {
+  StoredDial so{DIAL_MAGIC, (uint8_t) (this->ring_group_ ? 1 : 0), this->max_volume_};
   if (!this->dial_pref_.save(&so) || !global_preferences->sync())
-    ESP_LOGW(TAG, "Could not save the ring setting");
+    ESP_LOGW(TAG, "Could not save the ring settings");
   for (auto &cb : this->callbacks_)
     cb();
 }
@@ -567,6 +583,8 @@ void PanelSettings::apply_(const std::string &key, const std::string &value) {
     this->set_upside_down(value == "1");
   } else if (key == "ring_group") {
     this->set_ring_group(value == "1");
+  } else if (key == "max_volume") {
+    this->set_max_volume(std::min(strtoul(value.c_str(), nullptr, 10), 255UL));
   } else if (key == "dim_after") {
     this->set_dim_after_s(strtoul(value.c_str(), nullptr, 10));
   } else if (key == "tz") {
@@ -687,7 +705,8 @@ std::string PanelSettings::state_json_() {
   j += ",\"dim_after\":" + std::to_string(this->dim_after_s_);
   j += std::string(",\"upside_down\":") + (this->upside_down_ ? "1" : "0");
   if (this->dial_)
-    j += std::string(",\"dial\":true,\"ring_group\":") + (this->ring_group_ ? "1" : "0");
+    j += std::string(",\"dial\":true,\"ring_group\":") + (this->ring_group_ ? "1" : "0") +
+         ",\"max_volume\":" + std::to_string(this->max_volume_);
   j += ",\"album_set\":";
   j += this->album_link().empty() ? "false" : "true";
   j += ",\"photos_after\":" + std::to_string(this->photos_after_s_);
