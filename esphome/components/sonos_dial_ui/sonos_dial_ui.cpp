@@ -851,6 +851,7 @@ void SonosDialUi::turn(int steps) {
 
 void SonosDialUi::press() {
   const Screen s = this->pick_screen_();
+  ESP_LOGD(TAG, "Press on screen %d, %s", (int) s, this->view_.playing ? "playing" : "not playing");
   this->input_();
   switch (s) {
     case Screen::HOME:
@@ -911,6 +912,8 @@ void SonosDialUi::tap(int x, int y) {
     this->other_target_ = !this->other_target_;
     this->asked_volume_ = -1;
     this->number_ = false;
+  } else if (s == Screen::HOME && in(64, 50, 112, 106)) {
+    this->press();  // the art and a small margin
   } else if (s == Screen::FAVORITES && in(34, 50, 172, 148)) {
     this->press();
   } else if (s == Screen::ALARM && in(30, 107, 180, 60)) {
