@@ -1,5 +1,5 @@
-// Test version: the part of panel_settings that sonos_dial_ui.cpp uses, with
-// the same default values.
+// Test version: the part of panel_settings that sonos_dial_ui.cpp and
+// sonos_ui.cpp use, with the same default values.
 #pragma once
 
 #include <cstdint>
@@ -20,6 +20,10 @@ class PanelSettings : public Component {
       cb();
   }
   uint32_t dim_after_s() const { return 120; }
+  uint32_t return_timeout_s() const { return 60; }
+  bool upside_down() const { return false; }
+  std::string album_link() const { return ""; }
+  uint32_t photos_after_s() const { return 120; }
   bool ring_group() const { return false; }
   uint8_t max_volume() const { return 100; }
   void set_max_volume(uint8_t v) {}

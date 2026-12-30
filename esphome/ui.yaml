@@ -2,32 +2,34 @@
 # are made in components/sonos_ui.
 # Font keys: f<size><m|s|b> = Fredoka 500/600/700, n<size> = numbers,
 # d120 = alarm clock digits, i<size> = MDI icons (components/sonos_ui/icons.h).
+# The fonts have fixed versions: a new one would change the pixels that the UI
+# test compares (tests/ui/panel).
 
 substitutions:
   text_glyphs: "°·…–—’‘“”•×"
 
 font:
-  - {id: f14b, size: 14, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 700}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f14m, size: 14, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f15m, size: 15, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f16s, size: 16, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f17m, size: 17, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f17s, size: 17, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f18m, size: 18, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f18s, size: 18, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f19s, size: 19, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f20s, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f21s, size: 21, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f22s, size: 22, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f24s, size: 24, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f26s, size: 26, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f28s, size: 28, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f30s, size: 30, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f32s, size: 32, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f36s, size: 36, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: n18, size: 18, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 700}, glyphs: "0123456789"}
-  - {id: n20, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 700}, glyphs: "0123456789"}
-  - {id: d120, size: 120, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "0123456789:"}
+  - {id: f14b, size: 14, bpp: 4, file: &fredoka_700 {type: web, url: "https://fonts.gstatic.com/s/fredoka/v17/X7nP4b87HvSqjb_WIi2yDCRwoQ_k7367_B-i2yQag0-mac3OFiXMFg.ttf"}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f14m, size: 14, bpp: 4, file: &fredoka_500 {type: web, url: "https://fonts.gstatic.com/s/fredoka/v17/X7nP4b87HvSqjb_WIi2yDCRwoQ_k7367_B-i2yQag0-mac3OwyLMFg.ttf"}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f15m, size: 15, bpp: 4, file: *fredoka_500, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f16s, size: 16, bpp: 4, file: &fredoka_600 {type: web, url: "https://fonts.gstatic.com/s/fredoka/v17/X7nP4b87HvSqjb_WIi2yDCRwoQ_k7367_B-i2yQag0-mac3OLyXMFg.ttf"}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f17m, size: 17, bpp: 4, file: *fredoka_500, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f17s, size: 17, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f18m, size: 18, bpp: 4, file: *fredoka_500, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f18s, size: 18, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f19s, size: 19, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f20s, size: 20, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f21s, size: 21, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f22s, size: 22, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f24s, size: 24, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f26s, size: 26, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f28s, size: 28, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f30s, size: 30, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f32s, size: 32, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f36s, size: 36, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: n18, size: 18, bpp: 4, file: *fredoka_700, glyphs: "0123456789"}
+  - {id: n20, size: 20, bpp: 4, file: *fredoka_700, glyphs: "0123456789"}
+  - {id: d120, size: 120, bpp: 4, file: *fredoka_600, glyphs: "0123456789:"}
   - id: i14
     size: 14
     bpp: 4

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ctime>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -13,9 +14,14 @@
 #include "esphome/components/test_touch/test_touch.h"
 #include "esphome/core/component.h"
 
+#include "check.h"
 #include "fake_sonos.h"
 
 namespace esphome::ui_test {
+
+struct Point {
+  int x, y;
+};
 
 // The checks run on their own thread, so that they can wait while the main
 // loop runs the UI. What touches the UI goes through on_main().
@@ -37,9 +43,25 @@ class UiTest : public Component {
   void on_main(const std::function<void()> &fn);
   // How many labels with this text show now.
   int shown(const std::string &text);
-  // Waits until `ok` is true; false after 10 s.
+  // The same for labels with this text in them.
+  int shown_part(const std::string &text);
+  // Waits until `ok` is true; false after 10 s. After a failed CHECK it looks
+  // only once: a broken home screen fails every test, and all their waits
+  // together would pass the time limit of CI.
   bool until(const std::function<bool()> &ok);
+  // Waits until the first events of the speakers are over: each one redraws
+  // the screen, and would hide that a later one does not.
+  bool quiet();
   void tap(int x, int y);
+  // Where the labels with this text are, of those on the screen now. Unlike
+  // shown(), not the ones that a scroll would bring in.
+  std::vector<Point> find(const std::string &text);
+  // Taps the first of them once it stands still (a list can still scroll);
+  // false when there is none.
+  bool tap(const std::string &text);
+  void drag(int x0, int y0, int x1, int y1);
+  // The clock on the wall. It stands still, also for the UI.
+  void set_time(time_t now);
   void turn(int steps);
   void picture(const char *name);
 
@@ -56,5 +78,23 @@ class UiTest : public Component {
   std::mutex lock_;
   std::vector<std::packaged_task<void()>> queue_;
 };
+
+// The component, for the tests.
+extern UiTest *t;
+
+// Each device has its own: the speakers at the start.
+void add_speakers(fake::Network &net);
+
+struct AddTest {
+  AddTest(const char *file, const Test &test);
+};
+
+// A test in dial/ or panel/: UI_TEST(name) { ... }. No list to add it to.
+#define UI_TEST(name) UI_TEST_QUARANTINED(name, "")
+// It fails because of a fault that is not fixed yet: only TEST=<name> runs it.
+#define UI_TEST_QUARANTINED(name, fault) \
+  void test_##name(); \
+  const esphome::ui_test::AddTest add_##name{__FILE__, {#name, test_##name, fault}}; \
+  void test_##name()
 
 }  // namespace esphome::ui_test
