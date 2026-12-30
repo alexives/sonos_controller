@@ -143,15 +143,16 @@ class Controller {
   void read_household_(const std::string &household, const std::string &ip);
   bool refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed = nullptr);
   void rebuild_layout_();  // lock held
-  void read_room_(const std::string &uuid, const std::string &ip, bool first);
+  bool read_room_(const std::string &uuid, const std::string &ip, bool first);  // false: no volume
   bool read_group_(const std::string &coordinator, const std::string &ip);
   void read_favorites_(const std::string &household, const std::string &ip);
   void read_alarms_(const std::string &household, const std::string &ip);
   // With `only_ip`: that speaker only, up to its first failure. Returns
   // false if a subscription failed.
   bool sync_subscriptions_(const std::string &only_ip = "");
-  // A speaker that restarted forgot its subscriptions: subscribe and read again.
-  void run_recoveries_();
+  // A speaker that restarted forgot its subscriptions: subscribe and read
+  // again. One room per call, so that commands run in between.
+  void run_recovery_();
   void handle_event_(const GenaEvent &ev);
   void handle_ssdp_(const SsdpNotify &n);
   void poll_unsubscribed_();

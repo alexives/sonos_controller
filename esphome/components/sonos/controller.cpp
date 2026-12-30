@@ -358,7 +358,7 @@ void Controller::step() {
                 this->room_subscribed_.erase(r.uuid);
       });
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
-  this->run_recoveries_();
+  this->run_recovery_();
 
   now = now_ms();
   if (this->gena_.failed_events() != this->failed_events_) {
@@ -580,7 +580,7 @@ void Controller::rebuild_layout_() {
   this->note_(Change::TOPOLOGY, "");
 }
 
-void Controller::read_room_(const std::string &uuid, const std::string &ip, bool first) {
+bool Controller::read_room_(const std::string &uuid, const std::string &ip, bool first) {
   int vol = -1;
   bool mute = false, fixed = false;
   std::string err;
@@ -604,6 +604,7 @@ void Controller::read_room_(const std::string &uuid, const std::string &ip, bool
     if (changed)
       this->note_(Change::ROOM_VOLUME, uuid);
   }
+  return vol_ok;
 }
 
 bool Controller::read_group_(const std::string &coord, const std::string &ip) {
@@ -841,45 +842,42 @@ bool Controller::sync_subscriptions_(const std::string &only_ip) {
   return failed == 0;
 }
 
-void Controller::run_recoveries_() {
+void Controller::run_recovery_() {
   static const int64_t RETRY_MS[] = {2000, 4000, 8000, 16000, 30000};
   static const size_t RETRIES = sizeof(RETRY_MS) / sizeof(RETRY_MS[0]);
-  std::vector<std::string> due;
-  for (const auto &kv : this->recover_)
-    if (now_ms() >= kv.second.due)
-      due.push_back(kv.first);
-  for (const auto &uuid : due) {
-    size_t attempt = this->recover_[uuid].attempt;
-    this->recover_.erase(uuid);
-    std::string ip = this->ip_of_(uuid);
-    std::string label;
-    bool online = false, coordinator = false;
-    {
-      std::lock_guard<std::mutex> g(this->lock_);
-      const RoomState *r = this->state_.room(uuid);
-      if (r != nullptr) {
-        label = r->label;
-        online = r->online;
-        coordinator = r->is_coordinator;
-      }
+  auto next = std::min_element(this->recover_.begin(), this->recover_.end(),
+                               [](const auto &x, const auto &y) { return x.second.due < y.second.due; });
+  if (next == this->recover_.end() || now_ms() < next->second.due)
+    return;
+  const std::string uuid = next->first;
+  const size_t attempt = next->second.attempt;
+  this->recover_.erase(next);
+  std::string ip = this->ip_of_(uuid);
+  std::string label;
+  bool online = false, coordinator = false;
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    const RoomState *r = this->state_.room(uuid);
+    if (r != nullptr) {
+      label = r->label;
+      online = r->online;
+      coordinator = r->is_coordinator;
     }
-    if (ip.empty() || !online)
-      continue;  // its return starts a new recovery
-    if (attempt == 0)
-      this->gena_.forget(ip);
-    // Subscribe first, so that no change falls between the read and the events.
-    bool ok = this->sync_subscriptions_(ip);
-    if (ok) {
-      this->read_room_(uuid, ip, false);
-      ok = !coordinator || this->read_group_(uuid, ip);
-    }
-    if (ok) {
-      this->log_(LogLevel::INFO, "%s: subscribed and read again", label.c_str());
-    } else if (attempt < RETRIES) {
-      this->recover_[uuid] = Recovery{attempt + 1, now_ms() + RETRY_MS[attempt]};
-    } else {
-      this->log_(LogLevel::WARN, "%s does not answer after its return; next try with the 60 s check", label.c_str());
-    }
+  }
+  if (ip.empty() || !online)
+    return;  // its return starts a new recovery
+  if (attempt == 0)
+    this->gena_.drop(ip);
+  // Subscribe first, so that no change falls between the read and the events.
+  // The first failure ends the try: each call can wait for seconds.
+  bool ok = this->sync_subscriptions_(ip) && this->read_room_(uuid, ip, false) &&
+            (!coordinator || this->read_group_(uuid, ip));
+  if (ok) {
+    this->log_(LogLevel::INFO, "%s: subscribed and read again", label.c_str());
+  } else if (attempt < RETRIES) {
+    this->recover_[uuid] = Recovery{attempt + 1, now_ms() + RETRY_MS[attempt]};
+  } else {
+    this->log_(LogLevel::WARN, "%s does not answer after its return; next try with the 60 s check", label.c_str());
   }
 }
 

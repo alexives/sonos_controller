@@ -69,7 +69,7 @@ struct Speaker {
   std::string fault_action;  // only this action; empty: every action
   bool refuse_subscribe = false, refuse_renew = false, mute_events = false;
 
-  std::vector<std::string> calls;  // actions and new subscriptions (SUBSCRIBE), in order
+  std::vector<std::string> calls;  // actions, SUBSCRIBE (new ones only) and UNSUBSCRIBE, in order
   int count(const std::string &action) const;
 
   bool hidden() const { return !this->pair_of.empty() || !this->satellite_of.empty(); }

@@ -667,6 +667,11 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
   auto sub = std::find_if(this->subs_.begin(), this->subs_.end(),
                           [&](const Sub &x) { return x.sid == sid && x.uuid == s.uuid; });
   if (rq.method == "UNSUBSCRIBE") {
+    s.calls.push_back("UNSUBSCRIBE");
+    if (s.fault == Fault::HANG && s.fault_action == "UNSUBSCRIBE") {
+      rp.fault = Fault::HANG;
+      return rp;
+    }
     if (sub == this->subs_.end())
       rp.status = 412;
     else
