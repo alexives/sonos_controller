@@ -1,5 +1,6 @@
 // The HTTP client and the event server with good, bad and broken messages.
 #include <chrono>
+#include <cstdio>
 #include <exception>
 #include <string>
 #include <thread>
@@ -165,13 +166,95 @@ void test_huge_length() {
   CHECK(!s.threw && s.handled == 0 && server.failed() == 1);
 }
 
+std::string chunk_of(const std::string &data) {
+  char size[20];
+  snprintf(size, sizeof(size), "%zx\r\n", data.size());
+  return size + data + "\r\n";
+}
+
+// The three ways to send a body: up to the limit is read, one byte more is
+// an error.
+void test_size_limit() {
+  const std::string ok = "HTTP/1.1 200 OK\r\n", chunked = ok + "Transfer-Encoding: chunked\r\n\r\n";
+  std::string text;
+  while (text.size() <= HTTP_MAX_BODY)
+    text += std::to_string(text.size()) + ",";
+  for (size_t size : {size_t(40000), HTTP_MAX_BODY, HTTP_MAX_BODY + 1}) {
+    const std::string body = text.substr(0, size);
+    std::string chunks;
+    for (size_t p = 0; p < size; p += 3000)
+      chunks += chunk_of(body.substr(p, 3000));
+    for (const std::string &reply : {ok + "Content-Length: " + std::to_string(size) + "\r\n\r\n" + body,
+                                     chunked + chunk_of(body) + "0\r\n\r\n", chunked + chunks + "0\r\n\r\n",
+                                     ok + "\r\n" + body}) {
+      Result r = get({reply});
+      CHECK(!r.threw);
+      if (size <= HTTP_MAX_BODY)
+        CHECK(r.ok && r.resp.body == body);
+      else
+        CHECK(!r.ok && r.error == "body too large");
+    }
+  }
+}
+
+void test_chunked_too_large() {
+  const std::string head = "NOTIFY / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+  HttpServer server;
+  CHECK(server.start(0));
+  uint32_t failed = 0;
+  // Too large at once, sums that overflow, and too large with the chunk before.
+  for (const char *chunks : {"40001\r\nabc", "ffffffffffffffff\r\nabc", "fffffffffffffffd\r\nabc", "fffffffd\r\nabc",
+                             "3\r\nabc\r\n3fffe\r\nabc"}) {
+    Sent s = send_to(server, head + chunks);
+    CHECK(!s.threw && s.handled == 0 && server.failed() == ++failed);
+  }
+  Sent s = send_to(server, head + std::string(3000, '1'));  // a size line with no end
+  CHECK(!s.threw && s.handled == 0 && server.failed() == ++failed);
+  CHECK(get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + std::string(3000, '1')}).error ==
+        "chunk size line too long");
+  s = send_to(server, head + "3\r\nabc\r\n0\r\n\r\n");  // the server still works
+  CHECK(s.handled == 1 && s.request.body == "abc" && server.failed() == failed);
+}
+
+// More bytes than the stated length: they are dropped, and the body does not
+// grow past the memory that was asked for (a string doubles when it grows).
+void test_extra_bytes() {
+  const std::string text(31000, 'x');
+  Result r = get({"HTTP/1.1 200 OK\r\nContent-Length: 30000\r\n\r\n" + text});
+  CHECK(r.ok && r.resp.body == text.substr(0, 30000) && r.resp.body.capacity() < 31000);
+  r = get({"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + text.substr(0, 800)});  // with the headers
+  CHECK(r.ok && r.resp.body == text.substr(0, 100) && r.resp.body.capacity() < 200);
+}
+
+// Each header takes far more memory than its text.
+void test_many_headers() {
+  auto message = [](int count) {
+    std::string s = "NOTIFY / HTTP/1.1\r\n";
+    for (int i = 0; i < count; i++)
+      s += "h" + std::to_string(i) + ":\r\n";
+    return s + "\r\n";
+  };
+  HttpServer server;
+  CHECK(server.start(0));
+  Sent s = send_to(server, message(64));
+  CHECK(s.handled == 1 && s.request.headers.size() == 64 && server.failed() == 0);
+  s = send_to(server, message(65));
+  CHECK(s.handled == 0 && server.failed() == 1);
+  s = send_to(server, message(1500));
+  CHECK(s.handled == 0 && server.failed() == 2);
+}
+
 const Test TESTS[] = {
     {"replies", test_replies},
     {"broken_replies", test_broken_replies},
     {"no_connection", test_no_connection},
     {"urls", test_urls},
     {"server", test_server},
-    {"huge_length", test_huge_length, "a huge Content-Length throws an exception"},
+    {"huge_length", test_huge_length},
+    {"size_limit", test_size_limit},
+    {"chunked_too_large", test_chunked_too_large},
+    {"extra_bytes", test_extra_bytes},
+    {"many_headers", test_many_headers},
 };
 
 }  // namespace

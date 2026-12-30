@@ -121,7 +121,9 @@ void Controller::set_room_hidden(const std::string &uuid, bool hidden) {
   std::lock_guard<std::mutex> g(this->lock_);
   if (hidden ? !this->hidden_.insert(uuid).second : this->hidden_.erase(uuid) == 0)
     return;
-  this->rebuild_layout_();
+  // Not rebuild_layout_(): this is not the worker, and that reads topology_.
+  this->apply_hidden_();
+  this->note_(Change::TOPOLOGY, "");
 }
 
 void Controller::set_default_room(const std::string &uuid) {
@@ -542,7 +544,6 @@ void Controller::rebuild_layout_() {
       rs.group_id = r.group_id;
       rs.coordinator = r.coordinator;
       rs.is_coordinator = r.is_coordinator();
-      rs.hidden = this->hidden_.count(r.uuid) != 0;
       rooms.push_back(std::move(rs));
     }
   }
@@ -560,9 +561,6 @@ void Controller::rebuild_layout_() {
       gs.household_id = hk.first;
       gs.members = gr.members;
       order_members(gs, rooms);
-      gs.hidden = true;
-      for (const auto &m : gs.members)
-        gs.hidden &= this->hidden_.count(m) != 0;
       groups.push_back(std::move(gs));
     }
   }
@@ -577,7 +575,18 @@ void Controller::rebuild_layout_() {
   }
   this->state_.rooms = std::move(rooms);
   this->state_.groups = std::move(groups);
+  this->apply_hidden_();
   this->note_(Change::TOPOLOGY, "");
+}
+
+void Controller::apply_hidden_() {
+  for (auto &r : this->state_.rooms)
+    r.hidden = this->hidden_.count(r.uuid) != 0;
+  for (auto &g : this->state_.groups) {
+    g.hidden = true;
+    for (const auto &m : g.members)
+      g.hidden &= this->hidden_.count(m) != 0;
+  }
 }
 
 bool Controller::read_room_(const std::string &uuid, const std::string &ip, bool first) {

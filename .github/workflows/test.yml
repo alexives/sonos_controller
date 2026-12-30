@@ -1,5 +1,6 @@
-# The tests that need no hardware: make -C tests check, as on a Mac. The
-# release workflow calls this too, so a failed test stops a release.
+# The tests that need no hardware: make -C tests check and make -C tests ui,
+# as on a Mac. The release workflow calls this too, so a failed test stops a
+# release.
 name: Test
 
 on:
@@ -24,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install clang and the coverage tools of the same version
         run: sudo apt-get update -q && sudo apt-get install -yq clang llvm
@@ -32,7 +33,18 @@ jobs:
       - name: Test
         run: make -C tests check
 
-      - uses: actions/upload-artifact@v4
+      - name: Dial UI test
+        run: make -C tests ui
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: dial-ui
+          path: tests/build/ui-amd64/out/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: coverage
