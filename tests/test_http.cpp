@@ -1,0 +1,171 @@
+// The HTTP client and the event server with good, bad and broken messages.
+#include <chrono>
+#include <exception>
+#include <string>
+#include <thread>
+
+#include <csignal>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include "check.h"
+#include "fake_sonos.h"
+#include "http.h"
+
+using namespace sonos_core;
+
+namespace {
+
+struct Result {
+  bool ok = false, threw = false;
+  HttpResponse resp;
+  std::string error, request;
+};
+
+// One request to a server that sends `parts`, with a short wait between
+// them, then closes; with `hang` it stays open and silent for a while.
+Result get(const std::vector<std::string> &parts, bool hang = false, const std::string &body = "") {
+  uint16_t port = 0;
+  int lfd = fake::listen_local(port);
+  Result r;
+  std::thread server([&] {
+    int fd = ::accept(lfd, nullptr, nullptr);
+    char buf[4096];
+    while (r.request.find("\r\n\r\n") == std::string::npos) {
+      ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0)
+        break;
+      r.request.append(buf, static_cast<size_t>(n));
+    }
+    for (const auto &p : parts) {
+      fake::send_text(fd, p);
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (hang)
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    ::close(fd);
+  });
+  try {
+    r.ok = http_request("127.0.0.1", port, body.empty() ? "GET" : "POST", "/x", {{"X-Test", "1"}}, body, r.resp, 250,
+                        &r.error);
+  } catch (const std::exception &) {
+    r.threw = true;
+  }
+  server.join();
+  ::close(lfd);
+  return r;
+}
+
+void test_replies() {
+  Result r = get({"HTTP/1.1 200 OK\r\nContent-Le", "ngth: 5\r\nX-A:  b \r\n\r\nhe", "llo and more"});
+  CHECK(r.ok && r.resp.status == 200 && r.resp.body == "hello" && r.resp.header("x-a") == "b");
+  CHECK(r.request.find("GET /x HTTP/1.1\r\nHOST: 127.0.0.1:") == 0);
+  CHECK(r.request.find("X-Test: 1\r\n") != std::string::npos);
+  r = get({"HTTP/1.1 500 Internal Server Error\r\n\r\nto the ", "close"}, false, "abc");
+  CHECK(r.ok && r.resp.status == 500 && r.resp.body == "to the close");
+  CHECK(r.request.find("Content-Length: 3\r\n") != std::string::npos);
+  r = get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4;x=y\r\nWi", "ki\r\nA\r\n0123456789\r\n0\r\n\r\n"});
+  CHECK(r.ok && r.resp.body == "Wiki0123456789");
+  r = get({"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"});
+  CHECK(r.ok && r.resp.body.empty());
+}
+
+void test_broken_replies() {
+  CHECK(get({}).error == "connection closed before headers");
+  CHECK(get({"HTTP/1.1 200 OK\r\n"}, true).error == "recv failed or timed out");
+  CHECK(get({"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort"}).error == "body cut short");
+  CHECK(get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\nshort"}).error == "chunked body cut short");
+  CHECK(get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2"}).error == "chunked body cut short");
+  CHECK(get({"HTTP/1.1 200 OK\r\nX: " + std::string(20000, 'a')}).error == "headers too large");
+  CHECK(get({"nonsense\r\n\r\n"}).error == "bad status line: nonsense");
+  Result r = get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n"});
+  CHECK(!r.ok && !r.threw);
+  r = get({"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\nabc"});
+  KNOWN_BUG(!r.threw, "a huge Content-Length in a reply stops the program");
+}
+
+void test_no_connection() {
+  HttpResponse resp;
+  std::string error;
+  CHECK(!http_request("kitchen.local", 1400, "GET", "/", {}, "", resp, 250, &error));
+  CHECK(error == "not an IPv4 address: kitchen.local");
+  uint16_t port = 0;
+  ::close(fake::listen_local(port));
+  CHECK(!http_request("127.0.0.1", port, "GET", "/", {}, "", resp, 250, &error));
+  CHECK(error.find("connect to 127.0.0.1:") == 0);
+  CHECK(!http_request("127.0.0.1", port, "GET", "/", {}, "", resp, 250));
+}
+
+void test_urls() {
+  std::string host, path;
+  uint16_t port = 0;
+  CHECK(parse_url("http://10.0.0.1:1400/xml/x.xml", host, port, path));
+  CHECK(host == "10.0.0.1" && port == 1400 && path == "/xml/x.xml");
+  CHECK(parse_url("http://10.0.0.1", host, port, path) && port == 80 && path == "/");
+  CHECK(!parse_url("https://10.0.0.1/", host, port, path) && !parse_url("http:///x", host, port, path));
+  CHECK(local_ip_for("127.0.0.1") == "127.0.0.1" && local_ip_for("x").empty());
+}
+
+// ---- The event server ----
+
+struct Sent {
+  std::string reply;
+  int handled = 0;
+  bool threw = false;
+  HttpRequest request;
+};
+
+Sent send_to(HttpServer &server, const std::string &data, int status = 200) {
+  Sent s;
+  int fd = fake::connect_local(server.port());
+  fake::send_text(fd, data);
+  ::shutdown(fd, SHUT_WR);
+  try {
+    s.handled = server.poll(1000, [&](const HttpRequest &r) {
+      s.request = r;
+      return status;
+    });
+  } catch (const std::exception &) {
+    s.threw = true;
+  }
+  if (!s.threw)
+    s.reply = fake::read_all(fd);
+  ::close(fd);
+  return s;
+}
+
+void test_server() {
+  HttpServer server;
+  CHECK(!server.running() && server.poll(0, nullptr) == 0);
+  CHECK(server.start(0) && server.running() && server.port() != 0);
+  CHECK(server.poll(1, nullptr) == 0);
+  Sent s = send_to(server, "NOTIFY /notify/7 HTTP/1.1\r\nSID: uuid:1\r\nContent-Length: 4\r\n\r\nbody");
+  CHECK(s.handled == 1 && s.request.method == "NOTIFY" && s.request.path == "/notify/7");
+  CHECK(s.request.headers["sid"] == "uuid:1" && s.request.body == "body" && s.request.peer_ip == "127.0.0.1");
+  CHECK(s.reply.find("HTTP/1.1 200 OK\r\n") == 0);
+  s = send_to(server, "NOTIFY / HTTP/1.1\r\n\r\n", 412);  // no length: no body
+  CHECK(s.handled == 1 && s.request.body.empty() && s.reply.find("HTTP/1.1 412 Error\r\n") == 0);
+  CHECK(server.failed() == 0);
+  s = send_to(server, "NOTIFY / HTTP/1.1\r\nContent-Length: 10\r\n\r\ncut");
+  CHECK(s.handled == 0 && server.failed() == 1);
+  s = send_to(server, "junk\r\n\r\n");
+  CHECK(s.handled == 1 && s.request.method.empty());
+  s = send_to(server, "NOTIFY / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\nabc");
+  KNOWN_BUG(!s.threw, "a huge Content-Length sent to the event port stops the program");
+  HttpServer other;
+  CHECK(!other.start(server.port()));  // taken
+  server.stop();
+  CHECK(!server.running() && server.port() == 0);
+}
+
+}  // namespace
+
+int main() {
+  signal(SIGPIPE, SIG_IGN);
+  test_replies();
+  test_broken_replies();
+  test_no_connection();
+  test_urls();
+  test_server();
+  return test_result();
+}
