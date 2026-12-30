@@ -335,6 +335,10 @@ void Controller::step() {
   if (!this->started_)
     this->start();
   int64_t now = now_ms();
+  // The worker does not run while this device has no network: nobody could be
+  // heard in that time.
+  if (this->last_step_ != 0 && now - this->last_step_ > 60000)
+    this->silence_from_ = now;
   if (!this->discovered_ || this->household_ip_.empty() ||
       now - this->last_discovery_ >= static_cast<int64_t>(this->cfg_.discovery_interval_ms)) {
     this->discover_();
@@ -344,6 +348,8 @@ void Controller::step() {
     this->discovered_ = !this->household_ip_.empty();
     if (!this->discovered_)
       this->last_discovery_ = now_ms() - this->cfg_.discovery_interval_ms + 10000;  // retry in 10 s
+    else if (this->cut_reads_ > 0 && this->cut_reads_ <= 3)
+      this->last_discovery_ = now_ms() - this->cfg_.discovery_interval_ms + 10000;  // the rest, from another speaker
   }
 
   this->run_commands_();
@@ -386,6 +392,7 @@ void Controller::step() {
     this->check_silence_();
     this->last_liveness_ = now_ms();
   }
+  this->last_step_ = now_ms();
 }
 
 void Controller::run_commands_() {
@@ -447,6 +454,7 @@ void Controller::discover_() {
 
   std::map<std::string, std::string> found;  // household -> ip
   for (const auto &p : players) {
+    const bool silent = this->silent_ips_.count(p.ip) != 0;
     this->seen_(p.ip);
     std::string hh = p.household;
     if (hh.empty() && !p.uuid.empty()) {
@@ -461,17 +469,20 @@ void Controller::discover_() {
     if (!p.uuid.empty())
       this->household_of_uuid_[p.uuid] = hh;
     auto prev = this->household_ip_.find(hh);
-    if (prev != this->household_ip_.end() && prev->second == p.ip)
-      found[hh] = p.ip;
-    else if (!found.count(hh))
+    // The same one as before, but one that did not answer only if there is no other.
+    auto have = found.find(hh);
+    if (have == found.end() || (!silent && this->silent_ips_.count(have->second)) ||
+        (!silent && prev != this->household_ip_.end() && prev->second == p.ip))
       found[hh] = p.ip;
   }
   this->household_ip_ = found;
+  bool all = true;
   for (const auto &kv : this->household_ip_)
-    this->read_household_(kv.first, kv.second);
+    all &= this->read_household_(kv.first, kv.second);
+  this->cut_reads_ = all ? 0 : this->cut_reads_ + 1;
 }
 
-void Controller::read_household_(const std::string &household, const std::string &ip) {
+bool Controller::read_household_(const std::string &household, const std::string &ip) {
   // After no answer, no more calls to that speaker: each can wait 4 s. The
   // groups on other speakers are still read.
   this->refresh_topology_(household, ip);
@@ -483,12 +494,13 @@ void Controller::read_household_(const std::string &household, const std::string
   const std::set<std::string> offline = this->offline_ips_();
   auto topo = this->topology_.find(household);
   if (topo == this->topology_.end())
-    return;
+    return !gone;
   for (const auto &g : topo->second.groups) {
     const Room *c = topo->second.room(g.coordinator);
     if (c != nullptr && !offline.count(c->ip) && !(gone && c->ip == ip))
       this->read_group_(c->uuid, c->ip);
   }
+  return !gone;
 }
 
 bool Controller::refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed) {
@@ -1224,16 +1236,16 @@ void Controller::probe_() {
   }
   if (uuid.empty())
     return;
-  if (offline.count(uuid))
-    this->last_offline_probe_ = now;
   this->read_room_(uuid, ip, false);
+  if (offline.count(uuid) && !this->answered_)
+    this->last_offline_probe_ = now;
 }
 
 void Controller::check_silence_() {
   const int64_t now = now_ms();
   std::lock_guard<std::mutex> g(this->lock_);
   for (auto &r : this->state_.rooms) {
-    if (r.online && now - this->last_seen_[r.uuid] >= static_cast<int64_t>(this->cfg_.offline_after_ms)) {
+    if (r.online && now - std::max(this->last_seen_[r.uuid], this->silence_from_) >= static_cast<int64_t>(this->cfg_.offline_after_ms)) {
       r.online = false;
       this->log_(LogLevel::INFO, "%s: no activity for %u s; offline", r.label.c_str(),
                  (unsigned) (this->cfg_.offline_after_ms / 1000));

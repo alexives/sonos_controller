@@ -704,6 +704,70 @@ void test_full_read_dead_household() {
   CHECK(r.group(D).source == Source::STREAM);  // the other speakers are read
 }
 
+// This device had no network for a while, and the worker did not run: the
+// rooms are asked before one of them can be offline.
+void test_gap_in_steps() {
+  Rig r;
+  r.boot();
+  r.advance(275000);
+  for (int i = 0; i < 8; i++)
+    r.step();
+  for (const auto &room : r.ctl.snapshot().rooms)
+    CHECK(room.online);
+  CHECK(!r.logged("offline"));
+  // One that is gone is still found.
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+}
+
+// An access point starts again: the rooms on it return together, without the
+// wait that is for rooms that are still gone.
+void test_many_return() {
+  Rig r;
+  r.boot();
+  const std::vector<std::string> gone = {B, D, L, O};
+  for (const auto &u : gone)
+    r.net.with(u, [](fake::Speaker &s) { s.dead = true; });
+  auto count = [&](const State &s) {
+    return std::count_if(gone.begin(), gone.end(), [&](const std::string &u) { return s.room(u)->online; });
+  };
+  CHECK(r.wait(80, [&](const State &s) { return count(s) == 0; }) > 0);
+  for (const auto &u : gone)
+    r.net.with(u, [](fake::Speaker &s) { s.dead = false; });
+  int t = r.wait(150, [&](const State &s) { return count(s) == 4; });
+  printf("  all online after %d s\n", t);
+  CHECK(t > 0 && t <= 80);
+}
+
+// One timeout at the start: what was not read is read soon, not in 5 minutes.
+void test_cut_read_again() {
+  Rig r;
+  r.net.with(B, [](fake::Speaker &s) {  // the household is read from it
+    s.fault = fake::Fault::HANG;
+    s.fault_action = "ListAlarms";
+  });
+  r.step();
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.ctl.snapshot().favorites_for(K).empty());
+  r.net.with(B, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  CHECK(r.wait(20, [](const State &s) { return s.favorites_for(K).size() == 6; }) > 0);
+}
+
+// A speaker that never answers does not start a full read every 10 s.
+void test_cut_read_limit() {
+  Rig r;
+  r.ctl.set_discover_for_test([] { return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}}; });
+  r.boot();
+  r.net.with(B, [](fake::Speaker &s) { s.dead = true; });
+  auto reads = [&] {
+    return std::count_if(r.log.begin(), r.log.end(), [](const std::string &l) { return l.find("Discovery:") == 0; });
+  };
+  auto before = reads();
+  r.advance(300000);
+  r.step();
+  r.wait(200, [](const State &) { return false; }, 10);
+  CHECK(reads() - before == 4);  // the first, and 3 more
+}
+
 // Back with other state, and with no byebye, alive or topology event.
 void test_return_after_silence() {
   Rig r;
@@ -1159,6 +1223,10 @@ const Test TESTS[] = {
     {"dead_subscriptions", test_dead_subscriptions},
     {"dead_leaves_group", test_dead_leaves_group},
     {"full_read_dead_household", test_full_read_dead_household},
+    {"gap_in_steps", test_gap_in_steps},
+    {"many_return", test_many_return},
+    {"cut_read_again", test_cut_read_again},
+    {"cut_read_limit", test_cut_read_limit},
     {"return_after_silence", test_return_after_silence},
     {"quiet_requests", test_quiet_requests},
     {"byebye", test_byebye},

@@ -39,7 +39,7 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
 enum class HttpOutcome : uint8_t {
   ANSWER,     // a reply, also an HTTP error or a body that is cut short
   NO_ANSWER,  // no connection, or no reply in time
-  NOT_SENT,   // a fault on this side, such as no network: says nothing about the host
+  NOT_SENT,   // a fault on this side, such as no network or no RAM: says nothing about the host
 };
 // Gets the outcome of every http_request() that its thread makes. nullptr:
 // none. The call comes before http_request() returns.
@@ -51,6 +51,8 @@ class HttpObserver {
   ~HttpObserver() = default;
 };
 void set_http_observer(HttpObserver *observer);
+// Whether a socket error means NOT_SENT. Public for the tests.
+bool http_own_fault(int err);
 
 #ifndef ESP_PLATFORM
 // Tests send requests for a speaker's address to a local port. The function

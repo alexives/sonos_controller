@@ -269,16 +269,6 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
 
 thread_local HttpObserver *t_observer = nullptr;
 
-// No route: this device has no network. lwIP gives EHOSTUNREACH for that, and
-// a timeout for a host that is gone. Other systems give EHOSTUNREACH for both.
-bool no_network(int err) {
-#ifdef ESP_PLATFORM
-  if (err == EHOSTUNREACH)
-    return true;
-#endif
-  return err == ENETUNREACH || err == ENETDOWN;
-}
-
 #ifndef ESP_PLATFORM
 HttpRoute &route_for_test() {
   static HttpRoute route;
@@ -293,6 +283,17 @@ void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(rou
 #endif
 
 void set_http_observer(HttpObserver *observer) { t_observer = observer; }
+
+// No route: this device has no network. lwIP gives EHOSTUNREACH for that, and
+// a timeout for a host that is gone. Other systems give EHOSTUNREACH for both.
+// No memory: lwIP could not queue the packet.
+bool http_own_fault(int err) {
+#ifdef ESP_PLATFORM
+  if (err == EHOSTUNREACH)
+    return true;
+#endif
+  return err == ENETUNREACH || err == ENETDOWN || err == ENOMEM || err == ENOBUFS;
+}
 
 namespace {
 
@@ -323,7 +324,7 @@ bool send_request(const std::string &host, uint16_t port, const std::string &met
   }
   errno = 0;
   if (!connect_timeout(fd, addr, timeout_ms)) {
-    if (!no_network(errno))
+    if (!http_own_fault(errno))
       outcome = HttpOutcome::NO_ANSWER;
     ::close(fd);
     set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");
@@ -341,7 +342,10 @@ bool send_request(const std::string &host, uint16_t port, const std::string &met
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   req += "\r\n";
   req += body;
+  errno = 0;
   if (!send_all(fd, req)) {
+    if (http_own_fault(errno))
+      outcome = HttpOutcome::NOT_SENT;
     ::close(fd);
     set_error(error, "send failed");
     return false;

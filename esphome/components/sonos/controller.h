@@ -57,8 +57,8 @@ struct ControllerConfig {
   // An offline room is asked this often. A speaker that starts says so (SSDP,
   // topology), so this is for messages that got lost.
   uint32_t offline_probe_ms = 60000;
-  // The time between two offline rooms. Each one that is still gone holds the
-  // worker for 4 s, so this keeps it under 20% of the time.
+  // The wait after an offline room that is still gone. Each one holds the
+  // worker for 4 s, so this keeps it to 20% of the time.
   uint32_t offline_gap_ms = 20000;
   bool listen_ssdp = true;           // ssdp:byebye marks a room offline at once
 };
@@ -149,7 +149,8 @@ class Controller : private HttpObserver {
   void run_commands_();
 
   void discover_();
-  void read_household_(const std::string &household, const std::string &ip);
+  // Returns false when the speaker did not answer, so that some was not read.
+  bool read_household_(const std::string &household, const std::string &ip);
   bool refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed = nullptr);
   void rebuild_layout_();  // worker only, lock held
   void apply_hidden_();    // hidden_ to the rooms and groups of state_; lock held
@@ -226,6 +227,9 @@ class Controller : private HttpObserver {
   int64_t last_poll_ = 0;
   int64_t last_resubscribe_ = 0;
   int64_t last_liveness_ = 0;
+  int64_t last_step_ = 0;     // its end; 0: none yet
+  int64_t silence_from_ = 0;  // offline_after_ms counts from here at the earliest
+  int cut_reads_ = 0;         // full reads in a row that a silent speaker cut short
   bool started_ = false;
   bool discovered_ = false;
 };

@@ -5,6 +5,7 @@
 #include <string>
 #include <thread>
 
+#include <cerrno>
 #include <csignal>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -121,6 +122,9 @@ void test_outcomes() {
   CHECK(last.outcome == HttpOutcome::ANSWER);
   http_request("kitchen.local", 1400, "GET", "/", {}, "", resp, 250);
   CHECK(last.outcome == HttpOutcome::NOT_SENT && last.count == 6);
+  // A socket cannot run out of memory here, so only the list of codes is tested.
+  CHECK(http_own_fault(ENOMEM) && http_own_fault(ENOBUFS) && http_own_fault(ENETUNREACH));
+  CHECK(!http_own_fault(0) && !http_own_fault(ECONNREFUSED) && !http_own_fault(ETIMEDOUT) && !http_own_fault(EAGAIN));
   set_http_observer(nullptr);
   get({});
   CHECK(last.count == 6);
