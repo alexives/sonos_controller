@@ -52,8 +52,9 @@ void SonosComponent::set_fake_network(const std::string &host) {
   this->config_.listen_ssdp = false;
   // 10.0.<household>.<player> is port 20000 + 100 * (household - 1) + player.
   core::set_http_route_for_test([host](std::string &to, uint16_t &port) {
-    if (to == host)
-      return port == CONTROL_PORT;
+    // Only that port: the computer can have the address of a fake speaker.
+    if (to == host && port == CONTROL_PORT)
+      return true;
     unsigned house = 0, player = 0;
     if (sscanf(to.c_str(), "10.0.%u.%u", &house, &player) != 2 || house < 1 || house > 9 || player < 1 || player > 99)
       return false;

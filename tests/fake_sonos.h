@@ -100,7 +100,7 @@ struct Options {
 
 struct Stats {
   size_t requests = 0;
-  size_t events = 0, lost = 0;       // sent, and those of them with no 200 reply
+  size_t events = 0, lost = 0;       // sent, and those of them with no reply
   size_t retried = 0;                // connections tried again (retry_reset)
   size_t resent = 0;                 // events sent a second time (resend_after_ms)
   size_t largest_event = 0;          // body, bytes

@@ -11,14 +11,20 @@
 //   /each     a new song on each player, one after the other (0.5 s apart)
 //   /all      a new song on every player at the same time
 //   /rename   a new name for the first room: a new room list
+//
+// This program forgets the subscriptions when it stops. A device that runs
+// finds that out at its next full read (5 minutes), so restart it too.
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <thread>
 
 #include "fake_sonos.h"
@@ -45,23 +51,25 @@ int main(int argc, char **argv) {
     net.with(uuids[i], [&](fake::Speaker &s) {
       s.port = static_cast<uint16_t>(20000 + 100 * house + player);
       list += s.ip + " " + s.uuid + "\n";
+      s.boot_seq = static_cast<int>(::time(nullptr));  // new in each run: the speakers restarted
     });
   }
-  net.start();
-
   uint16_t port = 20000;
   const int control = fake::listen_on(argv[1], port);
   if (control < 0) {
     fprintf(stderr, "cannot listen on %s:20000\n", argv[1]);
     return 1;
   }
+  net.start();
   printf("%d x %d players on %s, commands on port 20000\n", households, players, argv[1]);
-  size_t song = 0;
-  int names = 0;
-  while (true) {
-    const int fd = ::accept(control, nullptr, nullptr);
-    if (fd < 0)
-      continue;
+  std::atomic<size_t> song{0};
+  std::atomic<int> names{0};
+  // One command. Each has its own thread: the device must get its players while /each runs.
+  auto serve = [&](int fd) {
+    timeval tv{};
+    tv.tv_sec = 5;  // a device can lose its power before it sends anything
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     char buf[2048];
     const ssize_t n = ::recv(fd, buf, sizeof(buf) - 1, 0);
     const std::string rq(buf, n > 0 ? static_cast<size_t>(n) : 0);
@@ -81,9 +89,9 @@ int main(int argc, char **argv) {
                households * (3 * players + 3), net.idle() ? "idle" : "events wait");
       body = out;
     } else if (path == "GET /each" || path == "GET /all") {
-      song ^= 1;
+      const size_t next = song ^= 1;
       for (const auto &u : uuids) {
-        net.play_track(u, song);
+        net.play_track(u, next);
         if (path == "GET /each")
           std::this_thread::sleep_for(std::chrono::milliseconds(500));
       }
@@ -95,5 +103,10 @@ int main(int argc, char **argv) {
     fake::send_text(fd, "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) +
                             "\r\nConnection: close\r\n\r\n" + body);
     ::close(fd);
+  };
+  while (true) {
+    const int fd = ::accept(control, nullptr, nullptr);
+    if (fd >= 0)
+      std::thread(serve, fd).detach();
   }
 }

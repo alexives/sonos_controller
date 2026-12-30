@@ -91,8 +91,13 @@ struct Scale {
     }
     return -1;
   }
+  // Until every event is out; the time that took. Too long is a failure.
   int64_t settle() {
-    return this->until([this](const State &) { return this->net.idle(); });
+    const int64_t ms = this->until([this](const State &) { return this->net.idle(); });
+    if (ms < 0)
+      printf("events still wait after a minute: the times and counts here are wrong\n");
+    CHECK(ms >= 0);
+    return ms;
   }
   // Prints what happened since the last report.
   fake::Stats report(const char *what, int64_t ms) {

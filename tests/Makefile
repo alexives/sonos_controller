@@ -65,8 +65,10 @@ coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
 build/asan/fake_speakers: build/asan/fake_speakers.o build/asan/fake_sonos.o
 	$(CXX) $(FLAGS_asan) -pthread -o $@ $^
 
+fake: FAKE_HOST = $(or $(HOST),$(shell ipconfig getifaddr en0 2>/dev/null))
 fake: build/asan/fake_speakers
-	./build/asan/fake_speakers $(or $(HOST),$(shell ipconfig getifaddr en0)) $(PLAYERS) $(DELAY) $(HOUSEHOLDS)
+	@test -n "$(FAKE_HOST)" || { echo "no address on en0: give HOST=<address of this computer>"; exit 1; }
+	./build/asan/fake_speakers "$(FAKE_HOST)" $(PLAYERS) $(DELAY) $(HOUSEHOLDS)
 
 scale: build/asan/test_scale
 	./build/asan/test_scale $(SCALE)

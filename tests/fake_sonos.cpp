@@ -99,12 +99,12 @@ int listen_on(const std::string &host, uint16_t &port) {
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_port = htons(port);
-  inet_pton(AF_INET, host.c_str(), &a.sin_addr);
+  const bool valid = inet_pton(AF_INET, host.c_str(), &a.sin_addr) == 1;  // else it would be every address
   socklen_t len = sizeof(a);
   int yes = 1;
   if (port != 0)
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-  if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 || ::listen(fd, 16) != 0 ||
+  if (fd < 0 || !valid || ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 || ::listen(fd, 16) != 0 ||
       ::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len) != 0)
     return -1;
   port = ntohs(a.sin_port);
@@ -643,7 +643,8 @@ void Network::send_loop_(const std::string &uuid) {
     this->stats_.longest_event_ms = std::max(this->stats_.longest_event_ms, took);
     this->stats_.retried += retried - resent;
     this->stats_.resent += resent;
-    this->stats_.lost += reply.find(" 200 ") == std::string::npos;
+    // 412: a device that restarted does not know this subscription.
+    this->stats_.lost += reply.find(" 200 ") == std::string::npos && reply.find(" 412 ") == std::string::npos;
     if (reply.find(" 412 ") != std::string::npos)
       this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(),
                                        [&](const Sub &s) { return s.sid == n.sid; }),
