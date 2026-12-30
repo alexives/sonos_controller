@@ -1,0 +1,64 @@
+# Compiles every firmware, each on its own runner. No secrets: WiFi and the
+# rest are set on the device.
+name: Firmware
+
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["docs/**"]
+  pull_request:
+    paths-ignore: ["docs/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ESPHOME_VERSION: "2026.12.1"  # as in mise.toml and release.yml
+  CCACHE_DIR: /home/runner/.cache/ccache-esphome
+  CCACHE_MAXSIZE: 500M
+
+jobs:
+  compile:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [release, sonos-panel, sonos-dial]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # ESPHome uses ccache when it finds it.
+      - name: Install ESPHome and ccache
+        run: |
+          pip install "esphome==$ESPHOME_VERSION"
+          sudo apt-get update -q && sudo apt-get install -yq ccache
+
+      - name: Cache the ESPHome tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/esphome
+          key: esphome-tools-${{ env.ESPHOME_VERSION }}-${{ runner.os }}
+
+      - name: Cache the compiled files
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ matrix.config }}-${{ env.ESPHOME_VERSION }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.config }}-${{ env.ESPHOME_VERSION }}-
+
+      - name: Compile
+        working-directory: esphome
+        run: esphome compile ${{ matrix.config }}.yaml
+
+      - name: Cache use
+        run: ccache -s && du -sh ~/.cache/esphome "$CCACHE_DIR"

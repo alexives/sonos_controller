@@ -1,6 +1,7 @@
 #include "fake_sonos.h"
 
 #include <arpa/inet.h>
+#include <cctype>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
