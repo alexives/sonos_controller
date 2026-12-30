@@ -27,6 +27,7 @@ struct Track {
 
 struct Favorite {
   std::string id, title, uri, type = "instantPlay", res_md = "", description = "Radio";
+  std::string art = "/getaa";  // empty: the favorite has no picture
 };
 
 struct Alarm {
@@ -99,6 +100,7 @@ class Network {
   void start_alarm(const std::string &coordinator, const std::string &id);
   void end_alarm(const std::string &coordinator);
   void play_track(const std::string &coordinator, size_t index);  // as if the song changed
+  void set_volume(const std::string &uuid, int volume);  // as the buttons on the speaker
   void rename(const std::string &uuid, const std::string &name);
   // It forgets its subscriptions and counts up BootSeq. No event goes out;
   // send_topology() tells the others.

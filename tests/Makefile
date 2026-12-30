@@ -4,7 +4,12 @@
 #   make -C tests tsan        with data race checks
 #   make -C tests coverage    a table, and build/coverage/index.html
 #   make -C tests floor       raises the coverage floor to what is measured
-#   make -C tests ui          the real Dial UI in Docker (tests/ui), not in check
+#   make -C tests ui          the real Dial and Panel UI in Docker (tests/ui), not in
+#                             check; ui-dial and ui-panel run one of them
+#   make -C tests coverage-all  runs coverage and ui, then gives all three
+#                             numbers: Core, Screen and Combined (needs Docker)
+#   make -C tests report      the same numbers from the last coverage and ui
+#   make -C tests floor-all   raises the floor of all three
 #   make -C tests lint        the GitHub workflows (arbitre, from mise), not in check
 # TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
 # quarantined ones too.
@@ -65,13 +70,32 @@ UI_DIR := build/ui-$(UI_ARCH)
 # With the user's own ID, so that make clean can delete the build on Linux.
 UI_DOCKER = docker run --rm --platform linux/$(UI_ARCH) --user "$(shell id -u):$(shell id -g)" -e HOME=/tmp -v "$(abspath ..)":/repo:ro -v "$(abspath $(UI_DIR))":/cache
 
+DEVICES := dial panel
+
+# One after the other, also with -j: both builds write to the same cache.
 ui:
+	@for d in $(DEVICES); do $(MAKE) --no-print-directory ui-$$d || exit 1; done
+
+$(addprefix ui-,$(DEVICES)): ui-%:
 	@mkdir -p $(UI_DIR)
+	@echo "$*:"
 	@$(UI_DOCKER) -e ESPHOME_DATA_DIR=/cache/data -e PYTHONDONTWRITEBYTECODE=1 $(ESPHOME) \
-	  compile /repo/tests/ui/dial-ui-test.yaml > $(UI_DIR)/build.txt 2>&1 || { tail -60 $(UI_DIR)/build.txt; exit 1; }
-	@$(UI_DOCKER) --network none -e TEST -e ESPHOME_PREFDIR=/tmp -e ESPHOME_SNAPSHOT_DIR=/cache/out \
-	  --entrypoint python3 $(ESPHOME) /repo/tests/ui/run.py \
-	  /cache/data/build/dial-ui-test/.pioenvs/dial-ui-test/program /cache/out
+	  compile /repo/tests/ui/$*-ui-test.yaml > $(UI_DIR)/build-$*.txt 2>&1 || { tail -60 $(UI_DIR)/build-$*.txt; exit 1; }
+	@$(UI_DOCKER) --network none -e TEST -e ESPHOME_SNAPSHOT_DIR=/cache/out/$* \
+	  --entrypoint python3 $(ESPHOME) /repo/tests/ui/run.py $* \
+	  /cache/data/build/$*-ui-test/.pioenvs/$*-ui-test/program /cache/out/$*
+
+# In this order also with -j: the report reads what the other two write.
+coverage-all:
+	@$(MAKE) --no-print-directory coverage
+	@$(MAKE) --no-print-directory ui
+	@$(MAKE) --no-print-directory report
+
+report:
+	@python3 report.py $(foreach d,$(DEVICES),$(UI_DIR)/out/$(d)/coverage.json) $(REPORT_ARGS)
+
+floor-all:
+	@$(MAKE) --no-print-directory coverage-all REPORT_ARGS=--raise
 
 lint:
 	cd .. && mise exec arbitre -- arbitre --profile correctness
@@ -79,4 +103,4 @@ lint:
 clean:
 	rm -rf build
 
-.PHONY: check asan tsan coverage floor ui lint clean
+.PHONY: check asan tsan coverage floor ui $(addprefix ui-,$(DEVICES)) coverage-all report floor-all lint clean

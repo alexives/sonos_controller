@@ -35,6 +35,17 @@ def main():
     report = json.loads(tool("llvm-cov", "export", "-summary-only", f"-instr-profile={data}", *objects, core))
     tool("llvm-cov", "show", "-format=html", f"-output-dir={OUT}", f"-instr-profile={data}", *objects, core)
 
+    # Each line, for report.py.
+    lines, name = {}, None
+    for row in tool("llvm-cov", "export", "-format=lcov", f"-instr-profile={data}", *objects, core).splitlines():
+        kind, _, value = row.partition(":")
+        if kind == "SF":
+            name = f"sonos/{pathlib.Path(value).name}"
+        elif kind == "DA":
+            number, count = value.split(",")[:2]
+            lines.setdefault(name, {})[number] = int(count)
+    (OUT / "lines.json").write_text(json.dumps(lines))
+
     floor = json.loads(FLOOR.read_text()) if FLOOR.exists() else {}
     measured = {pathlib.Path(f["filename"]).name: f["summary"]["lines"] for f in report["data"][0]["files"]}
     measured["TOTAL"] = report["data"][0]["totals"]["lines"]
@@ -48,11 +59,7 @@ def main():
             low.append(name)
     missing = sorted(set(floor) - set(measured))
 
-    print("\nnot measured (needs ESPHome or the chip):")
-    for d in sorted(COMPONENTS.iterdir()):
-        files = [f for f in sorted(d.glob("*.cpp")) if f.name not in measured]
-        if files:
-            print(f"  {d.name}: {sum(len(f.read_text().splitlines()) for f in files)} lines")
+    print("\nthe core tests only; make -C tests coverage-all adds the UI tests and every other file")
     print(f"\nreport: {OUT / 'index.html'}")
 
     if raise_floor:

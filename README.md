@@ -33,7 +33,7 @@ make -C tests check
 
 This runs against fake speakers, so it won't start blasting music in your kitchen.
 
-If you change how we talk to the speakers, I'd like a test for it. If you're fixing a bug, write the test that fails first. We're at about 80% coverage on that code and CI will complain if it drops. The Dial's home screen has a few tests (`make -C tests ui`, needs Docker). The other screens don't have any yet, so for those just try it on a real one and tell me what you did.
+If you change how we talk to the speakers, I'd like a test for it. If you're fixing a bug, write the test that fails first. We're at about 80% coverage on that code and CI will complain if it drops. `make -C tests coverage-all` (needs Docker) shows the coverage of everything, screens too. The Panel's main screens and the Dial's home screen have tests too (`make -C tests ui`, needs Docker), and a new one is just a file in `tests/ui/panel` or `tests/ui/dial`. The other screens don't have any yet, so for those just try it on a real one and tell me what you did.
 
 ## Contributing
 

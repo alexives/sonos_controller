@@ -1,0 +1,41 @@
+# What the Dial and the Panel tests share: the host platform, the real Sonos
+# controller, and the fake speakers. components/ has test versions of what
+# needs the chip, chip/ those of its headers.
+esphome:
+  includes: [../check.h, ../fake_sonos.h, ../fake_sonos.cpp]
+
+host:
+
+logger:
+  level: DEBUG
+
+external_components:
+  - source: {type: local, path: ../../esphome/components}
+    components: [sonos, sonos_dial_ui, sonos_ui]
+  - source: {type: local, path: components}
+
+wifi:
+
+time:
+  - platform: host
+    id: sntp_time
+
+sonos:
+  id: sonos_ctl
+
+output:
+  - platform: template
+    id: backlight_pwm
+    type: float
+    write_action: []
+
+light:
+  - platform: monochromatic
+    id: backlight
+    output: backlight_pwm
+
+touchscreen:
+  - platform: test_touch
+    id: main_touch
+    display: main_display
+    update_interval: 10ms

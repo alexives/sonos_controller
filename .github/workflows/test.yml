@@ -1,5 +1,5 @@
-# The tests that need no hardware: make -C tests check and make -C tests ui,
-# as on a Mac. The release workflow calls this too, so a failed test stops a
+# The tests that need no hardware: make -C tests check, ui and report, as
+# on a Mac. The release workflow calls this too, so a failed test stops a
 # release.
 name: Test
 
@@ -31,13 +31,17 @@ jobs:
       - name: Test
         run: make -C tests check
 
-      - name: Dial UI test
+      - name: Dial and Panel UI tests
         run: make -C tests ui
 
+      - name: Coverage of everything
+        run: make -C tests report
+
+      # Also when the time limit stops the job.
       - uses: actions/upload-artifact@v7
-        if: failure()
+        if: always()
         with:
-          name: dial-ui
+          name: ui
           path: tests/build/ui-amd64/out/
           if-no-files-found: ignore
           retention-days: 7

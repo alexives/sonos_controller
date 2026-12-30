@@ -3,7 +3,7 @@
 # Font keys: f<size><m|s> = Fredoka 500/600, n<size> = digits, i<size> = MDI
 # icons (the list is in sonos_dial_ui.cpp).
 # The fonts have fixed versions: a new one would change the pixels that the UI
-# test compares (tests/ui/home.png).
+# test compares (tests/ui/dial/home.png).
 
 substitutions:
   text_glyphs: "°·…–—’‘“”•×"

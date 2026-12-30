@@ -1,10 +1,15 @@
-// Test version: the part of ESPHome's wifi that sonos_dial_ui.cpp uses.
+// Test version: the part of ESPHome's wifi that sonos_dial_ui.cpp and
+// sonos_ui.cpp use.
 // USE_WIFI stays undefined, so network::is_connected() is true on the host.
 #pragma once
 
+#include <cstddef>
+#include <cstring>
 #include <string>
 
 namespace esphome::wifi {
+
+constexpr size_t SSID_BUFFER_SIZE = 33;
 
 struct Text {
   std::string s;
@@ -19,6 +24,9 @@ struct WiFiAP {
 class WiFiComponent {
  public:
   bool is_ap_active() const { return false; }
+  bool is_connected() const { return true; }
+  const char *wifi_ssid_to(char *buf) const { return strcpy(buf, "Test WiFi"); }
+  int wifi_rssi() const { return -50; }
   WiFiAP get_ap() const { return {}; }
 };
 
