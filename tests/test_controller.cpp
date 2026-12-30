@@ -126,6 +126,16 @@ struct Rig {
     changes.clear();
   }
   void advance(int64_t ms) { g_now += ms; }
+  // A byebye, then an alive.
+  void leave_and_return(const std::string &uuid, const std::string &ip) {
+    SsdpNotify n;
+    n.uuid = uuid;
+    n.ip = ip;
+    n.alive = false;
+    ControllerTest::ssdp(ctl, n);
+    n.alive = true;
+    ControllerTest::ssdp(ctl, n);
+  }
 
   bool changed(Change kind, const std::string &id) const {
     return std::any_of(changes.begin(), changes.end(),
@@ -554,6 +564,183 @@ void test_events_after_restart() {
   CHECK(waited <= 60);  // without waiting for the full read every 5 minutes
 }
 
+// The restart shows only as a new BootSeq in the topology.
+void test_restart_without_byebye() {
+  Rig r;
+  r.boot();
+  r.net.reboot(D);
+  r.net.with(D, [](fake::Speaker &s) {
+    s.uri = RADIO;
+    s.state = "PLAYING";
+  });
+  r.net.send_topology(H1);
+  r.settle();
+  CHECK(r.room(D).online && r.group(D).play_state == PlayState::PLAYING);
+  CHECK(r.count(D, "SUBSCRIBE") == 6);  // 3 at the start, 3 after the restart
+  // Its events arrive again.
+  r.net.with(D, [](fake::Speaker &s) {
+    s.queue = {{"New", "Ann", "LP", "x-sonos-http:9"}};
+    s.uri = "x-rincon-queue:" + D + "#0";
+  });
+  r.net.play_track(D, 0);
+  r.settle();
+  CHECK(r.group(D).title == "New");
+  // The same BootSeq again: nothing to do.
+  r.net.send_topology(H1);
+  r.settle();
+  CHECK(r.count(D, "SUBSCRIBE") == 6);
+}
+
+// A speaker can say alive before it takes subscriptions.
+void test_restart_retries() {
+  Rig r;
+  r.boot();
+  SsdpNotify n;
+  n.uuid = D;
+  n.ip = "10.0.0.3";
+  n.alive = false;
+  ControllerTest::ssdp(r.ctl, n);
+  r.net.reboot(D);
+  r.net.with(D, [](fake::Speaker &s) { s.refuse_subscribe = true; });
+  n.alive = true;
+  ControllerTest::ssdp(r.ctl, n);
+  r.step();
+  CHECK(r.count(D, "SUBSCRIBE") == 4);  // stops at the first failure
+  r.advance(1900);
+  r.step();
+  CHECK(r.count(D, "SUBSCRIBE") == 4);
+  r.advance(100);
+  r.step();
+  CHECK(r.count(D, "SUBSCRIBE") == 5);
+  CHECK(!r.group(D).subscribed);  // polled until then
+  r.net.with(D, [](fake::Speaker &s) { s.refuse_subscribe = false; });
+  r.advance(4000);
+  r.step();
+  CHECK(r.count(D, "SUBSCRIBE") == 8 && r.group(D).subscribed);
+}
+
+// After the last try the 60 s check goes on.
+void test_restart_gives_up() {
+  Rig r;
+  r.boot();
+  SsdpNotify n;
+  n.uuid = D;
+  n.ip = "10.0.0.3";
+  n.alive = false;
+  ControllerTest::ssdp(r.ctl, n);
+  r.net.with(D, [](fake::Speaker &s) { s.refuse_subscribe = true; });
+  n.alive = true;
+  ControllerTest::ssdp(r.ctl, n);
+  r.step();
+  for (int ms : {2000, 4000, 8000, 16000, 30000}) {
+    CHECK(!r.logged("does not answer after its return"));
+    r.advance(ms);
+    r.step();
+  }
+  CHECK(r.logged("does not answer after its return"));
+  r.net.with(D, [](fake::Speaker &s) { s.refuse_subscribe = false; });
+  r.advance(60000);
+  r.step();
+  CHECK(r.group(D).subscribed);
+}
+
+// A speaker that left and came back without a restart still knows the old
+// subscriptions: they must not stay, or each event comes twice.
+void test_return_without_restart() {
+  Rig r;
+  r.boot();
+  size_t before = r.net.subscriptions();
+  r.leave_and_return(D, "10.0.0.3");
+  r.step();
+  CHECK(r.count(D, "SUBSCRIBE") == 6 && r.count(D, "UNSUBSCRIBE") == 3);
+  CHECK(r.net.subscriptions() == before && r.ctl.subscription_count() == before);
+}
+
+// Only one UNSUBSCRIBE waits for a speaker that does not answer.
+void test_return_hanging() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.fault = fake::Fault::HANG;
+    s.fault_action = "UNSUBSCRIBE";
+  });
+  r.leave_and_return(D, "10.0.0.3");
+  r.step();
+  CHECK(r.count(D, "UNSUBSCRIBE") == 1 && !r.group(D).subscribed);
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  r.advance(2000);
+  r.step();
+  CHECK(r.group(D).subscribed);
+}
+
+// Bath takes subscriptions but gives no volume yet, and is no coordinator.
+void test_return_volume_retry() {
+  Rig r;
+  r.boot();
+  r.net.with(B, [](fake::Speaker &s) {
+    s.mute_events = true;  // the first event would bring the volume
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetVolume";
+  });
+  r.leave_and_return(B, "10.0.0.2");
+  r.step();
+  CHECK(!r.room(B).volume_available);
+  r.net.with(B, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  r.advance(2000);
+  r.step();
+  CHECK(r.room(B).volume_available && r.room(B).volume == 40);
+}
+
+// GetVolume keeps failing, but the first event brings the volume: a retry
+// must not take it away, and goes on to the group.
+void test_return_volume_by_event() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.volume = 40;
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetVolume";
+  });
+  int reads = r.count(D, "GetTransportInfo");
+  r.leave_and_return(D, "10.0.0.3");
+  r.step();
+  CHECK(r.count(D, "GetTransportInfo") == reads);
+  r.settle();
+  CHECK(r.room(D).volume_available && r.room(D).volume == 40);
+  r.advance(2000);
+  r.step();
+  CHECK(r.room(D).volume_available && r.room(D).volume == 40);
+  CHECK(r.count(D, "GetTransportInfo") == reads + 1);
+}
+
+// Commands run between the rooms that return together.
+void test_return_one_per_step() {
+  Rig r;
+  r.boot();
+  r.leave_and_return(D, "10.0.0.3");
+  r.leave_and_return(L, "10.0.0.5");
+  r.step();
+  CHECK(r.count(D, "SUBSCRIBE") + r.count(L, "SUBSCRIBE") == 9);  // 6 at the start
+  r.ctl.pause(K);
+  r.step();
+  CHECK(r.count(K, "Pause") == 1);
+  CHECK(r.count(D, "SUBSCRIBE") == 6 && r.count(L, "SUBSCRIBE") == 6);
+}
+
+void test_repeated_alive() {
+  Rig r;
+  r.boot();
+  SsdpNotify n;
+  n.uuid = D;
+  n.ip = "10.0.0.3";
+  size_t before = r.net.get(D).calls.size();
+  for (int i = 0; i < 20; i++) {
+    ControllerTest::ssdp(r.ctl, n);
+    r.step();
+  }
+  CHECK(r.net.get(D).calls.size() == before);
+}
+
 // ---- Failures ----
 
 void test_command_failures() {
@@ -726,9 +913,17 @@ const Test TESTS[] = {
     {"unknown_event", test_unknown_event},
     {"offline_by_silence", test_offline_by_silence},
     {"byebye", test_byebye},
-    {"volume_after_return", test_volume_after_return, "a room that returns has no volume for 2 minutes"},
-    {"events_after_restart", test_events_after_restart,
-     "after a speaker restarts, its events are lost for up to 5 minutes"},
+    {"volume_after_return", test_volume_after_return},
+    {"events_after_restart", test_events_after_restart},
+    {"restart_without_byebye", test_restart_without_byebye},
+    {"restart_retries", test_restart_retries},
+    {"restart_gives_up", test_restart_gives_up},
+    {"return_without_restart", test_return_without_restart},
+    {"return_hanging", test_return_hanging},
+    {"return_volume_retry", test_return_volume_retry},
+    {"return_volume_by_event", test_return_volume_by_event},
+    {"return_one_per_step", test_return_one_per_step},
+    {"repeated_alive", test_repeated_alive},
     {"command_failures", test_command_failures},
     {"hanging_speaker", test_hanging_speaker},
     {"typed_calls", test_typed_calls},

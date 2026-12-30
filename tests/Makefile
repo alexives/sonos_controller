@@ -4,6 +4,7 @@
 #   make -C tests tsan        with data race checks
 #   make -C tests coverage    a table, and build/coverage/index.html
 #   make -C tests floor       raises the coverage floor to what is measured
+#   make -C tests ui          the real Dial UI in Docker (tests/ui), not in check
 # TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
 # quarantined ones too.
 CORE := ../esphome/components/sonos
@@ -53,7 +54,23 @@ coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
 floor:
 	@$(MAKE) --no-print-directory coverage COVERAGE_ARGS=--raise
 
+# The build downloads libraries and fonts; the test runs with no network.
+# UI_ARCH=amd64 draws as CI does, on any computer.
+ESPHOME := ghcr.io/esphome/esphome:$(shell sed -n 's/^"pipx:esphome" = "\(.*\)"/\1/p' ../mise.toml)
+UI_ARCH ?= $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,amd64)
+UI_DIR := build/ui-$(UI_ARCH)
+# With the user's own ID, so that make clean can delete the build on Linux.
+UI_DOCKER = docker run --rm --platform linux/$(UI_ARCH) --user "$(shell id -u):$(shell id -g)" -e HOME=/tmp -v "$(abspath ..)":/repo:ro -v "$(abspath $(UI_DIR))":/cache
+
+ui:
+	@mkdir -p $(UI_DIR)
+	@$(UI_DOCKER) -e ESPHOME_DATA_DIR=/cache/data -e PYTHONDONTWRITEBYTECODE=1 $(ESPHOME) \
+	  compile /repo/tests/ui/dial-ui-test.yaml > $(UI_DIR)/build.txt 2>&1 || { tail -60 $(UI_DIR)/build.txt; exit 1; }
+	@$(UI_DOCKER) --network none -e TEST -e ESPHOME_PREFDIR=/tmp -e ESPHOME_SNAPSHOT_DIR=/cache/out \
+	  --entrypoint python3 $(ESPHOME) /repo/tests/ui/run.py \
+	  /cache/data/build/dial-ui-test/.pioenvs/dial-ui-test/program /cache/out
+
 clean:
 	rm -rf build
 
-.PHONY: check asan tsan coverage floor clean
+.PHONY: check asan tsan coverage floor ui clean

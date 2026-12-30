@@ -46,6 +46,7 @@ struct Speaker {
   std::string pair_of;       // the hidden right half of this speaker
   std::string satellite_of;  // a surround or sub of this speaker
   bool fixed = false;        // fixed line-out volume
+  int boot_seq = 33;
 
   int volume = 20;
   bool mute = false;
@@ -68,7 +69,7 @@ struct Speaker {
   std::string fault_action;  // only this action; empty: every action
   bool refuse_subscribe = false, refuse_renew = false, mute_events = false;
 
-  std::vector<std::string> calls;  // actions, in order
+  std::vector<std::string> calls;  // actions, SUBSCRIBE (new ones only) and UNSUBSCRIBE, in order
   int count(const std::string &action) const;
 
   bool hidden() const { return !this->pair_of.empty() || !this->satellite_of.empty(); }
@@ -99,7 +100,10 @@ class Network {
   void end_alarm(const std::string &coordinator);
   void play_track(const std::string &coordinator, size_t index);  // as if the song changed
   void rename(const std::string &uuid, const std::string &name);
-  void reboot(const std::string &uuid);  // it forgets its subscriptions
+  // It forgets its subscriptions and counts up BootSeq. No event goes out;
+  // send_topology() tells the others.
+  void reboot(const std::string &uuid);
+  void send_topology(const std::string &household);
   void leave(const std::string &uuid);  // from another app; a coordinator hands its group on
 
   size_t subscriptions();

@@ -39,6 +39,7 @@ bool parse_zone_group_state(const std::string &xml, Topology &out) {
       room.name = m.attr("ZoneName");
       room.group_id = group.id;
       room.coordinator = group.coordinator;
+      room.boot_seq = m.attr("BootSeq");
       std::string host, path;
       uint16_t port;
       if (parse_url(m.attr("Location"), host, port, path))

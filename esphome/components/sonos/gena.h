@@ -64,6 +64,10 @@ class GenaClient {
                  int timeout_s = 1200);
   bool unsubscribe(const std::string &ip, Service service);
   void unsubscribe_all();
+  // Drops the subscriptions on a speaker. It is told, in case it did not
+  // restart and still sends their events; after one call without an answer
+  // (2 s) the rest are dropped here only.
+  void drop(const std::string &ip);
   bool is_subscribed(const std::string &ip, Service service) const;
 
   // Handles waiting NOTIFY messages (up to `timeout_ms`) and renews

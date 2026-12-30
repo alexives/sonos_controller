@@ -144,11 +144,16 @@ class Controller {
   bool refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed = nullptr);
   void rebuild_layout_();  // worker only, lock held
   void apply_hidden_();    // hidden_ to the rooms and groups of state_; lock held
-  void read_room_(const std::string &uuid, const std::string &ip, bool first);
-  void read_group_(const std::string &coordinator, const std::string &ip);
+  bool read_room_(const std::string &uuid, const std::string &ip, bool first);  // false: no volume
+  bool read_group_(const std::string &coordinator, const std::string &ip);
   void read_favorites_(const std::string &household, const std::string &ip);
   void read_alarms_(const std::string &household, const std::string &ip);
-  void sync_subscriptions_();
+  // With `only_ip`: that speaker only, up to its first failure. Returns
+  // false if a subscription failed.
+  bool sync_subscriptions_(const std::string &only_ip = "");
+  // A speaker that restarted forgot its subscriptions: subscribe and read
+  // again. One room per call, so that commands run in between.
+  void run_recovery_();
   void handle_event_(const GenaEvent &ev);
   void handle_ssdp_(const SsdpNotify &n);
   void poll_unsubscribed_();
@@ -188,6 +193,12 @@ class Controller {
   std::map<std::string, int64_t> last_seen_;            // room uuid -> ms
   std::map<std::string, std::string> favorites_update_;  // household -> last FavoritesUpdateID event value
   std::set<std::string> room_subscribed_;               // room uuids with RenderingControl events
+  struct Recovery {
+    size_t attempt = 0;
+    int64_t due = 0;  // ms; 0: at once
+    bool volume_failed = false;  // an earlier try could not read the volume
+  };
+  std::map<std::string, Recovery> recover_;  // room uuid -> its next try
   int64_t last_discovery_ = 0;
   int64_t last_poll_ = 0;
   int64_t last_resubscribe_ = 0;
