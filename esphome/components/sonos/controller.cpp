@@ -368,6 +368,9 @@ void Controller::step() {
             for (const auto &r : hk.second.rooms)
               if (r.ip == ip)
                 this->room_subscribed_.erase(r.uuid);
+        // One lost request takes all of them away, and some have no poll.
+        if (this->silent_ips_.count(ip))
+          this->last_resubscribe_ = now_ms() - 60000 + 5000;
       });
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
   // Not both: each can wait for a speaker, and commands run in between.
@@ -528,10 +531,10 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
   }
   auto old = this->topology_.find(household);
   bool same = old != this->topology_.end() && room_names(old->second) == room_names(topo);
-  std::map<std::string, std::string> known;  // uuid -> BootSeq
+  std::map<std::string, Room> known;
   if (old != this->topology_.end())
     for (const auto &r : old->second.rooms)
-      known[r.uuid] = r.boot_seq;
+      known[r.uuid] = r;
   this->topology_[household] = topo;
   for (const auto &r : topo.rooms) {
     this->household_of_uuid_[r.uuid] = household;
@@ -539,9 +542,18 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
       this->last_seen_[r.uuid] = now_ms();
     // A restart without a byebye: the room never went offline.
     auto was = known.find(r.uuid);
-    if (was != known.end() && !was->second.empty() && !r.boot_seq.empty() && was->second != r.boot_seq) {
+    if (was == known.end())
+      continue;
+    const bool restarted =
+        !was->second.boot_seq.empty() && !r.boot_seq.empty() && was->second.boot_seq != r.boot_seq;
+    if (restarted) {
       this->log_(LogLevel::INFO, "%s restarted", r.name.c_str());
       this->recover_[r.uuid] = Recovery{};
+    }
+    // An offline room gets no recovery until it answers: ask it at once.
+    if ((restarted || was->second.ip != r.ip) && this->offline_ips_().count(was->second.ip)) {
+      this->last_probe_[r.uuid] = now_ms() - this->cfg_.offline_probe_ms;
+      this->last_offline_probe_ = now_ms() - this->cfg_.offline_gap_ms;
     }
   }
   if (!same) {
@@ -641,7 +653,8 @@ bool Controller::read_room_(const std::string &uuid, const std::string &ip, bool
   const bool mute_answered = this->answered_;
   const bool ask_fixed = first || this->fixed_open_.count(uuid) != 0;
   const bool fixed_ok = ask_fixed && this->answered_ && get_output_fixed(ip, fixed, nullptr);
-  if (ask_fixed && this->answered_)
+  const bool fixed_answered = ask_fixed && this->answered_;
+  if (fixed_answered)
     this->fixed_open_.erase(uuid);
   else if (ask_fixed)
     this->fixed_open_.insert(uuid);
@@ -659,7 +672,7 @@ bool Controller::read_room_(const std::string &uuid, const std::string &ip, bool
     r.volume = vol;
     r.mute = mute;
     r.volume_available = vol_ok;
-    if (ask_fixed) {
+    if (first || fixed_answered) {
       changed |= r.fixed_volume != (fixed_ok && fixed);
       r.fixed_volume = fixed_ok && fixed;  // probe rule: an error means "no fixed output"
     }
@@ -1099,6 +1112,7 @@ void Controller::handle_event_(const GenaEvent &ev) {
           r.mute = v == "1";
         }
         if (!(v = ev.change("OutputFixed")).empty()) {
+          this->fixed_open_.erase(r.uuid);
           changed |= r.fixed_volume != (v == "1");
           r.fixed_volume = v == "1";
         }

@@ -31,6 +31,7 @@ struct ControllerTest {
   static size_t kept(Controller &c) {
     return c.last_probe_.size() + c.confirm_at_.size() + c.fixed_open_.size() + c.silent_ips_.size();
   }
+  static void ask_fixed_again(Controller &c, const std::string &uuid) { c.fixed_open_.insert(uuid); }
   static size_t known_players(Controller &c) { return c.household_of_uuid_.size(); }
 };
 }  // namespace sonos_core
@@ -767,6 +768,35 @@ void test_slow_start() {
   CHECK(r.logged("Den: subscribed and read again") && !r.logged("does not answer"));
 }
 
+// Its alive is lost, but the room list shows the restart: no wait of 60 s.
+void test_offline_restart_in_list() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+  r.net.reboot(D);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  r.net.send_topology(H1);
+  CHECK(r.wait(5, [](const State &s) { return s.room(D)->online; }, 1) > 0);
+}
+
+// One renewal gets no answer, and the speaker is well again: the events of
+// the household come back in seconds.
+void test_renewal_lost_once() {
+  Rig r;
+  r.boot();
+  const size_t before = r.ctl.subscription_count();
+  r.advance(1139 * 1000);
+  r.step();
+  r.settle();
+  r.net.with(B, [](fake::Speaker &s) { s.dead = true; });  // the household is read from it
+  r.advance(2000);
+  r.step();
+  CHECK(r.ctl.subscription_count() == before - 4 && r.room(B).online);
+  r.net.with(B, [](fake::Speaker &s) { s.dead = false; });
+  CHECK(r.wait(8, [&](const State &) { return r.ctl.subscription_count() == before; }, 1) > 0);
+}
+
 // It says alive and never answers.
 void test_false_alive() {
   Rig r;
@@ -812,6 +842,23 @@ void test_group_read_in_part() {
   r.step();
   CHECK(r.group(D).source == Source::STREAM && r.group(D).play_state == PlayState::PLAYING);
   r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+}
+
+// GetOutputFixed is asked again after a lost request, and gets lost again:
+// what is known about the room does not change.
+void test_fixed_volume_stays() {
+  Rig r;
+  r.boot();
+  CHECK(r.room(L).fixed_volume);
+  ControllerTest::ask_fixed_again(r.ctl, L);
+  r.net.with(L, [](fake::Speaker &s) {
+    s.fault = fake::Fault::HANG;
+    s.fault_action = "GetOutputFixed";
+  });
+  const int asked = r.count(L, "GetOutputFixed");
+  CHECK(r.wait(40, [&](const State &) { return r.count(L, "GetOutputFixed") > asked; }) > 0);
+  CHECK(r.room(L).fixed_volume);
+  r.net.with(L, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
 }
 
 // The first read of a room with fixed volume gets no answer, and no event says it.
@@ -1366,6 +1413,9 @@ const Test TESTS[] = {
     {"gap_forgets_failure", test_gap_forgets_failure},
     {"offline_turns", test_offline_turns},
     {"slow_start", test_slow_start},
+    {"offline_restart_in_list", test_offline_restart_in_list},
+    {"renewal_lost_once", test_renewal_lost_once},
+    {"fixed_volume_stays", test_fixed_volume_stays},
     {"false_alive", test_false_alive},
     {"renewal_not_sent", test_renewal_not_sent},
     {"group_read_in_part", test_group_read_in_part},

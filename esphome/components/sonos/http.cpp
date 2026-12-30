@@ -80,8 +80,9 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
     timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
     rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
     if (rc <= 0) {
+      const int err = rc == 0 ? ETIMEDOUT : errno;
       fcntl(fd, F_SETFL, flags);
-      errno = ETIMEDOUT;
+      errno = err;
       return false;
     }
     int err = 0;
