@@ -1,6 +1,9 @@
 // Finds Sonos players: mDNS _sonos._tcp first, SSDP ZonePlayer as a fallback.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <list>
 #include <string>
 #include <vector>
 
@@ -12,9 +15,44 @@ struct DiscoveredPlayer {
   std::string household;  // from SSDP X-RINCON-HOUSEHOLD, else empty
 };
 
+// Any device on the network can answer a search, so what one search keeps has
+// limits. One sender gets half at most, and when the list is full, the sender
+// that uses the most makes room for one that uses less. 64 players fit in that
+// half, for a router that passes on the answers from another network.
+struct DiscoveryLimits {
+  static constexpr size_t PLAYERS = 128;
+  static constexpr size_t BYTES = 32 * 1024;  // text, and an estimate for each player
+  static constexpr size_t SENDER_PLAYERS = PLAYERS / 2;
+  static constexpr size_t SENDER_BYTES = BYTES / 2;
+};
+
+// One player in the mDNS answers of one sender.
+struct MdnsInstance {
+  std::string name;  // from PTR
+  std::string from;  // the address that sent the answer
+  std::string host;  // from SRV
+  std::string ip;    // from A
+};
+
+// Adds the players of one mDNS packet, sent by `from`. SRV and A records count
+// only for a player that the same sender named, in this packet or before.
+void parse_mdns(const uint8_t *pkt, size_t len, const std::string &from, std::list<MdnsInstance> &found);
+
+// The players in the answers, merged by IP.
+std::vector<DiscoveredPlayer> mdns_players(const std::list<MdnsInstance> &found);
+
 // Sends one mDNS PTR query for _sonos._tcp.local and collects answers for
 // `timeout_ms`. Players come from the A and SRV records.
 std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error = nullptr);
+
+struct SsdpPlayer {
+  DiscoveredPlayer player;
+  std::string from;  // the address that sent the reply
+};
+
+// Adds the player of one SSDP search reply, sent by `from`. Ignores devices
+// that are not a ZonePlayer.
+void parse_ssdp_reply(const std::string &msg, const std::string &from, std::list<SsdpPlayer> &found);
 
 // Sends SSDP M-SEARCH for urn:schemas-upnp-org:device:ZonePlayer:1 (twice)
 // and collects replies for `timeout_ms`.

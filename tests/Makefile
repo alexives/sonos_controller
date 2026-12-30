@@ -24,7 +24,7 @@ PLAYERS ?= 32
 DELAY ?= 0
 # SCALE=<players in each household> <ms before each reply> <ms that a speaker waits>
 SCALE ?= 32 20 15000
-PROGRAMS := test_core test_http test_controller
+PROGRAMS := test_core test_discovery test_http test_controller
 # The recordings are private; the fixtures are made from them.
 RECORDED := $(if $(wildcard fixtures/*.xml),fixtures) $(if $(wildcard replies/*.xml),replies)
 
@@ -47,6 +47,7 @@ $(foreach m,asan tsan coverage,$(eval $(call MODE,$(m))))
 
 asan tsan: %: $(foreach p,$(PROGRAMS),build/%/$(p))
 	./build/$@/test_core $(RECORDED)
+	./build/$@/test_discovery
 	./build/$@/test_http $(TEST)
 	./build/$@/test_controller $(TEST)
 
@@ -54,6 +55,7 @@ asan tsan: %: $(foreach p,$(PROGRAMS),build/%/$(p))
 coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
 	rm -f build/coverage/*.profraw
 	LLVM_PROFILE_FILE=build/coverage/core.profraw ./build/coverage/test_core $(wildcard fixtures)
+	LLVM_PROFILE_FILE=build/coverage/discovery.profraw ./build/coverage/test_discovery
 	LLVM_PROFILE_FILE=build/coverage/http.profraw ./build/coverage/test_http
 	LLVM_PROFILE_FILE=build/coverage/controller.profraw ./build/coverage/test_controller
 	python3 coverage.py $(CXX) $(COVERAGE_ARGS)
