@@ -264,6 +264,14 @@ void Network::play_track(const std::string &coordinator, size_t index) {
   this->notify_transport_(s);
 }
 
+void Network::set_volume(const std::string &uuid, int volume) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(uuid);
+  s.volume = volume;
+  this->notify_volume_(s);
+  this->notify_group_volume_(s.coordinator);
+}
+
 void Network::rename(const std::string &uuid, const std::string &name) {
   std::lock_guard<std::mutex> g(this->lock_);
   this->speakers_.at(uuid).name = name;
@@ -807,7 +815,8 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
                "</dc:title><upnp:class>object.itemobject.item.sonos-favorite</upnp:class><r:ordinal>" +
                std::to_string(i) + "</r:ordinal>" +
                (f.uri.empty() ? "" : "<res protocolInfo=\"sonos.com-http:*:*:*\">" + esc(f.uri) + "</res>") +
-               "<upnp:albumArtURI>/getaa?f=" + f.id + "</upnp:albumArtURI><r:type>" + f.type +
+               (f.art.empty() ? "" : "<upnp:albumArtURI>" + esc(f.art) + "?f=" + f.id + "</upnp:albumArtURI>") +
+               "<r:type>" + f.type +
                "</r:type><r:description>" + esc(f.description) + "</r:description><r:resMD>" + esc(f.res_md) +
                "</r:resMD></item>";
     }

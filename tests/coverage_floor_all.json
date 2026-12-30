@@ -9,9 +9,9 @@
   "sonos/gena.h": 94,
   "sonos/http.cpp": 91,
   "sonos/http.h": 99,
-  "sonos/model.cpp": 88,
+  "sonos/model.cpp": 89,
   "sonos/model.h": 99,
-  "sonos/services.cpp": 88,
+  "sonos/services.cpp": 89,
   "sonos/soap.cpp": 88,
   "sonos/soap.h": 99,
   "sonos/topology.cpp": 81,
@@ -32,11 +32,11 @@
   "sonos/sonos_component.h": 99,
   "sonos_dial_ui/sonos_dial_ui.cpp": 51,
   "sonos_dial_ui/sonos_dial_ui.h": 74,
-  "sonos_ui/album.cpp": 0,
+  "sonos_ui/album.cpp": 1,
   "sonos_ui/album.h": 0,
-  "sonos_ui/sonos_ui.cpp": 0,
-  "sonos_ui/sonos_ui.h": 0,
+  "sonos_ui/sonos_ui.cpp": 66,
+  "sonos_ui/sonos_ui.h": 65,
   "Core": 82,
-  "Screen": 9,
-  "Combined": 39
+  "Screen": 34,
+  "Combined": 54
 }

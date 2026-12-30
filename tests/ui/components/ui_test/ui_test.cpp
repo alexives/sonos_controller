@@ -34,29 +34,28 @@ namespace esphome::ui_test {
 
 namespace {
 
-int count_labels(lv_obj_t *o, const std::string &text) {
+int count_labels(lv_obj_t *o, const std::string &text, bool part = false) {
   if (lv_obj_is_hidden(o))
     return 0;
-  int n = lv_obj_check_type(o, &lv_label_class) && text == lv_label_get_text(o);
+  int n = 0;
+  if (lv_obj_check_type(o, &lv_label_class))
+    n = part ? strstr(lv_label_get_text(o), text.c_str()) != nullptr : text == lv_label_get_text(o);
   for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++)
-    n += count_labels(lv_obj_get_child(o, i), text);
+    n += count_labels(lv_obj_get_child(o, i), text, part);
   return n;
 }
 
-// The center of the first label with this text that shows.
-bool find_label(lv_obj_t *o, const std::string &text, lv_point_t &at) {
-  if (lv_obj_is_hidden(o))
-    return false;
+// The centers of the labels with this text that a finger can reach.
+void find_labels(lv_obj_t *o, const std::string &text, std::vector<Point> &out) {
+  if (!lv_obj_is_visible(o))
+    return;
   if (lv_obj_check_type(o, &lv_label_class) && text == lv_label_get_text(o)) {
     lv_area_t a;
     lv_obj_get_coords(o, &a);
-    at = {(a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2};
-    return true;
+    out.push_back({(a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2});
   }
   for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++)
-    if (find_label(lv_obj_get_child(o, i), text, at))
-      return true;
-  return false;
+    find_labels(lv_obj_get_child(o, i), text, out);
 }
 
 struct FileTest : Test {
@@ -140,6 +139,12 @@ int UiTest::shown(const std::string &text) {
   return n;
 }
 
+int UiTest::shown_part(const std::string &text) {
+  int n = 0;
+  this->on_main([&] { n = count_labels(lv_screen_active(), text, true) + count_labels(lv_layer_top(), text, true); });
+  return n;
+}
+
 bool UiTest::until(const std::function<bool()> &ok) {
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (std::chrono::steady_clock::now() < end) {
@@ -150,22 +155,46 @@ bool UiTest::until(const std::function<bool()> &ok) {
   return false;
 }
 
+bool UiTest::quiet() {
+  size_t subscriptions = 0;
+  int still = 0;
+  return this->until([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const size_t now = this->net.subscriptions();
+    still = now != 0 && now == subscriptions && this->net.idle() ? still + 1 : 0;
+    subscriptions = now;
+    return still == 15;
+  });
+}
+
 void UiTest::tap(int x, int y) {
   this->on_main([&] { this->touch_->finger(true, x, y); });
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
   this->on_main([&] { this->touch_->finger(false, x, y); });
 }
 
-bool UiTest::tap(const std::string &text) {
-  lv_point_t at;
-  bool found = false;
+std::vector<Point> UiTest::find(const std::string &text) {
+  std::vector<Point> out;
   this->on_main([&] {
     lv_obj_update_layout(lv_screen_active());
-    found = find_label(lv_layer_top(), text, at) || find_label(lv_screen_active(), text, at);
+    find_labels(lv_layer_top(), text, out);
+    find_labels(lv_screen_active(), text, out);
   });
-  if (found)
-    this->tap(at.x, at.y);
-  return found;
+  return out;
+}
+
+bool UiTest::tap(const std::string &text) {
+  auto at = this->find(text);
+  const bool still = this->until([&] {
+    const auto before = at;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    at = this->find(text);
+    return at.empty() || (!before.empty() && at[0].x == before[0].x && at[0].y == before[0].y);
+  });
+  if (at.empty() || !still)
+    return false;
+  this->tap(at[0].x, at[0].y);
+  return true;
 }
 
 void UiTest::drag(int x0, int y0, int x1, int y1) {
