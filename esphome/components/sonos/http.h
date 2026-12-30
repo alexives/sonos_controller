@@ -12,9 +12,12 @@
 
 namespace sonos_core {
 
-// The largest body that is read, of a reply or an event. The largest known
-// reply (a service description) is 53 KB. A larger body is an error.
+// The largest reply body that is read. The largest known reply (a service
+// description) is 53 KB. A larger body is an error.
 constexpr size_t HTTP_MAX_BODY = 256 * 1024;
+// The same for an event. The largest one is the room list of a household:
+// 18.1 KB measured for 11 players, so about 53 KB for 32 players.
+constexpr size_t HTTP_MAX_EVENT = 64 * 1024;
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
@@ -31,7 +34,9 @@ struct HttpResponse {
 
 // Sends one request with "Connection: close" and reads the whole reply
 // (Content-Length, chunked, or read to close). Returns false on a socket
-// error or timeout; `error` then says why.
+// error or timeout; `error` then says why. `timeout_ms` is for the connection
+// and for each wait for bytes; the whole reply has twice that time, with the
+// waits for memory.
 bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms = 4000,
                   std::string *error = nullptr);
@@ -71,13 +76,25 @@ class HttpServer {
   void stop();
   uint16_t port() const { return this->port_; }
   bool running() const { return this->fd_ >= 0; }
-  // Waits up to `timeout_ms` for connections and handles each one.
+  // Waits up to `timeout_ms` for connections and handles each one. Takes no
+  // new connection after Limits::poll_ms: the rest waits for the next call.
   // Returns the number of requests handled.
   int poll(int timeout_ms, const Handler &handler);
   // Requests that could not be read (cut short, over a limit, or too large for the RAM).
   uint32_t failed() const { return this->failed_; }
 
+  // Controller::hold() gives up after 10 s, so poll_ms + event_ms stays below.
+  struct Limits {
+    int idle_ms = 2000;   // a wait for the next bytes
+    int event_ms = 5000;  // a whole event, with the waits for memory
+    int poll_ms = 2000;   // new connections, from the first one
+  };
+#ifndef ESP_PLATFORM
+  void set_limits_for_test(const Limits &limits) { this->limits_ = limits; }
+#endif
+
  private:
+  Limits limits_;
   int fd_ = -1;
   uint16_t port_ = 0;
   uint32_t failed_ = 0;
