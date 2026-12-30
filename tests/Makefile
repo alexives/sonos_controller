@@ -59,7 +59,8 @@ floor:
 ESPHOME := ghcr.io/esphome/esphome:$(shell sed -n 's/^"pipx:esphome" = "\(.*\)"/\1/p' ../mise.toml)
 UI_ARCH ?= $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,amd64)
 UI_DIR := build/ui-$(UI_ARCH)
-UI_DOCKER = docker run --rm --platform linux/$(UI_ARCH) -v "$(abspath ..)":/repo:ro -v "$(abspath $(UI_DIR))":/cache
+# With the user's own ID, so that make clean can delete the build on Linux.
+UI_DOCKER = docker run --rm --platform linux/$(UI_ARCH) --user "$(shell id -u):$(shell id -g)" -e HOME=/tmp -v "$(abspath ..)":/repo:ro -v "$(abspath $(UI_DIR))":/cache
 
 ui:
 	@mkdir -p $(UI_DIR)
