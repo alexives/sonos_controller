@@ -64,6 +64,13 @@ class Controller {
   // The address the speakers send events to. Empty: found per speaker.
   void set_callback_host(const std::string &ip) { this->gena_.set_callback_host(ip); }
 
+#ifndef ESP_PLATFORM
+  // Tests give the players here, in place of mDNS and SSDP.
+  void set_discover_for_test(std::function<std::vector<DiscoveredPlayer>()> fn) {
+    this->discover_for_test_ = std::move(fn);
+  }
+#endif
+
   // ---- Worker thread ----
   void start();  // opens the event server and the SSDP listener
   void step();   // one pass; waits up to 200 ms for events
@@ -109,6 +116,10 @@ class Controller {
   void stop_alarm(const std::string &coordinator);
 
  private:
+#ifndef ESP_PLATFORM
+  friend struct ControllerTest;  // tests/test_controller.cpp
+  std::function<std::vector<DiscoveredPlayer>()> discover_for_test_;
+#endif
   struct Command {
     std::string label;
     std::string target;

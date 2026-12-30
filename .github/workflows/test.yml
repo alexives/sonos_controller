@@ -1,0 +1,45 @@
+# The tests that need no hardware: make -C tests check, as on a Mac. The
+# release workflow calls this too, so a failed test stops a release.
+name: Test
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A new push stops the older run of the same branch.
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Tests
+    # A pull request from this repository has its push run already.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang and the coverage tools of the same version
+        run: sudo apt-get update -q && sudo apt-get install -yq clang llvm
+
+      - name: Test
+        run: make -C tests check
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage
+          path: |
+            tests/build/coverage/index.html
+            tests/build/coverage/style.css
+            tests/build/coverage/control.js
+            tests/build/coverage/coverage/
+          if-no-files-found: ignore
+          retention-days: 7

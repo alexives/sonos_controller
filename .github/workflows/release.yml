@@ -16,8 +16,16 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  CCACHE_DIR: /home/runner/.cache/ccache-esphome
+  CCACHE_MAXSIZE: 500M
+
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write   # the GitHub release
@@ -28,18 +36,28 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install ESPHome (the version in mise.toml)
-        run: pip install "esphome==2026.12.1"
+      - name: Install ESPHome (the version in mise.toml) and ccache
+        run: |
+          pip install "esphome==2026.12.1"
+          sudo apt-get update -q && sudo apt-get install -yq ccache
 
       - name: Version from the tag
         id: v
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache the ESP-IDF build
+      # Both caches come from the Firmware workflow on the main branch.
+      - name: Cache the ESPHome tools
         uses: actions/cache@v4
         with:
-          path: ~/.platformio
-          key: esphome-2026.12.1-${{ runner.os }}
+          path: ~/.cache/esphome
+          key: esphome-tools-2026.12.1-${{ runner.os }}
+
+      - name: Cache the compiled files
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-release-2026.12.1-${{ github.sha }}
+          restore-keys: ccache-release-2026.12.1-
 
       - name: Build
         working-directory: esphome

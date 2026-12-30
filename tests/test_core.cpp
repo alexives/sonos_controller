@@ -1,11 +1,13 @@
-// Parser tests. Inline samples always run; recorded speaker replies in the
-// folder given as argv[1] run when present (they hold household data, so
-// they are not committed).
+// Parser tests. Inline samples always run, then the recorded speaker replies
+// in each folder given: fixtures (private data removed) and replies (as
+// recorded; they hold household data, so they are not committed).
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
 
+#include "check.h"
 #include "didl.h"
 #include "discovery.h"
 #include "gena.h"
@@ -16,18 +18,6 @@
 #include "xml.h"
 
 using namespace sonos_core;
-
-static int g_fail = 0, g_pass = 0;
-
-#define CHECK(cond)                                                    \
-  do {                                                                 \
-    if (cond) {                                                        \
-      g_pass++;                                                        \
-    } else {                                                           \
-      g_fail++;                                                        \
-      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-    }                                                                  \
-  } while (0)
 
 static bool read_file(const std::string &path, std::string &out) {
   std::ifstream f(path, std::ios::binary);
@@ -382,8 +372,7 @@ int main(int argc, char **argv) {
   test_model();
   test_state_rules();
   test_ssdp_notify();
-  if (argc > 1)
-    test_recorded(argv[1]);
-  printf("%d passed, %d failed\n", g_pass, g_fail);
-  return g_fail == 0 ? 0 : 1;
+  for (int i = 1; i < argc; i++)
+    test_recorded(argv[i]);
+  return test_result();
 }

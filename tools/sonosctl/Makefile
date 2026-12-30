@@ -7,13 +7,11 @@ SRCS := $(filter-out $(CORE)/sonos_component.cpp,$(wildcard $(CORE)/*.cpp))
 sonosctl: main.cpp $(SRCS) $(wildcard $(CORE)/*.h)
 	$(CXX) $(CXXFLAGS) -o $@ main.cpp $(SRCS)
 
-test_core: ../../tests/test_core.cpp $(SRCS) $(wildcard $(CORE)/*.h)
-	$(CXX) $(CXXFLAGS) -o $@ ../../tests/test_core.cpp $(SRCS)
-
-test: test_core
-	./test_core ../../tests/replies
+# The tests are in tests/ and need no speakers.
+test:
+	$(MAKE) -C ../../tests check
 
 clean:
-	rm -f sonosctl test_core
+	rm -f sonosctl
 
 .PHONY: test clean
