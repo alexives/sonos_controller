@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include "http.h"
+
 namespace sonos_core {
 
 // The UPnP services a speaker offers. Paths are the same on S1 and S2.
@@ -52,6 +54,6 @@ std::string soap_envelope(const ServiceInfo &svc, const std::string &action, con
 void soap_parse_reply(const std::string &action, int http_status, const std::string &body, SoapResult &result);
 
 SoapResult soap_call(const std::string &ip, Service service, const std::string &action, const Args &args,
-                     int timeout_ms = 4000);
+                     int timeout_ms = 4000, BodyFilter filter = nullptr);
 
 }  // namespace sonos_core

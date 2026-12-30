@@ -189,12 +189,69 @@ bool make_room(std::string &body, size_t more, size_t max_body, int &tries, cons
   return true;
 }
 
+// Adds the pieces of one body to `body`, through the filter if there is one.
+class BodyWriter {
+ public:
+  BodyWriter(std::string &body, size_t max_body, const Receiver &in, std::string *error, BodyFilter filter)
+      : body_(body), max_body_(max_body), in_(in), error_(error), filter_(std::move(filter)) {}
+
+  // Before `size` more bytes arrive: whether they are within the limit and
+  // fit in RAM. A filter keeps an unknown part, so add() asks for that.
+  bool expect(size_t size) {
+    if (size > this->max_body_ || this->received_ > this->max_body_ - size) {
+      set_error(this->error_, "body too large");
+      return false;
+    }
+    return this->filter_ || make_room(this->body_, size, this->max_body_, this->tries_, this->in_, this->error_);
+  }
+  // The same for a length that is known: takes the exact size at once.
+  bool expect_all(size_t size) {
+    if (this->filter_ || size > this->max_body_)
+      return this->expect(size);
+    if (!wait_for_memory(size, this->tries_, this->in_)) {
+      set_error(this->error_, "no memory for a body of " + std::to_string(size) + " bytes");
+      return false;
+    }
+    // Growth by doubling needs up to three times the size.
+    this->body_.reserve(size);
+    return true;
+  }
+  // Adds bytes that expect() allowed.
+  bool add(const char *data, size_t size) {
+    this->received_ += size;
+    if (!this->filter_) {
+      this->body_.append(data, size);
+      return true;
+    }
+    this->piece_.assign(data, size);
+    this->filter_(this->piece_);
+    if (!make_room(this->body_, this->piece_.size(), this->max_body_, this->tries_, this->in_, this->error_))
+      return false;
+    this->body_.append(this->piece_);
+    return true;
+  }
+  size_t received() const { return this->received_; }
+
+ private:
+  std::string &body_;
+  size_t max_body_;
+  const Receiver &in_;
+  std::string *error_;
+  BodyFilter filter_;
+  std::string piece_;
+  size_t received_ = 0;
+  int tries_ = 60;  // 3 s of waits for memory in all, however the body grows
+};
+
 // Reads a message head (start line + headers) and its body from `in`.
 // `start_line` gets the first line, `headers` the lower-case header map.
-// `has_body_by_default`: a reply with no length is read to close; a request
-// with no length has no body.
+// `read_to_close`: a reply with no length is read to close; a request with no
+// length has no body. `max_body` is for a body with no filter: one with a
+// filter has HTTP_MAX_BODY, because only a part takes memory. `choose` gives the filter for the body, `received` gets
+// the size of the body before it.
 bool read_message(Receiver &in, std::string &start_line, std::map<std::string, std::string> &headers, std::string &body,
-                  size_t max_body, bool read_to_close, std::string *error) {
+                  size_t max_body, bool read_to_close, std::string *error,
+                  const HttpServer::ChooseFilter &choose = nullptr, size_t *received = nullptr) {
   std::string buf;
   char chunk[1024];
   size_t head_end;
@@ -232,7 +289,10 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
     }
   }
 
-  int tries = 60;  // 3 s of waits for memory in all, however the body grows
+  BodyFilter filter = choose ? choose(headers) : nullptr;
+  if (filter)
+    max_body = HTTP_MAX_BODY;
+  BodyWriter out(body, max_body, in, error, std::move(filter));
   auto te = headers.find("transfer-encoding");
   auto cl = headers.find("content-length");
   if (te != headers.end() && lower(te->second).find("chunked") != std::string::npos) {
@@ -261,13 +321,14 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
       raw.erase(0, line_end + 2);
       if (left == 0)
         break;
-      if (!make_room(body, left, max_body, tries, in, error))
+      if (!out.expect(left))
         return false;
       while (left > 0) {
         if (raw.empty() && !receive())
           return false;
         size_t n = std::min(left, raw.size());
-        body.append(raw, 0, n);
+        if (!out.add(raw.data(), n))
+          return false;
         raw.erase(0, n);
         left -= n;
       }
@@ -279,30 +340,23 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
     }
   } else if (cl != headers.end()) {
     size_t want = strtoul(cl->second.c_str(), nullptr, 10);
-    if (want > max_body) {
-      set_error(error, "body too large");
+    if (!out.expect_all(want))
       return false;
-    }
-    if (!wait_for_memory(want, tries, in)) {
-      set_error(error, "no memory for a body of " + std::to_string(want) + " bytes");
-      return false;
-    }
-    // The full size at once: growth by doubling needs up to three times it.
-    body.reserve(want);
     // Bytes past the length are dropped: they would make the body grow.
-    body.append(rest, 0, want);
-    while (body.size() < want) {
+    if (!out.add(rest.data(), std::min(rest.size(), want)))
+      return false;
+    while (out.received() < want) {
       ssize_t n = in.read(chunk, sizeof(chunk));
       if (n <= 0) {
         set_error(error, in.why("body cut short"));
         return false;
       }
-      body.append(chunk, std::min(static_cast<size_t>(n), want - body.size()));
+      if (!out.add(chunk, std::min(static_cast<size_t>(n), want - out.received())))
+        return false;
     }
   } else if (read_to_close) {
-    if (!make_room(body, rest.size(), max_body, tries, in, error))
+    if (!out.expect(rest.size()) || !out.add(rest.data(), rest.size()))
       return false;
-    body.append(rest);
     while (true) {
       ssize_t n = in.read(chunk, sizeof(chunk));
       if (in.late()) {  // the reply is not complete
@@ -311,11 +365,12 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
       }
       if (n <= 0)
         break;
-      if (!make_room(body, static_cast<size_t>(n), max_body, tries, in, error))
+      if (!out.expect(static_cast<size_t>(n)) || !out.add(chunk, static_cast<size_t>(n)))
         return false;
-      body.append(chunk, static_cast<size_t>(n));
     }
   }
+  if (received != nullptr)
+    *received = out.received();
   return true;
 }
 
@@ -334,7 +389,7 @@ void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(rou
 
 bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms,
-                  std::string *error) {
+                  std::string *error, BodyFilter filter) {
   out = HttpResponse{};
   std::string to_host = host;
   uint16_t to_port = port;
@@ -380,7 +435,8 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
 
   Receiver in(fd, timeout_ms, 2 * timeout_ms);
   std::string status_line;
-  bool ok = read_message(in, status_line, out.headers, out.body, HTTP_MAX_BODY, true, error);
+  bool ok = read_message(in, status_line, out.headers, out.body, HTTP_MAX_BODY, true, error,
+                         [&](const std::map<std::string, std::string> &) { return std::move(filter); });
   ::close(fd);
   if (!ok)
     return false;
@@ -467,7 +523,7 @@ void HttpServer::stop() {
   this->port_ = 0;
 }
 
-int HttpServer::poll(int timeout_ms, const Handler &handler) {
+int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose) {
   if (this->fd_ < 0)
     return 0;
   int handled = 0;
@@ -495,7 +551,8 @@ int HttpServer::poll(int timeout_ms, const Handler &handler) {
       req.peer_ip = ip;
     std::string start_line;
     Receiver in(cfd, this->limits_.idle_ms, this->limits_.event_ms);
-    if (read_message(in, start_line, req.headers, req.body, HTTP_MAX_EVENT, false, nullptr)) {
+    if (read_message(in, start_line, req.headers, req.body, HTTP_MAX_EVENT, false, nullptr, choose,
+                     &req.received)) {
       size_t a = start_line.find(' ');
       size_t b = start_line.find(' ', a + 1);
       if (a != std::string::npos) {
