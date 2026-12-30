@@ -24,6 +24,7 @@ struct GenaEvent {
   Service service = Service::AV_TRANSPORT;
   std::string sid;
   uint32_t seq = 0;
+  size_t size = 0;  // of the body, in bytes
   std::vector<std::pair<std::string, std::string>> properties;  // top-level variables, decoded
   std::vector<LastChangeValue> last_change;                      // from LastChange, if present
 

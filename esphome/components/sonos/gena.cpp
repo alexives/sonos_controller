@@ -137,6 +137,7 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
       ev.service = s.service;
       ev.sid = sid;
       ev.seq = req.headers.count("seq") ? static_cast<uint32_t>(strtoul(req.headers.at("seq").c_str(), nullptr, 10)) : 0;
+      ev.size = req.body.size();
       parse_notify_body(req.body, ev);
       if (on_event)
         on_event(ev);
