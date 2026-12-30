@@ -329,9 +329,9 @@ void Network::send_topology(const std::string &household) {
   this->notify_topology_(household);
 }
 
-std::vector<std::string> add_large(Network &net, int players) {
+std::vector<std::string> add_large(Network &net, int players, int households) {
   std::vector<std::string> uuids;
-  for (int h = 1; h <= 2; h++) {
+  for (int h = 1; h <= households; h++) {
     const std::string house = "Sonos_S" + std::to_string(h);
     for (int i = 1; i <= players; i++) {
       char uuid[32], name[32];

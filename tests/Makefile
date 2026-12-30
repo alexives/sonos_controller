@@ -22,6 +22,7 @@ FLAGS_coverage := -O0 -fprofile-instr-generate -fcoverage-mapping
 SRCS := $(filter-out $(CORE)/sonos_component.cpp,$(wildcard $(CORE)/*.cpp))
 PLAYERS ?= 32
 DELAY ?= 0
+HOUSEHOLDS ?= 2
 # SCALE=<players in each household> <ms before each reply> <ms that a speaker waits>
 SCALE ?= 32 20 15000
 PROGRAMS := test_core test_discovery test_http test_controller
@@ -65,7 +66,7 @@ build/asan/fake_speakers: build/asan/fake_speakers.o build/asan/fake_sonos.o
 	$(CXX) $(FLAGS_asan) -pthread -o $@ $^
 
 fake: build/asan/fake_speakers
-	./build/asan/fake_speakers $(or $(HOST),$(shell ipconfig getifaddr en0)) $(PLAYERS) $(DELAY)
+	./build/asan/fake_speakers $(or $(HOST),$(shell ipconfig getifaddr en0)) $(PLAYERS) $(DELAY) $(HOUSEHOLDS)
 
 scale: build/asan/test_scale
 	./build/asan/test_scale $(SCALE)

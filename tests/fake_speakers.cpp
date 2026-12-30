@@ -1,7 +1,8 @@
-// Two households of fake speakers in the real network, for a device with a
+// Households of fake speakers in the real network, for a device with a
 // test build (esphome/dial-fake.yaml). No test runs it by itself.
 //
 //   fake_speakers <address of this computer> [players in each household] [ms before each reply]
+//                [households]
 //
 // The player 10.0.<household>.<player> listens on port 20000 + 100 *
 // (household - 1) + player. Port 20000 takes commands, for example with curl:
@@ -24,11 +25,12 @@
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: fake_speakers <address of this computer> [players] [ms before each reply]\n");
+    fprintf(stderr, "usage: fake_speakers <address of this computer> [players] [ms before each reply] [households]\n");
     return 2;
   }
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const int players = argc > 2 ? atoi(argv[2]) : 32;
+  const int households = argc > 4 ? atoi(argv[4]) : 2;
   fake::Network net;
   net.options.listen_host = argv[1];
   net.options.full_topology = net.options.parallel_events = true;
@@ -36,7 +38,7 @@ int main(int argc, char **argv) {
   net.options.event_timeout_ms = 15000;  // as a real speaker
   net.options.resend_after_ms = 4000;
   net.options.reply_delay_ms = argc > 3 ? atoi(argv[3]) : 0;
-  const auto uuids = fake::add_large(net, players);
+  const auto uuids = fake::add_large(net, players, households);
   std::string list;
   for (size_t i = 0; i < uuids.size(); i++) {
     const int house = static_cast<int>(i) / players, player = static_cast<int>(i) % players + 1;
@@ -53,7 +55,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "cannot listen on %s:20000\n", argv[1]);
     return 1;
   }
-  printf("2 x %d players on %s, commands on port 20000\n", players, argv[1]);
+  printf("%d x %d players on %s, commands on port 20000\n", households, players, argv[1]);
   size_t song = 0;
   int names = 0;
   while (true) {
@@ -76,7 +78,7 @@ int main(int argc, char **argv) {
                "new subscriptions in %lld ms; now %zu of %d subscriptions, %s\n",
                s.requests, s.events, s.lost, s.resent, static_cast<long long>(s.longest_event_ms), s.largest_event,
                static_cast<long long>(s.last_subscribe_ms - s.first_subscribe_ms), net.subscriptions(),
-               2 * (3 * players + 3), net.idle() ? "idle" : "events wait");
+               households * (3 * players + 3), net.idle() ? "idle" : "events wait");
       body = out;
     } else if (path == "GET /each" || path == "GET /all") {
       song ^= 1;
