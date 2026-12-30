@@ -461,6 +461,15 @@ void Controller::discover_() {
       found[hh] = p.ip;
   }
   this->household_ip_ = found;
+  // Forget the players that are gone, or this map grows with each discovery.
+  std::set<std::string> current;
+  for (const auto &p : players)
+    current.insert(p.uuid);
+  for (const auto &hk : this->topology_)
+    for (const auto &r : hk.second.rooms)
+      current.insert(r.uuid);
+  for (auto it = this->household_of_uuid_.begin(); it != this->household_of_uuid_.end();)
+    it = current.count(it->first) ? std::next(it) : this->household_of_uuid_.erase(it);
   for (const auto &kv : this->household_ip_)
     this->read_household_(kv.first, kv.second);
 }
@@ -1087,13 +1096,15 @@ void Controller::handle_ssdp_(const SsdpNotify &n) {
   }
   std::lock_guard<std::mutex> g(this->lock_);
   for (auto &r : this->state_.rooms) {
-    if (r.uuid == n.uuid && r.online) {
+    if (r.uuid != n.uuid)
+      continue;  // any device can send a byebye: keep nothing for an unknown room
+    this->last_seen_[n.uuid] = 0;
+    if (r.online) {
       r.online = false;
       this->log_(LogLevel::INFO, "%s said byebye; offline", r.label.c_str());
       this->note_(Change::TOPOLOGY, "");
     }
   }
-  this->last_seen_[n.uuid] = 0;
 }
 
 void Controller::seen_(const std::string &ip) {

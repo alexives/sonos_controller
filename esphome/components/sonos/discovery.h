@@ -3,7 +3,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -15,32 +14,41 @@ struct DiscoveredPlayer {
   std::string household;  // from SSDP X-RINCON-HOUSEHOLD, else empty
 };
 
-// What the mDNS answers said. Any device on the network can send them, so what
-// is kept has a limit: records past it are ignored. 64 players need about 24 KB.
-struct MdnsRecords {
-  static constexpr size_t MAX_INSTANCES = 128;
-  static constexpr size_t MAX_BYTES = 32 * 1024;
-
-  struct Instance {
-    std::string name;
-    std::string from;  // the address that sent the answer
-  };
-  std::vector<Instance> instances;                // from PTR, each name once
-  std::map<std::string, std::string> srv_target;  // instance -> host
-  std::map<std::string, std::string> a;           // host -> ip
-  size_t bytes = 0;                               // text, and an estimate for each record
+// Any device on the network can answer a search, so what one search keeps has
+// limits: answers past them are ignored. One sender gets half at most, so it
+// cannot keep the players of the others out. 64 players fit in that half, for
+// a router that passes on the answers from another network.
+struct DiscoveryLimits {
+  static constexpr size_t PLAYERS = 128;
+  static constexpr size_t BYTES = 32 * 1024;  // text, and an estimate for each player
+  static constexpr size_t SENDER_PLAYERS = PLAYERS / 2;
+  static constexpr size_t SENDER_BYTES = BYTES / 2;
 };
 
-// Adds the records of one mDNS packet, sent by `from`.
-void parse_mdns(const uint8_t *pkt, size_t len, const std::string &from, MdnsRecords &recs);
+// One player in the mDNS answers of one sender.
+struct MdnsInstance {
+  std::string name;  // from PTR
+  std::string from;  // the address that sent the answer
+  std::string host;  // from SRV
+  std::string ip;    // from A
+};
+
+// Adds the players of one mDNS packet, sent by `from`. SRV and A records count
+// only for a player that the same sender named, in this packet or before.
+void parse_mdns(const uint8_t *pkt, size_t len, const std::string &from, std::vector<MdnsInstance> &found);
 
 // Sends one mDNS PTR query for _sonos._tcp.local and collects answers for
 // `timeout_ms`. Players come from the A and SRV records.
 std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error = nullptr);
 
-// Adds the player of one SSDP search reply, sent by `from`, with the limits of
-// MdnsRecords. Ignores devices that are not a ZonePlayer.
-void parse_ssdp_reply(const std::string &msg, const std::string &from, std::vector<DiscoveredPlayer> &players);
+struct SsdpPlayer {
+  DiscoveredPlayer player;
+  std::string from;  // the address that sent the reply
+};
+
+// Adds the player of one SSDP search reply, sent by `from`. Ignores devices
+// that are not a ZonePlayer.
+void parse_ssdp_reply(const std::string &msg, const std::string &from, std::vector<SsdpPlayer> &found);
 
 // Sends SSDP M-SEARCH for urn:schemas-upnp-org:device:ZonePlayer:1 (twice)
 // and collects replies for `timeout_ms`.
