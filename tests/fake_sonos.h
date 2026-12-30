@@ -74,10 +74,36 @@ struct Speaker {
   bool hidden() const { return !this->pair_of.empty() || !this->satellite_of.empty(); }
 };
 
+// How the network behaves. Set before start().
+struct Options {
+  bool full_topology = false;  // a room list with every attribute, as large as a recorded one
+  // Each speaker sends its own events, one after the other, at the same time
+  // as the other speakers. False: one speaker at a time, for every speaker.
+  bool parallel_events = false;
+  int event_timeout_ms = 2000;  // for the connection, and again for the reply; then the event is lost
+  // A Mac resets a connection when too many wait to be accepted. The chip
+  // (lwIP) ignores it, and the speaker's system tries again after 1, 2, 4 s.
+  // True: a reset connection is tried again at those times.
+  bool retry_reset = false;
+  int reply_delay_ms = 0;       // before each reply
+};
+
+struct Stats {
+  size_t requests = 0;
+  size_t events = 0, lost = 0;       // sent, and those of them with no 200 reply
+  size_t retried = 0;                // connections tried again (retry_reset)
+  size_t largest_event = 0;          // body, bytes
+  size_t largest_reply = 0;          // body, bytes
+  int64_t longest_event_ms = 0;      // from the connection to the reply
+  int64_t first_subscribe_ms = 0, last_subscribe_ms = 0;  // steady clock; new ones only
+};
+
 class Network {
  public:
   Network();
   ~Network();
+
+  Options options;
 
   Speaker &add(const std::string &uuid, const std::string &ip, const std::string &name, const std::string &household);
   void start();
@@ -103,6 +129,7 @@ class Network {
   void leave(const std::string &uuid);  // from another app; a coordinator hands its group on
 
   size_t subscriptions();
+  Stats take_stats();  // since the last call
   bool idle();  // no event waits to go out
 
  private:
@@ -112,7 +139,7 @@ class Network {
     uint32_t seq;
   };
   struct Notify {
-    std::string sid, body;
+    std::string sid, body, uuid;
   };
   struct House {
     std::vector<Favorite> favorites, next_favorites;
@@ -143,7 +170,7 @@ class Network {
   Reply handle_(Speaker &s, const Request &rq);
   Reply soap_(Speaker &s, const std::string &service, const std::string &action, const std::string &body);
   Reply subscribe_(Speaker &s, const std::string &service, const Request &rq);
-  void send_loop_();
+  void send_loop_(const std::string &uuid);  // the events of this speaker; empty: of all
 
   Speaker &coord_(Speaker &s) { return this->speakers_.at(s.coordinator); }
   std::vector<Speaker *> members_(const std::string &coordinator);
@@ -174,14 +201,15 @@ class Network {
   std::vector<Sub> subs_;
   std::deque<Notify> out_;
   std::string only_sid_;  // notify_() for one new subscriber
-  bool sending_ = false;
+  int sending_ = 0;
+  Stats stats_;
   uint32_t next_sid_ = 1;
-  std::thread sender_;
+  std::vector<std::thread> senders_;
 };
 
 // Raw sockets, also for the HTTP tests.
 int listen_local(uint16_t &port);  // on 127.0.0.1, a free port; -1 on failure
-int connect_local(uint16_t port);
+int connect_local(uint16_t port, int timeout_ms = 0);  // 0: the limit of the system
 bool send_text(int fd, const std::string &data);
 std::string read_all(int fd, int timeout_ms = 3000);  // to close or timeout
 

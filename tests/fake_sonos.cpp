@@ -2,10 +2,13 @@
 
 #include <arpa/inet.h>
 #include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -82,6 +85,11 @@ void set_timeout(int fd, int ms) {
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+int64_t steady_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 }  // namespace
 
 // ---- Sockets ----
@@ -99,16 +107,27 @@ int listen_local(uint16_t &port) {
   return fd;
 }
 
-int connect_local(uint16_t port) {
+int connect_local(uint16_t port, int timeout_ms) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in a{};
   a.sin_family = AF_INET;
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   a.sin_port = htons(port);
-  if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0) {
+  const int flags = fcntl(fd, F_GETFL, 0);
+  if (timeout_ms > 0)
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  bool ok = ::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0;
+  if (!ok && timeout_ms > 0 && errno == EINPROGRESS) {
+    pollfd p{fd, POLLOUT, 0};
+    int err = 0;
+    socklen_t len = sizeof(err);
+    ok = ::poll(&p, 1, timeout_ms) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+  }
+  if (!ok) {
     ::close(fd);
     return -1;
   }
+  fcntl(fd, F_SETFL, flags);
   return fd;
 }
 
@@ -149,8 +168,8 @@ Network::~Network() {
   for (auto &s : this->servers_)
     if (s.second.thread.joinable())
       s.second.thread.join();
-  if (this->sender_.joinable())
-    this->sender_.join();
+  for (auto &t : this->senders_)
+    t.join();
   for (auto &s : this->servers_)
     ::close(s.second.fd);
 }
@@ -174,7 +193,12 @@ void Network::start() {
       abort();
     srv.thread = std::thread([this, uuid = kv.first, fd = srv.fd] { this->serve_(uuid, fd); });
   }
-  this->sender_ = std::thread([this] { this->send_loop_(); });
+  if (!this->options.parallel_events) {
+    this->senders_.emplace_back([this] { this->send_loop_(""); });
+    return;
+  }
+  for (auto &kv : this->speakers_)
+    this->senders_.emplace_back([this, uuid = kv.first] { this->send_loop_(uuid); });
 }
 
 void Network::with(const std::string &uuid, const std::function<void(Speaker &)> &fn) {
@@ -214,7 +238,12 @@ size_t Network::subscriptions() {
 
 bool Network::idle() {
   std::lock_guard<std::mutex> g(this->lock_);
-  return this->out_.empty() && !this->sending_;
+  return this->out_.empty() && this->sending_ == 0;
+}
+
+Stats Network::take_stats() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return std::exchange(this->stats_, Stats{});
 }
 
 // ---- Changes that a person or another app makes ----
@@ -327,11 +356,20 @@ void Network::leave_(Speaker &s) {
 }
 
 std::string Network::topology_(const std::string &household) {
-  auto member = [](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
+  // The rest of what a player of today sends, with values of the usual length.
+  const std::string rest =
+      !this->options.full_topology
+          ? ""
+          : " MinCompatibleVersion=\"84.0-00000\" LegacyCompatibleVersion=\"58.0-00000\" TVConfigurationError=\"0\" "
+            "HdmiCecAvailable=\"0\" ConnectionType=\"1\" ChannelFreq=\"5180\" BehindWifiExtender=\"0\" "
+            "WifiEnabled=\"1\" EthLink=\"0\" Orientation=\"0\" RoomCalibrationState=\"4\" SecureRegState=\"3\" "
+            "VoiceConfigState=\"0\" MicEnabled=\"0\" HeadphoneSwapActive=\"0\" AirPlayEnabled=\"1\" "
+            "LineInActiveMask=\"0\" MoreInfo=\"\" SSLPort=\"1443\" HHSSLPort=\"1843\"";
+  auto member = [&rest](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
     return std::string("<") + tag + " UUID=\"" + s.uuid + "\" Location=\"http://" + s.ip +
            ":1400/xml/device_description.xml\" ZoneName=\"" + esc(s.name) +
            "\" Icon=\"\" Configuration=\"1\" SoftwareVersion=\"85.0-64200\" SWGen=\"2\"" + more +
-           " BootSeq=\"33\" WirelessMode=\"1\" IdleState=\"1\"" +
+           " BootSeq=\"33\" WirelessMode=\"1\" IdleState=\"1\"" + rest +
            (inner.empty() ? "/>" : ">" + inner + "</" + tag + ">");
   };
   std::string out = "<ZoneGroupState><ZoneGroups>";
@@ -428,7 +466,7 @@ void Network::notify_(const Speaker &s, const std::string &service, const Vars &
   body += "</e:propertyset>";
   for (const auto &sub : this->subs_)
     if (sub.uuid == s.uuid && sub.service == service && (this->only_sid_.empty() || this->only_sid_ == sub.sid))
-      this->out_.push_back({sub.sid, body});
+      this->out_.push_back({sub.sid, body, sub.uuid});
   this->wake_.notify_all();
 }
 
@@ -481,21 +519,25 @@ void Network::initial_event_(Speaker &s, const std::string &service, const std::
   this->only_sid_.clear();
 }
 
-// One thread sends every event, so that a speaker's own replies never wait
-// for the controller to read an event.
-void Network::send_loop_() {
+// Threads of their own send the events, so that a speaker's own replies never
+// wait for the controller to read an event.
+void Network::send_loop_(const std::string &uuid) {
   std::unique_lock<std::mutex> g(this->lock_);
   while (true) {
-    this->sending_ = false;
-    this->wake_.wait(g, [this] { return this->stop_ || !this->out_.empty(); });
+    auto next = this->out_.end();
+    this->wake_.wait(g, [&] {
+      next = std::find_if(this->out_.begin(), this->out_.end(),
+                          [&](const Notify &n) { return uuid.empty() || n.uuid == uuid; });
+      return this->stop_ || next != this->out_.end();
+    });
     if (this->stop_)
       return;
-    Notify n = std::move(this->out_.front());
-    this->out_.pop_front();
+    Notify n = std::move(*next);
+    this->out_.erase(next);
     auto sub = std::find_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.sid == n.sid; });
     if (sub == this->subs_.end())
       continue;
-    this->sending_ = true;
+    this->sending_++;
     std::string msg = "NOTIFY " + sub->path + " HTTP/1.1\r\nHOST: " + sub->host + ":" + std::to_string(sub->port) +
                       "\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: " + sub->sid +
                       "\r\nSEQ: " + std::to_string(sub->seq++) + "\r\nCONTENT-LENGTH: " +
@@ -503,13 +545,35 @@ void Network::send_loop_() {
     uint16_t port = sub->port;
     g.unlock();
     std::string reply;
-    int fd = connect_local(port);
-    if (fd >= 0) {
-      if (send_text(fd, msg))
-        reply = read_all(fd, 2000);
-      ::close(fd);
+    const int64_t t0 = steady_ms();
+    size_t retried = 0;
+    for (int64_t wait = 1000;; wait *= 2, retried++) {
+      const int64_t tried = steady_ms();
+      int fd = connect_local(port, this->options.event_timeout_ms);
+      if (fd >= 0) {
+        set_timeout(fd, this->options.event_timeout_ms);
+        if (send_text(fd, msg))
+          reply = read_all(fd, this->options.event_timeout_ms);
+        ::close(fd);
+      }
+      // Not by errno: a reset can also look like a failed connect or a close.
+      const bool reset = reply.empty() && steady_ms() - tried < this->options.event_timeout_ms;
+      if (!reset || !this->options.retry_reset || steady_ms() - t0 + wait > this->options.event_timeout_ms)
+        break;
+      g.lock();
+      const bool stop = this->wake_.wait_for(g, std::chrono::milliseconds(wait), [this] { return this->stop_; });
+      g.unlock();
+      if (stop)
+        break;
     }
+    const int64_t took = steady_ms() - t0;
     g.lock();
+    this->sending_--;
+    this->stats_.events++;
+    this->stats_.largest_event = std::max(this->stats_.largest_event, n.body.size());
+    this->stats_.longest_event_ms = std::max(this->stats_.longest_event_ms, took);
+    this->stats_.retried += retried;
+    this->stats_.lost += reply.find(" 200 ") == std::string::npos;
     if (reply.find(" 412 ") != std::string::npos)
       this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(),
                                        [&](const Sub &s) { return s.sid == n.sid; }),
@@ -569,12 +633,16 @@ void Network::handle_client_(const std::string &uuid, int fd) {
     buf.append(chunk, static_cast<size_t>(n));
   }
   rq.body = buf.substr(head + 4, want);
+  if (this->options.reply_delay_ms > 0)
+    std::this_thread::sleep_for(std::chrono::milliseconds(this->options.reply_delay_ms));
 
   Reply rp;
   {
     std::unique_lock<std::mutex> g(this->lock_);
     Speaker &s = this->speakers_.at(uuid);
     rp = this->handle_(s, rq);
+    this->stats_.requests++;
+    this->stats_.largest_reply = std::max(this->stats_.largest_reply, rp.body.size());
     if (rp.fault == Fault::HANG) {
       this->wake_.wait(g, [&] { return this->stop_ || s.fault != Fault::HANG; });
       return;
@@ -689,6 +757,9 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
     sid = "uuid:" + s.uuid + "_sub" + std::to_string(this->next_sid_++);
     this->subs_.push_back({sid, s.uuid, service, cb.substr(8, colon - 8), cb.substr(slash, cb.size() - slash - 1),
                            static_cast<uint16_t>(atoi(cb.c_str() + colon + 1)), 0});
+    this->stats_.last_subscribe_ms = steady_ms();
+    if (this->stats_.first_subscribe_ms == 0)
+      this->stats_.first_subscribe_ms = this->stats_.last_subscribe_ms;
     this->initial_event_(s, service, sid);
   }
   rp.headers = {{"SID", sid}, {"TIMEOUT", header("timeout")}};

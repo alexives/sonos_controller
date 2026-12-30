@@ -3,6 +3,7 @@
 #   make -C tests asan        with address and undefined-behavior checks
 #   make -C tests tsan        with data race checks
 #   make -C tests coverage    a table, and build/coverage/index.html
+#   make -C tests scale       measures two households of 32 players; not in check
 #   make -C tests floor       raises the coverage floor to what is measured
 # TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
 # quarantined ones too.
@@ -16,6 +17,8 @@ FLAGS_coverage := -O0 -fprofile-instr-generate -fcoverage-mapping
 
 # The protocol core only; sonos_component.cpp is the ESPHome layer.
 SRCS := $(filter-out $(CORE)/sonos_component.cpp,$(wildcard $(CORE)/*.cpp))
+# SCALE=<players in each household> <ms before each reply> <ms that a speaker waits>
+SCALE ?= 32 20 30000
 PROGRAMS := test_core test_http test_controller
 # The recordings are private; the fixtures are made from them.
 RECORDED := $(if $(wildcard fixtures/*.xml),fixtures) $(if $(wildcard replies/*.xml),replies)
@@ -50,10 +53,13 @@ coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
 	LLVM_PROFILE_FILE=build/coverage/controller.profraw ./build/coverage/test_controller
 	python3 coverage.py $(CXX) $(COVERAGE_ARGS)
 
+scale: build/asan/test_scale
+	./build/asan/test_scale $(SCALE)
+
 floor:
 	@$(MAKE) --no-print-directory coverage COVERAGE_ARGS=--raise
 
 clean:
 	rm -rf build
 
-.PHONY: check asan tsan coverage floor clean
+.PHONY: check scale asan tsan coverage floor clean
