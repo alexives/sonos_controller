@@ -20,6 +20,8 @@ namespace sonos_core {
 
 namespace {
 
+constexpr size_t MAX_HEADERS = 64;
+
 std::string lower(std::string s) {
   for (auto &c : s)
     if (c >= 'A' && c <= 'Z')
@@ -91,22 +93,25 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
 
 // Whether a body of `size` fits in RAM with the decoded copies its parser
 // makes. A chip with no PSRAM can be short for a moment (a picture decodes):
-// waits up to 3 s. A failed allocation restarts the chip, so ask first.
-// `held`: what the body already uses of that. `size` is at most
-// HTTP_MAX_BODY, so the sums cannot overflow.
-bool wait_for_memory(size_t size, size_t held = 0) {
+// waits while `tries` (50 ms each) are left. A failed allocation restarts the
+// chip, so ask first. `held`: what the body already uses of that. `size` is at
+// most HTTP_MAX_BODY, so the sums cannot overflow.
+bool wait_for_memory(size_t size, int &tries, size_t held = 0) {
 #ifdef ESP_PLATFORM
   if (size < 4096)
     return true;
-  for (int i = 0; i < 60; i++) {
+  while (true) {
     if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) > size + 1024 &&
         heap_caps_get_free_size(MALLOC_CAP_8BIT) + held > 3 * size + 8192)
       return true;
+    if (tries <= 0)
+      return false;
+    tries--;
     usleep(50000);
   }
-  return false;
 #else
   (void) size;
+  (void) tries;
   (void) held;
   return true;
 #endif
@@ -115,7 +120,7 @@ bool wait_for_memory(size_t size, size_t held = 0) {
 // Makes room in `body` for `more` bytes, or returns false: the body is over
 // HTTP_MAX_BODY, or the RAM is short. Grows in steps of 4 KB and not with
 // reserve(), which can double the capacity.
-bool make_room(std::string &body, size_t more, std::string *error) {
+bool make_room(std::string &body, size_t more, int &tries, std::string *error) {
   if (more > HTTP_MAX_BODY || body.size() > HTTP_MAX_BODY - more) {
     set_error(error, "body too large");
     return false;
@@ -124,7 +129,8 @@ bool make_room(std::string &body, size_t more, std::string *error) {
   if (need <= body.capacity())
     return true;
   const size_t size = (need + 4095) / 4096 * 4096;
-  if (!wait_for_memory(size, body.capacity())) {
+  // A small body needs no check: `need`, because `size` is never under 4 KB.
+  if (need >= 4096 && !wait_for_memory(size, tries, body.capacity())) {
     set_error(error, "no memory for a body of " + std::to_string(need) + " bytes");
     return false;
   }
@@ -171,8 +177,14 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
     if (colon == std::string::npos)
       continue;
     headers[lower(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+    // Each one takes far more memory than its text.
+    if (headers.size() > MAX_HEADERS) {
+      set_error(error, "too many headers");
+      return false;
+    }
   }
 
+  int tries = 60;  // 3 s of waits for memory in all, however the body grows
   auto te = headers.find("transfer-encoding");
   auto cl = headers.find("content-length");
   if (te != headers.end() && lower(te->second).find("chunked") != std::string::npos) {
@@ -201,7 +213,7 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
       raw.erase(0, line_end + 2);
       if (left == 0)
         break;
-      if (!make_room(body, left, error))
+      if (!make_room(body, left, tries, error))
         return false;
       while (left > 0) {
         if (raw.empty() && !receive())
@@ -223,31 +235,31 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
       set_error(error, "body too large");
       return false;
     }
-    if (!wait_for_memory(want)) {
+    if (!wait_for_memory(want, tries)) {
       set_error(error, "no memory for a body of " + std::to_string(want) + " bytes");
       return false;
     }
     // The full size at once: growth by doubling needs up to three times it.
     body.reserve(want);
-    body = rest;
+    // Bytes past the length are dropped: they would make the body grow.
+    body.append(rest, 0, want);
     while (body.size() < want) {
       ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
       if (n <= 0) {
         set_error(error, "body cut short");
         return false;
       }
-      body.append(chunk, static_cast<size_t>(n));
+      body.append(chunk, std::min(static_cast<size_t>(n), want - body.size()));
     }
-    body.resize(want);
   } else if (read_to_close) {
-    if (!make_room(body, rest.size(), error))
+    if (!make_room(body, rest.size(), tries, error))
       return false;
     body.append(rest);
     while (true) {
       ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
       if (n <= 0)
         break;
-      if (!make_room(body, static_cast<size_t>(n), error))
+      if (!make_room(body, static_cast<size_t>(n), tries, error))
         return false;
       body.append(chunk, static_cast<size_t>(n));
     }

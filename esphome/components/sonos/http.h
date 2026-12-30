@@ -74,7 +74,7 @@ class HttpServer {
   // Waits up to `timeout_ms` for connections and handles each one.
   // Returns the number of requests handled.
   int poll(int timeout_ms, const Handler &handler);
-  // Requests that could not be read (cut short, over HTTP_MAX_BODY, or too large for the RAM).
+  // Requests that could not be read (cut short, over a limit, or too large for the RAM).
   uint32_t failed() const { return this->failed_; }
 
  private:

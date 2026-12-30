@@ -216,6 +216,34 @@ void test_chunked_too_large() {
   CHECK(s.handled == 1 && s.request.body == "abc" && server.failed() == failed);
 }
 
+// More bytes than the stated length: they are dropped, and the body does not
+// grow past the memory that was asked for (a string doubles when it grows).
+void test_extra_bytes() {
+  const std::string text(31000, 'x');
+  Result r = get({"HTTP/1.1 200 OK\r\nContent-Length: 30000\r\n\r\n" + text});
+  CHECK(r.ok && r.resp.body == text.substr(0, 30000) && r.resp.body.capacity() < 31000);
+  r = get({"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + text.substr(0, 800)});  // with the headers
+  CHECK(r.ok && r.resp.body == text.substr(0, 100) && r.resp.body.capacity() < 200);
+}
+
+// Each header takes far more memory than its text.
+void test_many_headers() {
+  auto message = [](int count) {
+    std::string s = "NOTIFY / HTTP/1.1\r\n";
+    for (int i = 0; i < count; i++)
+      s += "h" + std::to_string(i) + ":\r\n";
+    return s + "\r\n";
+  };
+  HttpServer server;
+  CHECK(server.start(0));
+  Sent s = send_to(server, message(64));
+  CHECK(s.handled == 1 && s.request.headers.size() == 64 && server.failed() == 0);
+  s = send_to(server, message(65));
+  CHECK(s.handled == 0 && server.failed() == 1);
+  s = send_to(server, message(1500));
+  CHECK(s.handled == 0 && server.failed() == 2);
+}
+
 const Test TESTS[] = {
     {"replies", test_replies},
     {"broken_replies", test_broken_replies},
@@ -225,6 +253,8 @@ const Test TESTS[] = {
     {"huge_length", test_huge_length},
     {"size_limit", test_size_limit},
     {"chunked_too_large", test_chunked_too_large},
+    {"extra_bytes", test_extra_bytes},
+    {"many_headers", test_many_headers},
 };
 
 }  // namespace
