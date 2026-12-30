@@ -45,9 +45,12 @@ bool get_household_id(const std::string &ip, std::string &out, std::string *erro
 }
 
 bool get_zone_group_state(const std::string &ip, Topology &out, std::string *error) {
-  SoapResult r;
-  if (!call(ip, Service::ZONE_GROUP_TOPOLOGY, "GetZoneGroupState", {}, r, error))
+  SoapResult r = soap_call(ip, Service::ZONE_GROUP_TOPOLOGY, "GetZoneGroupState", {}, 4000, zone_group_filter());
+  if (!r.ok) {
+    if (error != nullptr)
+      *error = "GetZoneGroupState: " + r.error;
     return false;
+  }
   if (!parse_zone_group_state(r.get("ZoneGroupState"), out)) {
     if (error != nullptr)
       *error = "GetZoneGroupState: no ZoneGroups in reply";

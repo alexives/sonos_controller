@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include "clock.h"
+#include "topology.h"
 #include "xml.h"
 
 namespace sonos_core {
@@ -140,6 +141,13 @@ bool GenaClient::is_subscribed(const std::string &ip, Service service) const {
 
 void GenaClient::poll(int timeout_ms, const Callback &on_event,
                       const std::function<void(const std::string &, Service)> &on_lost) {
+  auto choose = [this](const std::map<std::string, std::string> &headers) -> BodyFilter {
+    auto sid = headers.find("sid");
+    for (const auto &s : this->subs_)
+      if (sid != headers.end() && s.sid == sid->second && s.service == Service::ZONE_GROUP_TOPOLOGY)
+        return zone_group_filter();
+    return nullptr;
+  };
   this->server_.poll(timeout_ms, [&](const HttpRequest &req) {
     if (req.method != "NOTIFY")
       return 405;
@@ -152,13 +160,15 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
       ev.service = s.service;
       ev.sid = sid;
       ev.seq = req.headers.count("seq") ? static_cast<uint32_t>(strtoul(req.headers.at("seq").c_str(), nullptr, 10)) : 0;
+      ev.size = req.received;
+      ev.kept = req.body.size();
       parse_notify_body(req.body, ev);
       if (on_event)
         on_event(ev);
       return 200;
     }
     return 412;  // unknown SID: Precondition Failed, the speaker drops it
-  });
+  }, choose);
 
   int64_t now = now_ms();
   for (size_t i = 0; i < this->subs_.size();) {

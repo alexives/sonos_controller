@@ -75,7 +75,7 @@ void soap_parse_reply(const std::string &action, int http_status, const std::str
 }
 
 SoapResult soap_call(const std::string &ip, Service service, const std::string &action, const Args &args,
-                     int timeout_ms) {
+                     int timeout_ms, BodyFilter filter) {
   const ServiceInfo &svc = service_info(service);
   SoapResult result;
   std::string body = soap_envelope(svc, action, args);
@@ -85,7 +85,7 @@ SoapResult soap_call(const std::string &ip, Service service, const std::string &
   };
   HttpResponse resp;
   std::string err;
-  if (!http_request(ip, 1400, "POST", svc.control, headers, body, resp, timeout_ms, &err)) {
+  if (!http_request(ip, 1400, "POST", svc.control, headers, body, resp, timeout_ms, &err, std::move(filter))) {
     result.error = err;
     return result;
   }
