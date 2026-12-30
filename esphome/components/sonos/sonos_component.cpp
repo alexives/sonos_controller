@@ -5,6 +5,9 @@
 #include "esphome/core/log.h"
 
 #include <cstring>
+#ifdef USE_HOST
+#include <thread>
+#endif
 
 namespace esphome::sonos {
 
@@ -34,6 +37,10 @@ void SonosComponent::setup() {
     ESP_LOGE(TAG, "Could not start the worker task");
     this->mark_failed();
   }
+#endif
+#ifdef USE_HOST
+  // The UI tests (tests/ui).
+  std::thread(&SonosComponent::task_trampoline, this).detach();
 #endif
 }
 
