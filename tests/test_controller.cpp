@@ -815,7 +815,7 @@ const Test TESTS[] = {
     {"unknown_event", test_unknown_event},
     {"offline_by_silence", test_offline_by_silence},
     {"byebye", test_byebye},
-    {"volume_after_return", test_volume_after_return, "a room that returns has no volume for 2 minutes"},
+    {"volume_after_return", test_volume_after_return},
     {"events_after_restart", test_events_after_restart},
     {"restart_without_byebye", test_restart_without_byebye},
     {"restart_retries", test_restart_retries},
