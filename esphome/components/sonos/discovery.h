@@ -1,6 +1,9 @@
 // Finds Sonos players: mDNS _sonos._tcp first, SSDP ZonePlayer as a fallback.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -11,6 +14,25 @@ struct DiscoveredPlayer {
   std::string uuid;       // RINCON_..., empty if the source did not say
   std::string household;  // from SSDP X-RINCON-HOUSEHOLD, else empty
 };
+
+// What the mDNS answers said. Any device on the network can send them, so what
+// is kept has a limit: records past it are ignored. 64 players need about 24 KB.
+struct MdnsRecords {
+  static constexpr size_t MAX_INSTANCES = 128;
+  static constexpr size_t MAX_BYTES = 32 * 1024;
+
+  struct Instance {
+    std::string name;
+    std::string from;  // the address that sent the answer
+  };
+  std::vector<Instance> instances;                // from PTR, each name once
+  std::map<std::string, std::string> srv_target;  // instance -> host
+  std::map<std::string, std::string> a;           // host -> ip
+  size_t bytes = 0;                               // text, and an estimate for each record
+};
+
+// Adds the records of one mDNS packet, sent by `from`.
+void parse_mdns(const uint8_t *pkt, size_t len, const std::string &from, MdnsRecords &recs);
 
 // Sends one mDNS PTR query for _sonos._tcp.local and collects answers for
 // `timeout_ms`. Players come from the A and SRV records.

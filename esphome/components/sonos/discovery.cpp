@@ -66,6 +66,9 @@ void put_name(std::string &pkt, const char *dotted) {
   pkt += '\0';
 }
 
+// The longest DNS name as text (RFC 1035: 255 bytes with the length bytes).
+constexpr size_t MAX_NAME = 253;
+
 // Reads a (possibly compressed) DNS name at `off`. Moves `off` past it.
 bool read_name(const uint8_t *pkt, size_t len, size_t &off, std::string &out) {
   out.clear();
@@ -91,6 +94,8 @@ bool read_name(const uint8_t *pkt, size_t len, size_t &off, std::string &out) {
     }
     if (pos + 1 + l > len)
       return false;
+    if (out.size() + (out.empty() ? 0 : 1) + l > MAX_NAME)
+      return false;
     if (!out.empty())
       out += '.';
     out.append(reinterpret_cast<const char *>(pkt + pos + 1), l);
@@ -101,13 +106,42 @@ bool read_name(const uint8_t *pkt, size_t len, size_t &off, std::string &out) {
 
 uint16_t rd16(const uint8_t *p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
 
-struct MdnsRecords {
-  std::map<std::string, std::string> srv_target;  // instance -> host
-  std::map<std::string, std::string> a;           // host -> ip
-  std::vector<std::string> instances;             // from PTR
-};
+// Counts `n` more bytes. False: that is past the limit, so do not keep them.
+bool take_bytes(MdnsRecords &recs, size_t n) {
+  if (recs.bytes + n > MdnsRecords::MAX_BYTES)
+    return false;
+  recs.bytes += n;
+  return true;
+}
 
-void parse_mdns(const uint8_t *pkt, size_t len, MdnsRecords &recs) {
+// What a record needs on the heap besides its text, about.
+constexpr size_t RECORD_BYTES = 64;
+
+void add_instance(MdnsRecords &recs, const std::string &name, const std::string &from) {
+  for (const auto &i : recs.instances) {
+    if (i.name == name)
+      return;
+  }
+  if (recs.instances.size() < MdnsRecords::MAX_INSTANCES &&
+      take_bytes(recs, RECORD_BYTES + name.size() + from.size()))
+    recs.instances.push_back({name, from});
+}
+
+// The last value for a name wins.
+void set_record(MdnsRecords &recs, std::map<std::string, std::string> &map, const std::string &name,
+                const std::string &value) {
+  auto it = map.find(name);
+  if (it == map.end()) {
+    if (take_bytes(recs, RECORD_BYTES + name.size() + value.size()))
+      map.emplace(name, value);
+  } else if (value.size() <= it->second.size() || take_bytes(recs, value.size() - it->second.size())) {
+    it->second = value;
+  }
+}
+
+}  // namespace
+
+void parse_mdns(const uint8_t *pkt, size_t len, const std::string &from, MdnsRecords &recs) {
   if (len < 12)
     return;
   uint16_t qd = rd16(pkt + 4), an = rd16(pkt + 6), ns = rd16(pkt + 8), ar = rd16(pkt + 10);
@@ -132,20 +166,22 @@ void parse_mdns(const uint8_t *pkt, size_t len, MdnsRecords &recs) {
       std::string target;
       size_t t = rd;
       if (read_name(pkt, len, t, target) && name == "_sonos._tcp.local")
-        recs.instances.push_back(target);
+        add_instance(recs, target, from);
     } else if (type == 33 && rdlen > 6) {  // SRV
       std::string target;
       size_t t = rd + 6;
       if (read_name(pkt, len, t, target))
-        recs.srv_target[name] = target;
+        set_record(recs, recs.srv_target, name, target);
     } else if (type == 1 && rdlen == 4) {  // A
       char ip[INET_ADDRSTRLEN];
       inet_ntop(AF_INET, pkt + rd, ip, sizeof(ip));
-      recs.a[name] = ip;
+      set_record(recs, recs.a, name, ip);
     }
     off += rdlen;
   }
 }
+
+namespace {
 
 // "RINCON_347E5CAAAAAA01400@Kitchen._sonos._tcp.local" -> "RINCON_347E5CAAAAAA01400"
 std::string uuid_from_instance(const std::string &instance) {
@@ -212,17 +248,13 @@ std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) 
   send_to(fd, "224.0.0.251", 5353, q);
 
   MdnsRecords recs;
-  std::map<std::string, std::string> instance_from_ip;  // fallback by source address
   int64_t deadline = now_ms() + timeout_ms;
   int64_t resend = now_ms() + timeout_ms / 3;
   bool resent = false;
   while (now_ms() < deadline) {
     int64_t until = resent ? deadline : std::min(deadline, resend);
     receive_until(fd, until, [&](const uint8_t *pkt, size_t len, const std::string &from) {
-      size_t before = recs.instances.size();
-      parse_mdns(pkt, len, recs);
-      for (size_t i = before; i < recs.instances.size(); i++)
-        instance_from_ip[recs.instances[i]] = from;
+      parse_mdns(pkt, len, from, recs);
     });
     if (!resent) {
       send_to(fd, "224.0.0.251", 5353, q);
@@ -233,15 +265,15 @@ std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) 
 
   for (const auto &inst : recs.instances) {
     DiscoveredPlayer p;
-    p.uuid = uuid_from_instance(inst);
-    auto srv = recs.srv_target.find(inst);
+    p.uuid = uuid_from_instance(inst.name);
+    auto srv = recs.srv_target.find(inst.name);
     if (srv != recs.srv_target.end()) {
       auto a = recs.a.find(srv->second);
       if (a != recs.a.end())
         p.ip = a->second;
     }
     if (p.ip.empty())
-      p.ip = instance_from_ip[inst];
+      p.ip = inst.from;  // no A record: the address that answered
     if (!p.ip.empty())
       merge(out, p);
   }
