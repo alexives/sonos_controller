@@ -12,6 +12,8 @@
 #include "check.h"
 #include "fake_sonos.h"
 #include "http.h"
+#include "topology.h"
+#include "xml.h"
 
 using namespace sonos_core;
 
@@ -26,7 +28,7 @@ struct Result {
 // One request to a server that sends `parts`, with a short wait between
 // them, then closes; with `hang` it stays open and silent for a while.
 Result get(const std::vector<std::string> &parts, bool hang = false, const std::string &body = "",
-           int timeout_ms = 250) {
+           int timeout_ms = 250, BodyFilter filter = nullptr) {
   uint16_t port = 0;
   int lfd = fake::listen_local(port);
   Result r;
@@ -49,7 +51,7 @@ Result get(const std::vector<std::string> &parts, bool hang = false, const std::
   });
   try {
     r.ok = http_request("127.0.0.1", port, body.empty() ? "GET" : "POST", "/x", {{"X-Test", "1"}}, body, r.resp,
-                        timeout_ms, &r.error);
+                        timeout_ms, &r.error, std::move(filter));
   } catch (const std::exception &) {
     r.threw = true;
   }
@@ -401,6 +403,78 @@ void test_event_size_limit() {
   }
 }
 
+// ---- The room list of 32 players ----
+
+// As large for each player as an event of a real system: 1650 bytes.
+std::string room_list(int players) {
+  std::string s = "<ZoneGroupState><ZoneGroups>";
+  for (int i = 0; i < players; i++) {
+    const std::string id = "RINCON_" + std::to_string(100000000000 + i) + "01400";
+    s += "<ZoneGroup Coordinator=\"" + id + "\" ID=\"" + id + ":1234567890\"><ZoneGroupMember UUID=\"" + id +
+         "\" Location=\"http://10.0.0." + std::to_string(i + 1) +
+         ":1400/xml/device_description.xml\" ZoneName=\"Room &amp; " + std::to_string(i) + "\" BootSeq=\"77\"";
+    for (int k = 0; k < 45; k++)
+      s += " Attribute" + std::to_string(k) + "=\"12345\"";
+    s += "/></ZoneGroup>";
+  }
+  return "<e:propertyset><e:property><ZoneGroupState>" + xml_escape(s + "</ZoneGroups></ZoneGroupState>") +
+         "</ZoneGroupState></e:property></e:propertyset>";
+}
+
+// On each path, the Dial keeps a small part, and it has every room.
+void test_filter() {
+  const std::string body = room_list(32);
+  CHECK(body.size() > 50000 && body.size() <= HTTP_MAX_EVENT);
+  auto good = [](const std::string &kept) {
+    Topology t;
+    CHECK(kept.capacity() <= 16384);
+    CHECK(parse_zone_group_state(xml_text(kept, "ZoneGroupState"), t) && t.rooms.size() == 32);
+    CHECK(t.rooms.size() == 32 && t.rooms[31].name == "Room & 31" && t.rooms[31].ip == "10.0.0.32");
+  };
+  std::string chunks;
+  for (size_t p = 0; p < body.size(); p += 3000)
+    chunks += chunk_of(body.substr(p, 3000));
+  const std::string length = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body,
+                    chunked = "Transfer-Encoding: chunked\r\n\r\n" + chunks + "0\r\n\r\n";
+  for (const std::string &rest : {length, chunked, "\r\n" + body}) {
+    Result r = get({"HTTP/1.1 200 OK\r\n" + rest}, false, "", 4000, zone_group_filter());
+    CHECK(r.ok);
+    good(r.resp.body);
+  }
+  HttpServer server;
+  CHECK(server.start(0));
+  auto send = [&](const std::string &message, bool filter, HttpRequest &out) {
+    int fd = fake::connect_local(server.port());
+    std::thread sender([&] { fake::send_text(fd, message); });
+    const int handled = server.poll(
+        1000,
+        [&](const HttpRequest &r) {
+          out = r;
+          return 200;
+        },
+        [&](const std::map<std::string, std::string> &) { return filter ? zone_group_filter() : nullptr; });
+    sender.join();
+    ::close(fd);
+    return handled;
+  };
+  for (const std::string &rest : {length, chunked}) {
+    HttpRequest with, without;
+    CHECK(send("NOTIFY / HTTP/1.1\r\n" + rest, true, with) == 1 && with.received == body.size());
+    good(with.body);
+    CHECK(send("NOTIFY / HTTP/1.1\r\n" + rest, false, without) == 1 && without.received == body.size());
+    CHECK(without.body == body);
+  }
+  // The limits are for the bytes on the network, and not for what is kept.
+  const std::string large = room_list(48);
+  HttpRequest none;
+  CHECK(large.size() > HTTP_MAX_EVENT);
+  for (const std::string &rest : {"Content-Length: " + std::to_string(large.size()) + "\r\n\r\n" + large,
+                                  "Transfer-Encoding: chunked\r\n\r\n" + chunk_of(large) + "0\r\n\r\n"})
+    CHECK(send("NOTIFY / HTTP/1.1\r\n" + rest, true, none) == 0);
+  CHECK(server.failed() == 2);
+  CHECK(!get({"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\ncut"}, false, "", 250, zone_group_filter()).ok);
+}
+
 const Test TESTS[] = {
     {"replies", test_replies},
     {"broken_replies", test_broken_replies},
@@ -418,6 +492,7 @@ const Test TESTS[] = {
     {"slow_reply", test_slow_reply},
     {"slow_good_reply", test_slow_good_reply},
     {"event_size_limit", test_event_size_limit},
+    {"filter", test_filter},
 };
 
 }  // namespace

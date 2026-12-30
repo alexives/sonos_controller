@@ -903,8 +903,8 @@ void Controller::handle_event_(const GenaEvent &ev) {
   size_t &largest = this->largest_event_[ev.service];
   if (ev.size > largest) {
     largest = ev.size;
-    this->log_(LogLevel::DEBUG, "Largest %s event so far: %u bytes, from %s", service_info(ev.service).name,
-               (unsigned) ev.size, ev.ip.c_str());
+    this->log_(LogLevel::DEBUG, "Largest %s event so far: %u bytes, %u kept, from %s", service_info(ev.service).name,
+               (unsigned) ev.size, (unsigned) ev.kept, ev.ip.c_str());
   }
   switch (ev.service) {
     case Service::AV_TRANSPORT: {

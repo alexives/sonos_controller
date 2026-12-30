@@ -19,6 +19,10 @@ constexpr size_t HTTP_MAX_BODY = 256 * 1024;
 // 18.1 KB measured for 11 players, so about 53 KB for 32 players.
 constexpr size_t HTTP_MAX_EVENT = 64 * 1024;
 
+// Changes each piece of a body as it arrives, so that only what is needed
+// takes memory. Keeps its own state between the pieces of one body.
+using BodyFilter = std::function<void(std::string &piece)>;
+
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
 struct HttpResponse {
@@ -36,10 +40,10 @@ struct HttpResponse {
 // (Content-Length, chunked, or read to close). Returns false on a socket
 // error or timeout; `error` then says why. `timeout_ms` is for the connection
 // and for each wait for bytes; the whole reply has twice that time, with the
-// waits for memory.
+// waits for memory. HTTP_MAX_BODY applies to the body before `filter`.
 bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms = 4000,
-                  std::string *error = nullptr);
+                  std::string *error = nullptr, BodyFilter filter = nullptr);
 
 #ifndef ESP_PLATFORM
 // Tests send requests for a speaker's address to a local port. The function
@@ -60,7 +64,8 @@ struct HttpRequest {
   std::string method;
   std::string path;
   std::map<std::string, std::string> headers;  // keys in lower case
-  std::string body;
+  std::string body;  // after the filter
+  size_t received = 0;  // size of the body before the filter
   std::string peer_ip;
 };
 
@@ -69,6 +74,8 @@ struct HttpRequest {
 class HttpServer {
  public:
   using Handler = std::function<int(const HttpRequest &)>;
+  // The filter for a request, from its headers; an empty one keeps the body as it is.
+  using ChooseFilter = std::function<BodyFilter(const std::map<std::string, std::string> &headers)>;
 
   ~HttpServer();
   // Port 0 picks a free port. Returns false if the socket cannot be opened.
@@ -79,7 +86,7 @@ class HttpServer {
   // Waits up to `timeout_ms` for connections and handles each one. Takes no
   // new connection after Limits::poll_ms: the rest waits for the next call.
   // Returns the number of requests handled.
-  int poll(int timeout_ms, const Handler &handler);
+  int poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose = nullptr);
   // Requests that could not be read (cut short, over a limit, or too large for the RAM).
   uint32_t failed() const { return this->failed_; }
 
