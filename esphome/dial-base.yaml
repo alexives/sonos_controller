@@ -1,6 +1,7 @@
 # Shared base for the M5 Dial builds, as base.yaml is for the panel: board,
-# WiFi through the captive portal, network flash, time. sonos-dial.yaml adds
-# Sonos, the UI and the settings page; dial-test.yaml measures the RAM.
+# WiFi through the captive portal, time, Sonos, art. sonos-dial.yaml and
+# dial-release.yaml add the UI and the settings page; dial-test.yaml measures
+# the RAM.
 
 substitutions:
   name: sonos-dial
@@ -39,16 +40,6 @@ external_components:
       type: local
       path: components
     components: [sonos, panel_settings, dial_art]
-
-ota:
-  - platform: esphome
-    id: ota_main
-    on_begin:
-      - light.turn_off: {id: backlight, transition_length: 0s}
-    on_error:
-      - light.turn_on: backlight
-
-safe_mode:
 
 sonos:
   id: sonos_ctl

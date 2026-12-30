@@ -1,5 +1,5 @@
-# Compiles every firmware, each on its own runner. No secrets: WiFi and the
-# rest are set on the device.
+# Compiles the firmware that people get, for the panel and the Dial, each on
+# its own runner. No secrets: WiFi and the rest are set on the device.
 name: Firmware
 
 on:
@@ -23,13 +23,18 @@ env:
 
 jobs:
   compile:
+    name: ${{ matrix.name }}
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        config: [release, sonos-panel, sonos-dial]
+        include:
+          - name: Panel Release
+            config: release
+          - name: Dial Release
+            config: dial-release
     steps:
       - uses: actions/checkout@v4
 
