@@ -322,6 +322,10 @@ bool Controller::hold(bool on, int timeout_ms) {
 }
 
 void Controller::step() {
+  struct Observe {
+    explicit Observe(HttpObserver *o) { set_http_observer(o); }
+    ~Observe() { set_http_observer(nullptr); }
+  } observe(this);
   if (this->hold_) {
     this->held_ = true;
     while (this->hold_)
@@ -360,7 +364,9 @@ void Controller::step() {
                 this->room_subscribed_.erase(r.uuid);
       });
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
-  this->run_recovery_();
+  // Not both: each can wait for a speaker, and commands run in between.
+  if (!this->run_recovery_())
+    this->probe_();
 
   now = now_ms();
   if (this->gena_.failed_events() != this->failed_events_) {
@@ -377,7 +383,7 @@ void Controller::step() {
     this->last_resubscribe_ = now_ms();
   }
   if (now - this->last_liveness_ >= 30000) {
-    this->check_liveness_();
+    this->check_silence_();
     this->last_liveness_ = now_ms();
   }
 }
@@ -489,7 +495,6 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
       this->log_(LogLevel::WARN, "Topology from %s: %s", ip.c_str(), err.c_str());
       return false;
     }
-    this->seen_(ip);
   }
   auto old = this->topology_.find(household);
   bool same = old != this->topology_.end() && room_names(old->second) == room_names(topo);
@@ -514,9 +519,12 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
     this->rebuild_layout_();
   }
   // Volume and fixed volume of rooms seen for the first time.
-  for (const auto &r : topo.rooms)
-    if (!known.count(r.uuid))
+  for (const auto &r : topo.rooms) {
+    if (!known.count(r.uuid)) {
+      this->confirm_at_.erase(r.uuid);  // from before it left the list
       this->read_room_(r.uuid, r.ip, true);
+    }
+  }
   return !same;
 }
 
@@ -593,11 +601,13 @@ bool Controller::read_room_(const std::string &uuid, const std::string &ip, bool
   int vol = -1;
   bool mute = false, fixed = false;
   std::string err;
+  this->last_probe_[uuid] = now_ms();
   bool vol_ok = get_volume(ip, vol, &err);
-  if (vol_ok)
-    this->seen_(ip);
-  get_mute(ip, mute, nullptr);
-  bool fixed_ok = !first || get_output_fixed(ip, fixed, nullptr);
+  // Each call can wait 4 s, so the first one with no answer is the last. A
+  // UPnP error is an answer.
+  if (this->answered_)
+    get_mute(ip, mute, nullptr);
+  bool fixed_ok = !first || (this->answered_ && get_output_fixed(ip, fixed, nullptr));
   std::lock_guard<std::mutex> g(this->lock_);
   for (auto &r : this->state_.rooms) {
     if (r.uuid != uuid)
@@ -625,20 +635,28 @@ bool Controller::read_group_(const std::string &coord, const std::string &ip) {
   bool mute = false, xfade = false;
   std::string mode, actions;
   RunningAlarm ra;
+  // Some calls may fail on a healthy speaker, and the rest go on. The first
+  // one with no answer ends the read: each can wait 4 s.
   bool ok = get_transport_info(ip, ti, &err);
-  ok &= get_position_info(ip, pi, &err);
-  ok &= get_media_info(ip, mi, &err);
-  ok &= get_group_volume(ip, vol, &err);
-  get_group_mute(ip, mute, nullptr);
-  get_play_mode(ip, mode, nullptr);
-  get_crossfade_mode(ip, xfade, nullptr);
-  get_transport_actions(ip, actions, nullptr);
-  bool ra_ok = get_running_alarm(ip, ra, nullptr);
-  if (!ok) {
+  if (this->answered_)
+    ok &= get_position_info(ip, pi, &err);
+  if (this->answered_)
+    ok &= get_media_info(ip, mi, &err);
+  if (this->answered_)
+    ok &= get_group_volume(ip, vol, &err);
+  if (this->answered_)
+    get_group_mute(ip, mute, &err);
+  if (this->answered_)
+    get_play_mode(ip, mode, &err);
+  if (this->answered_)
+    get_crossfade_mode(ip, xfade, &err);
+  if (this->answered_)
+    get_transport_actions(ip, actions, &err);
+  bool ra_ok = this->answered_ && get_running_alarm(ip, ra, &err);
+  if (!ok || !this->answered_) {
     this->log_(LogLevel::WARN, "Group %s (%s): %s", coord.c_str(), ip.c_str(), err.c_str());
     return false;
   }
-  this->seen_(ip);
   {
     std::lock_guard<std::mutex> g(this->lock_);
     for (auto &gs : this->state_.groups) {
@@ -851,13 +869,13 @@ bool Controller::sync_subscriptions_(const std::string &only_ip) {
   return failed == 0;
 }
 
-void Controller::run_recovery_() {
+bool Controller::run_recovery_() {
   static const int64_t RETRY_MS[] = {2000, 4000, 8000, 16000, 30000};
   static const size_t RETRIES = sizeof(RETRY_MS) / sizeof(RETRY_MS[0]);
   auto next = std::min_element(this->recover_.begin(), this->recover_.end(),
                                [](const auto &x, const auto &y) { return x.second.due < y.second.due; });
   if (next == this->recover_.end() || now_ms() < next->second.due)
-    return;
+    return false;
   const std::string uuid = next->first;
   const size_t attempt = next->second.attempt;
   bool volume_failed = next->second.volume_failed;
@@ -876,7 +894,7 @@ void Controller::run_recovery_() {
     }
   }
   if (ip.empty() || !online)
-    return;  // its return starts a new recovery
+    return false;  // its return starts a new recovery
   if (attempt == 0)
     this->gena_.drop(ip);
   // Subscribe first, so that no change falls between the read and the events.
@@ -896,6 +914,7 @@ void Controller::run_recovery_() {
   } else {
     this->log_(LogLevel::WARN, "%s does not answer after its return; next try with the 60 s check", label.c_str());
   }
+  return true;
 }
 
 void Controller::handle_event_(const GenaEvent &ev) {
@@ -1085,15 +1104,41 @@ void Controller::handle_ssdp_(const SsdpNotify &n) {
       this->seen_(n.ip);
     return;
   }
+  this->set_offline_(n.uuid, "said byebye");
+}
+
+void Controller::set_offline_(const std::string &uuid, const char *why) {
   std::lock_guard<std::mutex> g(this->lock_);
   for (auto &r : this->state_.rooms) {
-    if (r.uuid == n.uuid && r.online) {
+    if (r.uuid == uuid && r.online) {
       r.online = false;
-      this->log_(LogLevel::INFO, "%s said byebye; offline", r.label.c_str());
+      this->last_probe_[uuid] = now_ms();  // a speaker that shuts down can still answer
+      this->log_(LogLevel::INFO, "%s %s; offline", r.label.c_str(), why);
       this->note_(Change::TOPOLOGY, "");
     }
   }
-  this->last_seen_[n.uuid] = 0;
+  this->last_seen_[uuid] = 0;
+}
+
+void Controller::on_http(const std::string &host, HttpOutcome outcome) {
+  this->answered_ = outcome == HttpOutcome::ANSWER;
+  if (outcome == HttpOutcome::ANSWER)
+    this->seen_(host);
+  if (outcome != HttpOutcome::NO_ANSWER)
+    return;
+  std::vector<std::string> uuids;
+  for (const auto &hk : this->topology_)
+    for (const auto &r : hk.second.rooms)
+      if (r.ip == host)
+        uuids.push_back(r.uuid);
+  const int64_t now = now_ms();
+  for (const auto &u : uuids) {
+    auto it = this->confirm_at_.find(u);
+    if (it == this->confirm_at_.end())
+      this->confirm_at_[u] = now + this->cfg_.confirm_after_ms;
+    else if (now >= it->second)  // earlier ones are the same silence
+      this->set_offline_(u, "does not answer");
+  }
 }
 
 void Controller::seen_(const std::string &ip) {
@@ -1108,6 +1153,7 @@ void Controller::seen_(const std::string &ip) {
   std::lock_guard<std::mutex> g(this->lock_);
   for (const auto &u : uuids) {
     this->last_seen_[u] = now;
+    this->confirm_at_.erase(u);
     for (auto &r : this->state_.rooms) {
       if (r.uuid == u && !r.online) {
         r.online = true;
@@ -1119,20 +1165,46 @@ void Controller::seen_(const std::string &ip) {
   }
 }
 
-void Controller::check_liveness_() {
-  int64_t now = now_ms();
-  std::vector<std::pair<std::string, std::string>> probe;  // uuid, ip
+void Controller::probe_() {
+  const int64_t now = now_ms();
+  std::set<std::string> offline;
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    for (const auto &r : this->state_.rooms)
+      if (!r.online)
+        offline.insert(r.uuid);
+  }
+  std::string uuid, ip;
+  int64_t first = now;
   for (const auto &hk : this->topology_) {
     for (const auto &r : hk.second.rooms) {
-      int64_t seen = this->last_seen_[r.uuid];
-      bool unsubscribed = !this->room_subscribed_.count(r.uuid);
-      if (now - seen >= static_cast<int64_t>(this->cfg_.probe_after_ms) || unsubscribed)
-        probe.emplace_back(r.uuid, r.ip);
+      const int64_t probed = this->last_probe_[r.uuid];
+      auto confirm = this->confirm_at_.find(r.uuid);
+      int64_t due;
+      if (offline.count(r.uuid))
+        due = std::max(probed + this->cfg_.offline_probe_ms, this->last_offline_probe_ + this->cfg_.offline_gap_ms);
+      else if (confirm != this->confirm_at_.end())
+        due = std::max(confirm->second, probed + this->cfg_.confirm_after_ms);
+      else if (this->room_subscribed_.count(r.uuid))
+        due = std::max(probed, this->last_seen_[r.uuid]) + this->cfg_.probe_after_ms;
+      else
+        due = probed + this->cfg_.probe_after_ms;  // no volume events: other activity does not help
+      if (due <= first) {
+        first = due;
+        uuid = r.uuid;
+        ip = r.ip;
+      }
     }
   }
-  for (const auto &p : probe)
-    this->read_room_(p.first, p.second, false);
-  now = now_ms();
+  if (uuid.empty())
+    return;
+  if (offline.count(uuid))
+    this->last_offline_probe_ = now;
+  this->read_room_(uuid, ip, false);
+}
+
+void Controller::check_silence_() {
+  const int64_t now = now_ms();
   std::lock_guard<std::mutex> g(this->lock_);
   for (auto &r : this->state_.rooms) {
     if (r.online && now - this->last_seen_[r.uuid] >= static_cast<int64_t>(this->cfg_.offline_after_ms)) {

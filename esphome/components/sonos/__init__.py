@@ -53,8 +53,10 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(
             CONF_POLL_INTERVAL, default="10s"
         ): cv.positive_time_period_milliseconds,
-        # A room with no activity (events, replies, SSDP alive) this long is
-        # offline. An SSDP byebye marks it offline at once.
+        # The last limit: a room with no activity (events, replies, SSDP alive)
+        # this long is offline. Most rooms go offline sooner: at once with an
+        # SSDP byebye, and about 40 s after the power goes, because a quiet room
+        # is asked after 30 s, and again 5 s after a request with no answer.
         cv.Optional(
             CONF_OFFLINE_AFTER, default="270s"
         ): cv.positive_time_period_milliseconds,

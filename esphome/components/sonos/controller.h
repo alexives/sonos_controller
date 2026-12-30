@@ -50,11 +50,20 @@ struct ControllerConfig {
   uint16_t event_port = 1401;  // 0: any free port
   uint32_t poll_interval_ms = 10000;
   uint32_t offline_after_ms = 270000;
-  uint32_t probe_after_ms = 120000;  // a room this long without activity gets a GetVolume
+  uint32_t probe_after_ms = 30000;  // a room this long without activity gets a GetVolume
+  // A room that did not answer is asked again after this time. No answer then
+  // either: it is offline.
+  uint32_t confirm_after_ms = 5000;
+  // An offline room is asked this often. A speaker that starts says so (SSDP,
+  // topology), so this is for messages that got lost.
+  uint32_t offline_probe_ms = 60000;
+  // The time between two offline rooms. Each one that is still gone holds the
+  // worker for 4 s, so this keeps it under 20% of the time.
+  uint32_t offline_gap_ms = 20000;
   bool listen_ssdp = true;           // ssdp:byebye marks a room offline at once
 };
 
-class Controller {
+class Controller : private HttpObserver {
  public:
   using LogFn = std::function<void(LogLevel, const char *)>;
 
@@ -153,12 +162,19 @@ class Controller {
   bool sync_subscriptions_(const std::string &only_ip = "");
   // A speaker that restarted forgot its subscriptions: subscribe and read
   // again. One room per call, so that commands run in between.
-  void run_recovery_();
+  // Returns false when no room was due.
+  bool run_recovery_();
   void handle_event_(const GenaEvent &ev);
   void handle_ssdp_(const SsdpNotify &n);
   void poll_unsubscribed_();
-  void check_liveness_();
+  // Reads the volume of the one room that is due most: a quiet one, one that
+  // did not answer, or an offline one.
+  void probe_();
+  void check_silence_();  // offline_after_ms, the last limit
+  // These three only change maps and state_: no network call, so no loop.
   void seen_(const std::string &ip);  // activity from a speaker
+  void on_http(const std::string &host, HttpOutcome outcome) override;
+  void set_offline_(const std::string &uuid, const char *why);
   void set_alarm_running_(const std::string &coordinator, const std::string &ip, bool running, bool snooze);
   void derive_group_(GroupState &g, const GroupRaw &raw);  // lock held
 
@@ -190,6 +206,10 @@ class Controller {
   std::map<std::string, std::string> household_of_uuid_;
   std::map<std::string, Topology> topology_;            // by household
   std::map<std::string, int64_t> last_seen_;            // room uuid -> ms
+  std::map<std::string, int64_t> last_probe_;           // room uuid -> ms of its last volume read, or when it went offline
+  std::map<std::string, int64_t> confirm_at_;           // room uuid that did not answer -> ms; an answer takes it away
+  int64_t last_offline_probe_ = 0;
+  bool answered_ = true;  // the last request got a reply
   std::map<std::string, std::string> favorites_update_;  // household -> last FavoritesUpdateID event value
   std::set<std::string> room_subscribed_;               // room uuids with RenderingControl events
   struct Recovery {

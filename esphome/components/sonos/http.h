@@ -36,6 +36,22 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms = 4000,
                   std::string *error = nullptr);
 
+enum class HttpOutcome : uint8_t {
+  ANSWER,     // a reply, also an HTTP error or a body that is cut short
+  NO_ANSWER,  // no connection, or no reply in time
+  NOT_SENT,   // a fault on this side, such as no network: says nothing about the host
+};
+// Gets the outcome of every http_request() that its thread makes. nullptr:
+// none. The call comes before http_request() returns.
+class HttpObserver {
+ public:
+  virtual void on_http(const std::string &host, HttpOutcome outcome) = 0;
+
+ protected:
+  ~HttpObserver() = default;
+};
+void set_http_observer(HttpObserver *observer);
+
 #ifndef ESP_PLATFORM
 // Tests send requests for a speaker's address to a local port. The function
 // changes host and port, or returns false: the speaker cannot be reached. Set

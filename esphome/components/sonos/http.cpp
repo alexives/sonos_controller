@@ -267,6 +267,18 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
   return true;
 }
 
+thread_local HttpObserver *t_observer = nullptr;
+
+// No route: this device has no network. lwIP gives EHOSTUNREACH for that, and
+// a timeout for a host that is gone. Other systems give EHOSTUNREACH for both.
+bool no_network(int err) {
+#ifdef ESP_PLATFORM
+  if (err == EHOSTUNREACH)
+    return true;
+#endif
+  return err == ENETUNREACH || err == ENETDOWN;
+}
+
 #ifndef ESP_PLATFORM
 HttpRoute &route_for_test() {
   static HttpRoute route;
@@ -280,14 +292,19 @@ HttpRoute &route_for_test() {
 void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(route); }
 #endif
 
-bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
+void set_http_observer(HttpObserver *observer) { t_observer = observer; }
+
+namespace {
+
+bool send_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms,
-                  std::string *error) {
+                  std::string *error, HttpOutcome &outcome) {
   out = HttpResponse{};
   std::string to_host = host;
   uint16_t to_port = port;
 #ifndef ESP_PLATFORM
   if (route_for_test() && !route_for_test()(to_host, to_port)) {
+    outcome = HttpOutcome::NO_ANSWER;
     set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");
     return false;
   }
@@ -304,11 +321,15 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
     set_error(error, "socket failed");
     return false;
   }
+  errno = 0;
   if (!connect_timeout(fd, addr, timeout_ms)) {
+    if (!no_network(errno))
+      outcome = HttpOutcome::NO_ANSWER;
     ::close(fd);
     set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");
     return false;
   }
+  outcome = HttpOutcome::NO_ANSWER;
   set_timeouts(fd, timeout_ms);
 
   std::string req = method + " " + path + " HTTP/1.1\r\n";
@@ -329,6 +350,8 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
   std::string status_line;
   bool ok = read_message(fd, status_line, out.headers, out.body, true, error);
   ::close(fd);
+  if (ok || !status_line.empty())  // it is set when the whole head is there
+    outcome = HttpOutcome::ANSWER;
   if (!ok)
     return false;
   // "HTTP/1.1 200 OK"
@@ -339,6 +362,18 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
   }
   out.status = atoi(status_line.c_str() + sp + 1);
   return true;
+}
+
+}  // namespace
+
+bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
+                  const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms,
+                  std::string *error) {
+  HttpOutcome outcome = HttpOutcome::NOT_SENT;
+  const bool ok = send_request(host, port, method, path, headers, body, out, timeout_ms, error, outcome);
+  if (t_observer != nullptr)
+    t_observer->on_http(host, outcome);
+  return ok;
 }
 
 bool parse_url(const std::string &url, std::string &host, uint16_t &port, std::string &path) {

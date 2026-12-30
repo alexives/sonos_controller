@@ -22,6 +22,8 @@
 namespace sonos_core {
 struct ControllerTest {
   static void ssdp(Controller &c, const SsdpNotify &n) { c.handle_ssdp_(n); }
+  static void http(Controller &c, const std::string &ip, HttpOutcome o) { c.on_http(ip, o); }
+  static ControllerConfig &config(Controller &c) { return c.cfg_; }
 };
 }  // namespace sonos_core
 
@@ -126,6 +128,17 @@ struct Rig {
     changes.clear();
   }
   void advance(int64_t ms) { g_now += ms; }
+  // Moves the clock in small steps until `ok` is true. Returns the seconds, or
+  // -1 after `max_s`.
+  template<typename F> int wait(int max_s, F ok, int step_s = 2) {
+    for (int t = step_s; t <= max_s; t += step_s) {
+      advance(step_s * 1000);
+      step();
+      if (ok(ctl.snapshot()))
+        return t;
+    }
+    return -1;
+  }
   // A byebye, then an alive.
   void leave_and_return(const std::string &uuid, const std::string &ip) {
     SsdpNotify n;
@@ -486,26 +499,195 @@ void test_unknown_event() {
 
 // ---- Offline ----
 
+// No byebye: the room does not answer, and does not answer again.
 void test_offline_by_silence() {
   Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  // All rooms are due at the same moment, one for each step, so the steps are
+  // short here. A real step is 200 ms or less when nothing blocks.
+  r.advance(28000);
+  int ms = 28000;
+  for (; r.room(D).online && ms < 60000; ms += 500) {
+    r.advance(500);
+    r.step();
+  }
+  printf("  offline after %.1f s\n", ms / 1000.0);
+  CHECK(!r.room(D).online && ms <= 40000);
+  CHECK(!r.room(D).volume_available && r.changed(Change::TOPOLOGY, "") && r.logged("Den does not answer; offline"));
+  CHECK(r.room(K).online && r.room(B).online && r.room(L).online && r.room(O).online);
+  State s = r.ctl.snapshot();
+  CHECK(s.eligibility(D, K).listed && s.eligibility(D, K).reason == JoinReason::OFFLINE);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  int t = r.wait(90, [](const State &s) { return s.room(D)->online; }, 5);
+  printf("  online after %d s\n", t);
+  CHECK(t > 0 && t <= 65);
+}
+
+// With no request that could fail, 270 s with no activity is the limit.
+void test_offline_last_limit() {
+  Rig r;
+  ControllerTest::config(r.ctl).probe_after_ms = 100000000;
   r.boot();
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
   for (int t = 30; t <= 240; t += 30) {
     r.advance(30000);
     r.step();
   }
-  CHECK(r.room(D).online && !r.room(D).volume_available);
+  CHECK(r.room(D).online);
+  for (const char *ip : {"10.0.0.1", "10.0.0.2", "10.0.0.5", "10.0.0.7"}) {
+    SsdpNotify n;
+    n.ip = ip;
+    n.alive = true;
+    ControllerTest::ssdp(r.ctl, n);
+  }
   r.changes.clear();
   r.advance(30000);
   r.step();
-  CHECK(!r.room(D).online && r.changed(Change::TOPOLOGY, ""));
-  CHECK(r.room(K).online && r.room(B).online && r.room(O).online);
-  State s = r.ctl.snapshot();
-  CHECK(s.eligibility(D, K).listed && s.eligibility(D, K).reason == JoinReason::OFFLINE);
-  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
-  r.advance(30000);
-  r.step();
+  CHECK(!r.room(D).online && r.changed(Change::TOPOLOGY, "") && r.logged("no activity for 270 s"));
+  CHECK(r.room(K).online && r.room(B).online && r.room(L).online && r.room(O).online);
+}
+
+void test_one_failure() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(40, [](const State &s) { return !s.room(D)->volume_available; }) > 0);  // it was asked
   CHECK(r.room(D).online);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  int t = r.wait(10, [](const State &s) { return s.room(D)->volume_available; });
+  CHECK(t > 0 && t <= 6);
+  // The count starts again: one more failure, much later, is the first one.
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(40, [](const State &s) { return !s.room(D)->volume_available; }) > 0);
+  CHECK(r.room(D).online && !r.logged("offline"));
+}
+
+// Failures of one moment are one silence: a retry of the same command, or a
+// short gap in the WiFi. No network on this side says nothing about a room.
+void test_failures_together() {
+  Rig r;
+  r.boot();
+  for (int i = 0; i < 5; i++)
+    ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NO_ANSWER);
+  r.advance(4900);
+  ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NO_ANSWER);
+  CHECK(r.room(D).online);
+  r.advance(100);
+  ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NOT_SENT);
+  CHECK(r.room(D).online);
+  ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NO_ANSWER);
+  CHECK(!r.room(D).online && r.room(K).online);
+}
+
+// A failed command counts too, so the room is offline sooner.
+void test_offline_after_command() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  r.ctl.play(D);
+  r.step();
+  CHECK(!r.failure(D).empty() && r.room(D).online);
+  int t = r.wait(20, [](const State &s) { return !s.room(D)->online; }, 1);
+  CHECK(t > 0 && t <= 6);
+}
+
+// A UPnP error is an answer.
+void test_errors_stay_online() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::UPNP; });
+  int asked = r.count(D, "GetVolume");
+  CHECK(r.wait(290, [](const State &s) { return !s.room(D)->online; }, 10) == -1);
+  CHECK(r.count(D, "GetVolume") > asked + 1);
+}
+
+int64_t real_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// The full read asks a speaker that hangs once, not 9 times (36 s).
+void test_full_read_hanging() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::HANG; });
+  size_t calls = r.net.get(D).calls.size();
+  int reads = r.count(D, "GetTransportInfo");
+  r.advance(300000);
+  r.ctl.pause(K);
+  int64_t t0 = real_ms();
+  r.step();
+  int64_t ms = real_ms() - t0;
+  printf("  the step took %lld ms\n", static_cast<long long>(ms));
+  CHECK(ms < 10000);  // the read, and at most one probe
+  CHECK(r.count(D, "GetTransportInfo") == reads + 1 && r.count(D, "GetPositionInfo") == reads);
+  CHECK(r.net.get(D).calls.size() <= calls + 2);
+  CHECK(r.count(K, "Pause") == 1);
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+}
+
+// Two rooms hang: no step waits for both.
+void test_two_dead_rooms() {
+  Rig r;
+  r.boot();
+  for (const auto &u : {D, L})
+    r.net.with(u, [](fake::Speaker &s) { s.fault = fake::Fault::HANG; });
+  r.advance(120000);
+  int64_t longest = 0;
+  for (int i = 1; i <= 6; i++) {
+    r.ctl.set_room_volume(K, i);
+    int64_t t0 = real_ms();
+    r.step();
+    longest = std::max(longest, real_ms() - t0);
+    CHECK(r.count(K, "SetVolume") == i);
+  }
+  printf("  the longest step took %lld ms\n", static_cast<long long>(longest));
+  CHECK(!r.room(D).volume_available && !r.room(L).volume_available);  // both were asked
+  CHECK(longest < 6000);
+  for (const auto &u : {D, L})
+    r.net.with(u, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+}
+
+// Back with other state, and with no byebye, alive or topology event.
+void test_return_after_silence() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+  r.net.reboot(D);
+  r.net.with(D, [](fake::Speaker &s) {
+    s.dead = false;
+    s.volume = 33;
+    s.queue = {{"New", "Ann", "LP", "x-sonos-http:9"}, {"Newer", "Ann", "LP", "x-sonos-http:8"}};
+    s.uri = "x-rincon-queue:" + D + "#0";
+    s.state = "PLAYING";
+  });
+  CHECK(r.wait(90, [](const State &s) { return s.room(D)->online; }, 5) > 0);
+  CHECK(r.until([&](const State &) { return r.logged("Den: subscribed and read again"); }));
+  CHECK(r.room(D).volume_available && r.room(D).volume == 33);
+  CHECK(r.group(D).play_state == PlayState::PLAYING && r.group(D).title == "New" && r.group(D).subscribed);
+  r.settle();
+  r.net.play_track(D, 1);
+  r.settle();
+  CHECK(r.group(D).title == "Newer");
+}
+
+// What the checks cost when all is well: 2 calls for each room in 30 s.
+void test_quiet_requests() {
+  Rig r;
+  r.boot();
+  const std::vector<std::string> rooms = {K, B, D, L, O};
+  size_t before = 0, after = 0;
+  for (const auto &u : rooms)
+    before += r.net.get(u).calls.size();
+  r.wait(120, [](const State &) { return false; }, 5);
+  for (const auto &u : rooms) {
+    after += r.net.get(u).calls.size();
+    CHECK(r.room(u).online);
+  }
+  printf("  %u requests in 2 minutes\n", (unsigned) (after - before));
+  CHECK(after - before >= rooms.size() * 2 && after - before <= rooms.size() * 2 * 4);
 }
 
 // A room that returns shows its volume at once.
@@ -912,6 +1094,15 @@ const Test TESTS[] = {
     {"unreadable_event", test_unreadable_event},
     {"unknown_event", test_unknown_event},
     {"offline_by_silence", test_offline_by_silence},
+    {"offline_last_limit", test_offline_last_limit},
+    {"one_failure", test_one_failure},
+    {"failures_together", test_failures_together},
+    {"offline_after_command", test_offline_after_command},
+    {"errors_stay_online", test_errors_stay_online},
+    {"full_read_hanging", test_full_read_hanging},
+    {"two_dead_rooms", test_two_dead_rooms},
+    {"return_after_silence", test_return_after_silence},
+    {"quiet_requests", test_quiet_requests},
     {"byebye", test_byebye},
     {"volume_after_return", test_volume_after_return},
     {"events_after_restart", test_events_after_restart},

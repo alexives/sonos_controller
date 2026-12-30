@@ -95,6 +95,37 @@ void test_no_connection() {
   CHECK(!http_request("127.0.0.1", port, "GET", "/", {}, "", resp, 250));
 }
 
+// What the controller learns about a speaker from each request.
+void test_outcomes() {
+  struct Last : HttpObserver {
+    void on_http(const std::string &, HttpOutcome o) override {
+      this->outcome = o;
+      this->count++;
+    }
+    HttpOutcome outcome = HttpOutcome::NOT_SENT;
+    int count = 0;
+  } last;
+  set_http_observer(&last);
+  get({"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"});
+  CHECK(last.outcome == HttpOutcome::ANSWER);
+  get({}, true);  // connected, then silent
+  CHECK(last.outcome == HttpOutcome::NO_ANSWER);
+  get({"HTTP/1.1 500 Internal Server Error\r\n\r\n"});
+  CHECK(last.outcome == HttpOutcome::ANSWER);
+  HttpResponse resp;
+  uint16_t port = 0;
+  ::close(fake::listen_local(port));
+  http_request("127.0.0.1", port, "GET", "/", {}, "", resp, 250);
+  CHECK(last.outcome == HttpOutcome::NO_ANSWER);
+  get({"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort"});
+  CHECK(last.outcome == HttpOutcome::ANSWER);
+  http_request("kitchen.local", 1400, "GET", "/", {}, "", resp, 250);
+  CHECK(last.outcome == HttpOutcome::NOT_SENT && last.count == 6);
+  set_http_observer(nullptr);
+  get({});
+  CHECK(last.count == 6);
+}
+
 void test_urls() {
   std::string host, path;
   uint16_t port = 0;
@@ -248,6 +279,7 @@ const Test TESTS[] = {
     {"replies", test_replies},
     {"broken_replies", test_broken_replies},
     {"no_connection", test_no_connection},
+    {"outcomes", test_outcomes},
     {"urls", test_urls},
     {"server", test_server},
     {"huge_length", test_huge_length},
