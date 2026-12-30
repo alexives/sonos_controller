@@ -5,6 +5,7 @@
 #   make -C tests coverage    a table, and build/coverage/index.html
 #   make -C tests floor       raises the coverage floor to what is measured
 #   make -C tests ui          the real Dial UI in Docker (tests/ui), not in check
+#   make -C tests lint        the GitHub workflows (arbitre, from mise), not in check
 # TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
 # quarantined ones too.
 CORE := ../esphome/components/sonos
@@ -70,7 +71,10 @@ ui:
 	  --entrypoint python3 $(ESPHOME) /repo/tests/ui/run.py \
 	  /cache/data/build/dial-ui-test/.pioenvs/dial-ui-test/program /cache/out
 
+lint:
+	cd .. && mise exec arbitre -- arbitre --profile correctness
+
 clean:
 	rm -rf build
 
-.PHONY: check asan tsan coverage floor ui clean
+.PHONY: check asan tsan coverage floor ui lint clean

@@ -204,6 +204,7 @@ class Controller : private HttpObserver {
 
   // Worker only.
   uint32_t failed_events_ = 0;
+  std::map<Service, size_t> largest_event_;  // since the start, for the log
   GenaClient gena_;
   SsdpListener ssdp_;
   std::map<std::string, std::string> household_ip_;  // household -> a speaker IP in it

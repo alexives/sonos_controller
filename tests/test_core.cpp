@@ -301,6 +301,81 @@ static void test_ssdp_notify() {
   CHECK(!parse_ssdp_notify("M-SEARCH * HTTP/1.1\r\nST: ssdp:all\r\n\r\n", n));
 }
 
+static bool same(const Topology &a, const Topology &b) {
+  auto text = [](const Topology &t) {
+    std::string s;
+    for (const auto &r : t.rooms) {
+      s += r.uuid + "|" + r.name + "|" + r.ip + "|" + r.group_id + "|" + r.coordinator + "|" + r.boot_seq;
+      for (const auto &sat : r.satellites)
+        s += "|" + sat;
+      s += "\n";
+    }
+    for (const auto &g : t.groups) {
+      s += g.id + "|" + g.coordinator;
+      for (const auto &m : g.members)
+        s += "|" + m;
+      s += "\n";
+    }
+    for (const auto &h : t.hidden)
+      s += h + "\n";
+    return s;
+  };
+  return text(a) == text(b);
+}
+
+static Topology topology_of(const std::string &reply) {
+  SoapResult r;
+  soap_parse_reply("GetZoneGroupState", 200, reply, r);
+  Topology t;
+  CHECK(r.ok && parse_zone_group_state(r.get("ZoneGroupState"), t));
+  return t;
+}
+
+// The body through the filter, in pieces of `size` bytes after a first one of `first`.
+static std::string filtered(const std::string &body, size_t first, size_t size) {
+  BodyFilter filter = zone_group_filter();
+  std::string out;
+  for (size_t pos = 0, n = first; pos < body.size(); pos += n, n = size) {
+    std::string piece = body.substr(pos, n);
+    filter(piece);
+    out += piece;
+  }
+  return out;
+}
+
+static void test_zone_group_filter() {
+  auto all = [](const std::string &s) { return filtered(s, s.size(), s.size()); };
+  // Kept and dropped attributes, both kinds of quotes, a value with a quote in it.
+  CHECK(all("<Z a=\"1\">&lt;M UUID=&quot;A&quot; Icon=&quot;x y=&amp;quot;z&quot; ZoneName=&quot;D &amp;quot;n&quot; "
+            "MoreInfo=&quot;&quot;/&gt;</Z>") ==
+        "<Z a=\"1\">&lt;M UUID=&quot;A&quot; ZoneName=&quot;D &amp;quot;n&quot;/&gt;</Z>");
+  CHECK(all("&lt;M Icon='a\"b' ID=\"c'd\" BootSeq=&apos;7&apos; MyUUID=\"8\"&gt;") ==
+        "&lt;M ID=\"c'd\" BootSeq=&apos;7&apos;&gt;");
+  // Nothing to drop: no change.
+  for (const char *text : {"<a Icon=\"1\"/>", "Icon=&quot;1&quot; &lt;/M&gt; Icon=&quot;1&quot;", "&lt;M Icon /&gt;",
+                           "&lt;M Icon=5&gt; a", "&lt;M  a &amp; b&gt;", "a & b &#38; &unknownname; c"})
+    CHECK(all(text) == text);
+  // A value with no end: the next real tag is not lost.
+  CHECK(all("&lt;M Icon=&quot;1</Z><b/>") == "&lt;M</Z><b/>");
+  CHECK(all("&lt;M Icon=&quot;1 & 2</Z><b/>") == "&lt;M</Z><b/>");
+}
+
+static void test_recorded_filter(const std::string &reply) {
+  const Topology want = topology_of(reply);
+  const std::string small = filtered(reply, reply.size(), reply.size());
+  CHECK(small.size() < reply.size() / 2 && same(topology_of(small), want));
+  for (const char *name : {"SoftwareVersion", "MoreInfo", "Icon", "HTSatChanMapSet"})
+    CHECK(small.find(name) == std::string::npos);
+  // However the network cuts it, the result is the same.
+  for (size_t size = 1; size <= 64; size++)
+    CHECK(filtered(reply, size, size) == small);
+  for (size_t first = 0; first <= 4000; first++)
+    if (filtered(reply.substr(0, 4000), first, 4000) != filtered(reply.substr(0, 4000), 4000, 4000)) {
+      CHECK(!"the same for each place of the cut");
+      break;
+    }
+}
+
 static void test_recorded(const std::string &dir) {
   std::string s;
   int files = 0;
@@ -311,6 +386,7 @@ static void test_recorded(const std::string &dir) {
     Topology t;
     CHECK(r.ok && parse_zone_group_state(r.get("ZoneGroupState"), t));
     CHECK(!t.rooms.empty());
+    test_recorded_filter(s);
     for (const auto &room : t.rooms)
       CHECK(!room.uuid.empty() && !room.ip.empty() && !room.name.empty());
   }
@@ -368,6 +444,7 @@ int main(int argc, char **argv) {
   test_soap();
   test_notify();
   test_topology_inline();
+  test_zone_group_filter();
   test_favorites_inline();
   test_model();
   test_state_rules();
