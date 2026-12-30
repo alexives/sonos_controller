@@ -45,6 +45,7 @@ PUBLIC = set("Media Renderer Server Sonos sonos class false genre image rhapsody
 ENTITIES = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'"), ("&amp;", "&")]
 
 secret_words, ips = set(), {}
+products = []  # "Sonos Beam Media Server": friendlyName has it between private parts
 
 
 def unescape(s):
@@ -84,6 +85,10 @@ def scramble(value):
     if re.fullmatch(r"\d\d:\d\d:\d\d", value):  # an alarm time
         rnd = random.Random(hmac.new(KEY, value.encode(), hashlib.sha256).digest())
         return f"{rnd.randrange(24):02}:{rnd.randrange(0, 60, 5):02}:00"
+    for product in products:
+        before, found, after = value.partition(f" - {product} - ")
+        if found:
+            return scramble(before) + found + scramble(after)
     address = re.match(r"[A-Za-z][\w.+-]*:|/|RINCON_", value)
 
     def one(m):
@@ -134,6 +139,7 @@ def main():
             continue
         if document(text, lambda v: v) != text:
             sys.exit(f"{name}: cannot take it apart and put it together again")
+        products[:] = re.findall(r"<modelDescription>([^<]+)<", text)
         done[name] = document(text, scramble)
 
     everything = "\n".join(done.values())
