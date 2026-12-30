@@ -15,8 +15,8 @@ namespace sonos_core {
 // The largest reply body that is read. The largest known reply (a service
 // description) is 53 KB. A larger body is an error.
 constexpr size_t HTTP_MAX_BODY = 256 * 1024;
-// The same for an event. The largest one should be the room list of a
-// household: about 39 KB for 32 players (an estimate).
+// The same for an event. The largest one is the room list of a household:
+// 18.1 KB measured for 11 players, so about 53 KB for 32 players.
 constexpr size_t HTTP_MAX_EVENT = 64 * 1024;
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
