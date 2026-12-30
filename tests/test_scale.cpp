@@ -5,11 +5,12 @@
 //              [ms that a speaker waits to deliver an event]
 //
 // Not part of `make check`: it takes a while, and its numbers matter more
-// than a pass. How long a real speaker waits before it gives an event up is
-// not known, so the longest wait is printed too.
+// than a pass. A real speaker waits 15 s, then sends the event once more or
+// more often after 4 s (tools/event_wait.py); these send it once more.
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 
 #include "check.h"
@@ -48,6 +49,7 @@ struct Scale {
     this->net.options.full_topology = this->net.options.parallel_events = this->net.options.retry_reset = true;
     this->net.options.reply_delay_ms = reply_ms;
     this->net.options.event_timeout_ms = event_ms;
+    this->net.options.resend_after_ms = 4000;
     for (int h = 1; h <= 2; h++) {
       const std::string house = "Sonos_S" + std::to_string(h);
       for (int i = 1; i <= players; i++) {
@@ -73,7 +75,7 @@ struct Scale {
     clock_for_test = test_clock;
     this->ctl.set_callback_host("127.0.0.1");
     this->ctl.set_log([this](LogLevel l, const char *m) {
-      if (l <= LogLevel::WARN)
+      if (l <= LogLevel::WARN || strstr(m, "Largest ZoneGroupTopology") != nullptr)
         this->warnings.push_back(m);
     });
     this->ctl.set_discover_for_test([this] {
@@ -110,12 +112,12 @@ struct Scale {
   // Prints what happened since the last report.
   fake::Stats report(const char *what, int64_t ms) {
     fake::Stats s = this->net.take_stats();
-    printf("%-28s %6lld ms, longest step %6lld ms, %4zu requests, %4zu events, %3zu lost, %3zu retries, "
+    printf("%-28s %6lld ms, longest step %6lld ms, %4zu requests, %4zu events, %3zu lost, %3zu retries, %zu resent, "
            "longest wait %lld ms, largest event %zu, largest reply %zu\n",
            what, static_cast<long long>(ms), static_cast<long long>(this->longest_step), s.requests, s.events, s.lost,
-           s.retried, static_cast<long long>(s.longest_event_ms), s.largest_event, s.largest_reply);
+           s.retried, s.resent, static_cast<long long>(s.longest_event_ms), s.largest_event, s.largest_reply);
     for (const auto &w : this->warnings)
-      printf("    warning: %s\n", w.c_str());
+      printf("    log: %s\n", w.c_str());
     this->warnings.clear();
     this->longest_step = 0;
     return s;
@@ -143,8 +145,8 @@ void run(int players, int reply_ms, int event_ms) {
                     [](const GroupState &g) { return g.subscribed && g.title == "First"; }));
   CHECK(std::all_of(s.rooms.begin(), s.rooms.end(), [](const RoomState &x) { return x.online && x.volume == 20; }));
   // The recorded list of 11 players has 1.09 to 1.16 KB for a room.
-  printf("    %zu bytes for each room in the room list\n", st.largest_event / n);
-  CHECK(st.largest_event / n > 1050 && st.largest_event / n < 1250);
+  printf("    %zu bytes for each room in the room list\n", st.largest_reply / n);
+  CHECK(st.largest_reply / n > 1050 && st.largest_reply / n < 1250);
 
   // One change on each player, one after the other.
   int64_t slowest = 0, t = real_ms();

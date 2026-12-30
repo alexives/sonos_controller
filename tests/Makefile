@@ -20,7 +20,7 @@ FLAGS_coverage := -O0 -fprofile-instr-generate -fcoverage-mapping
 # The protocol core only; sonos_component.cpp is the ESPHome layer.
 SRCS := $(filter-out $(CORE)/sonos_component.cpp,$(wildcard $(CORE)/*.cpp))
 # SCALE=<players in each household> <ms before each reply> <ms that a speaker waits>
-SCALE ?= 32 20 30000
+SCALE ?= 32 20 15000
 PROGRAMS := test_core test_http test_controller
 # The recordings are private; the fixtures are made from them.
 RECORDED := $(if $(wildcard fixtures/*.xml),fixtures) $(if $(wildcard replies/*.xml),replies)

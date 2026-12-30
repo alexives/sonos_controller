@@ -77,7 +77,9 @@ struct Speaker {
 
 // How the network behaves. Set before start().
 struct Options {
-  bool full_topology = false;  // a room list with every attribute, as large as a recorded one
+  // A room list with every attribute, and an event with every other value: as
+  // large as the ones of a real speaker.
+  bool full_topology = false;
   // Each speaker sends its own events, one after the other, at the same time
   // as the other speakers. False: one speaker at a time, for every speaker.
   bool parallel_events = false;
@@ -86,6 +88,10 @@ struct Options {
   // (lwIP) ignores it, and the speaker's system tries again after 1, 2, 4 s.
   // True: a reset connection is tried again at those times.
   bool retry_reset = false;
+  // A real speaker sends an event again 4 s after it gave up (seen
+  // 2026-12-30; not known: how often, and if later events wait for it. Here:
+  // once, and they wait). 0: no second try.
+  int resend_after_ms = 0;
   int reply_delay_ms = 0;       // before each reply
 };
 
@@ -93,6 +99,7 @@ struct Stats {
   size_t requests = 0;
   size_t events = 0, lost = 0;       // sent, and those of them with no 200 reply
   size_t retried = 0;                // connections tried again (retry_reset)
+  size_t resent = 0;                 // events sent a second time (resend_after_ms)
   size_t largest_event = 0;          // body, bytes
   size_t largest_reply = 0;          // body, bytes
   int64_t longest_event_ms = 0;      // from the connection to the reply

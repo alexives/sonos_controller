@@ -454,8 +454,22 @@ std::string Network::volume_values_(const Speaker &s) {
 
 Network::Vars Network::house_vars_(const Speaker &s, const std::string &service) {
   const House &h = this->houses_.at(s.household);
-  if (service == "ZoneGroupTopology")
-    return {{"ZoneGroupState", this->topology_(s.household)}};
+  if (service == "ZoneGroupTopology") {
+    if (!this->options.full_topology)
+      return {{"ZoneGroupState", this->topology_(s.household)}};
+    // The other values have a fixed size (seen 2026-12-30, 11 players).
+    return {{"ZoneGroupState", this->topology_(s.household)},
+            {"ThirdPartyMediaServersX", "2:" + std::string(4184, 'x')},
+            {"AvailableSoftwareUpdate", std::string(517, 'x')},
+            {"AlarmRunSequence", s.uuid + ":1:0"},
+            {"ZoneGroupName", s.name},
+            {"ZoneGroupID", s.coordinator + ":1"},
+            {"ZonePlayerUUIDsInGroup", s.uuid},
+            {"MuseHouseholdId", s.household},
+            {"AreasUpdateID", s.uuid + ",1"},
+            {"SourceAreasUpdateID", ""},
+            {"NetsettingsUpdateID", "1"}};
+  }
   if (service == "AlarmClock")
     return {{"AlarmListVersion", s.household + ":" + std::to_string(h.alarms_version)}};
   if (service == "ContentDirectory")
@@ -552,7 +566,8 @@ void Network::send_loop_(const std::string &uuid) {
     g.unlock();
     std::string reply;
     const int64_t t0 = steady_ms();
-    size_t retried = 0;
+    size_t retried = 0, resent = 0;
+    int64_t begin = t0;  // of this try
     for (int64_t wait = 1000;; wait *= 2, retried++) {
       const int64_t tried = steady_ms();
       int fd = connect_local(port, this->options.event_timeout_ms);
@@ -564,13 +579,26 @@ void Network::send_loop_(const std::string &uuid) {
       }
       // Not by errno: a reset can also look like a failed connect or a close.
       const bool reset = reply.empty() && steady_ms() - tried < this->options.event_timeout_ms;
-      if (!reset || !this->options.retry_reset || steady_ms() - t0 + wait > this->options.event_timeout_ms)
+      auto pause = [&](int64_t ms) {  // false: the network stops
+        g.lock();
+        const bool stop = this->wake_.wait_for(g, std::chrono::milliseconds(ms), [this] { return this->stop_; });
+        g.unlock();
+        return !stop;
+      };
+      if (reset && this->options.retry_reset && steady_ms() - begin + wait <= this->options.event_timeout_ms) {
+        if (!pause(wait))
+          break;
+        continue;
+      }
+      if (!reply.empty() || this->options.resend_after_ms == 0 || resent > 0)
         break;
-      g.lock();
-      const bool stop = this->wake_.wait_for(g, std::chrono::milliseconds(wait), [this] { return this->stop_; });
-      g.unlock();
-      if (stop)
+      // It gives up when its time is over, not at the last reset.
+      if (!pause(std::max<int64_t>(0, begin + this->options.event_timeout_ms - steady_ms()) +
+                 this->options.resend_after_ms))
         break;
+      resent++;
+      begin = steady_ms();
+      wait = 500;  // the loop doubles it
     }
     const int64_t took = steady_ms() - t0;
     g.lock();
@@ -578,7 +606,8 @@ void Network::send_loop_(const std::string &uuid) {
     this->stats_.events++;
     this->stats_.largest_event = std::max(this->stats_.largest_event, n.body.size());
     this->stats_.longest_event_ms = std::max(this->stats_.longest_event_ms, took);
-    this->stats_.retried += retried;
+    this->stats_.retried += retried - resent;
+    this->stats_.resent += resent;
     this->stats_.lost += reply.find(" 200 ") == std::string::npos;
     if (reply.find(" 412 ") != std::string::npos)
       this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(),
