@@ -4,10 +4,8 @@ name: Firmware
 
 on:
   push:
-    branches: ["**"]
-    paths-ignore: ["docs/**"]
+    branches: [main]
   pull_request:
-    paths-ignore: ["docs/**"]
 
 permissions:
   contents: read
@@ -24,7 +22,6 @@ env:
 jobs:
   compile:
     name: ${{ matrix.name }}
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
