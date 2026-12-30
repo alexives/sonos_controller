@@ -464,14 +464,28 @@ void test_filter() {
     CHECK(send("NOTIFY / HTTP/1.1\r\n" + rest, false, without) == 1 && without.received == body.size());
     CHECK(without.body == body);
   }
-  // The limits are for the bytes on the network, and not for what is kept.
+  // An event over the limit for events is good with a filter, up to the limit
+  // for replies. Both limits are for the bytes on the network.
+  auto both = [](const std::string &b) {
+    return std::vector<std::string>{"Content-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b,
+                                    "Transfer-Encoding: chunked\r\n\r\n" + chunk_of(b) + "0\r\n\r\n"};
+  };
   const std::string large = room_list(48);
-  HttpRequest none;
   CHECK(large.size() > HTTP_MAX_EVENT);
-  for (const std::string &rest : {"Content-Length: " + std::to_string(large.size()) + "\r\n\r\n" + large,
-                                  "Transfer-Encoding: chunked\r\n\r\n" + chunk_of(large) + "0\r\n\r\n"})
-    CHECK(send("NOTIFY / HTTP/1.1\r\n" + rest, true, none) == 0);
+  for (const std::string &rest : both(large)) {
+    HttpRequest with, without;
+    CHECK(send("NOTIFY / HTTP/1.1\r\n" + rest, true, with) == 1 && with.received == large.size());
+    Topology t;
+    CHECK(parse_zone_group_state(xml_text(with.body, "ZoneGroupState"), t) && t.rooms.size() == 48);
+    CHECK(send("NOTIFY / HTTP/1.1\r\n" + rest, false, without) == 0);
+  }
   CHECK(server.failed() == 2);
+  for (size_t size : {HTTP_MAX_BODY, HTTP_MAX_BODY + 1})
+    for (const std::string &rest : both(large + std::string(size - large.size(), ' '))) {
+      HttpRequest r;
+      CHECK(send("NOTIFY / HTTP/1.1\r\n" + rest, true, r) == (size == HTTP_MAX_BODY ? 1 : 0));
+    }
+  CHECK(server.failed() == 4);
   CHECK(!get({"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\ncut"}, false, "", 250, zone_group_filter()).ok);
 }
 

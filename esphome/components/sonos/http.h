@@ -17,6 +17,7 @@ namespace sonos_core {
 constexpr size_t HTTP_MAX_BODY = 256 * 1024;
 // The same for an event. The largest one is the room list of a household:
 // 18.1 KB measured for 11 players, so about 53 KB for 32 players.
+// An event with a filter has HTTP_MAX_BODY: only what is kept takes memory.
 constexpr size_t HTTP_MAX_EVENT = 64 * 1024;
 
 // Changes each piece of a body as it arrives, so that only what is needed

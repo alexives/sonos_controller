@@ -246,7 +246,8 @@ class BodyWriter {
 // Reads a message head (start line + headers) and its body from `in`.
 // `start_line` gets the first line, `headers` the lower-case header map.
 // `read_to_close`: a reply with no length is read to close; a request with no
-// length has no body. `choose` gives the filter for the body, `received` gets
+// length has no body. `max_body` is for a body with no filter: one with a
+// filter has HTTP_MAX_BODY, because only a part takes memory. `choose` gives the filter for the body, `received` gets
 // the size of the body before it.
 bool read_message(Receiver &in, std::string &start_line, std::map<std::string, std::string> &headers, std::string &body,
                   size_t max_body, bool read_to_close, std::string *error,
@@ -288,7 +289,10 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
     }
   }
 
-  BodyWriter out(body, max_body, in, error, choose ? choose(headers) : nullptr);
+  BodyFilter filter = choose ? choose(headers) : nullptr;
+  if (filter)
+    max_body = HTTP_MAX_BODY;
+  BodyWriter out(body, max_body, in, error, std::move(filter));
   auto te = headers.find("transfer-encoding");
   auto cl = headers.find("content-length");
   if (te != headers.end() && lower(te->second).find("chunked") != std::string::npos) {
