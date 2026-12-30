@@ -1,0 +1,50 @@
+# Sonos Controller
+
+Sonos makes some lovely music, but their app changes frequently, it can be complicated to control, and it means you have to have a phone. That's not really feasible for kids or guests. This bridges that gap with a little touchscreen that's easy to use.
+
+You put it on your WiFi, it finds your speakers, and that's pretty much it.
+
+It runs on two things right now:
+
+- The Guition JC4880P443C, a 4.3" touchscreen. This one does the whole house: volume, groups, favorites, alarms, and it'll show photos from an iCloud album when nobody's using it.
+- The M5Stack Dial, which is a little round screen with a knob. It just does one room. It's not really ready yet, so you'd have to build it yourself.
+
+## Installing it
+
+For the touchscreen, plug it into your computer and go to the [install page](https://alexives.github.io/sonos_controller/). You'll need Chrome or Edge, since Firefox and Safari can't talk to USB. It updates itself after that.
+
+## Building it
+
+You'll need [mise](https://mise.jdx.dev), which gets you the right version of [ESPHome](https://esphome.io).
+
+```sh
+mise install
+cd esphome
+mise exec -- esphome run sonos-panel.yaml  # or sonos-dial.yaml
+```
+
+Those two are the dev builds. They're handy, but anyone on your network can control the screen or flash it _without a password_, so use `release.yaml` or `dial-release.yaml` for anything you're giving away. Also, the first flash on a Dial has to be over USB.
+
+## Tests
+
+```sh
+make -C tests check
+```
+
+This runs against fake speakers, so it won't start blasting music in your kitchen.
+
+If you change how we talk to the speakers, I'd like a test for it. If you're fixing a bug, write the test that fails first. We're at about 80% coverage on that code and CI will complain if it drops. The screens don't have tests yet, so for those just try it on a real one and tell me what you did.
+
+## Contributing
+
+Go for it! If it's something big, open an issue first so we can talk about it before you spend a bunch of time on it. Otherwise, branch from `main`, run the tests, and open a PR.
+
+The repo is public, so please don't commit WiFi passwords, album links, or raw recordings from your speakers. `tools/anonymize.py` will scramble a recording for you, but look it over before you commit it.
+
+If you see `.prompts`, `.worktrees`, or folders like `docs/plans` in the `.gitignore`, those are my local notes, Claude prompts, and extra checkouts for working on a few things at once.
+
+To release the touchscreen firmware, push a tag like `v0.2.0`. People's screens update themselves, so try it on a real one first.
+
+## License
+
+[GPL v3](LICENSE), because ESPHome's C++ code is GPL v3 and it's baked into the firmware. Not affiliated with Sonos.
