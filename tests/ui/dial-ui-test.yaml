@@ -1,0 +1,71 @@
+# The real Dial UI (dial-ui.yaml, sonos_dial_ui) and the real Sonos controller
+# on the host platform, against fake speakers. make -C tests ui builds and runs
+# it in Docker. components/ has test versions of what needs the chip.
+esphome:
+  name: dial-ui-test
+  includes: [../check.h, ../fake_sonos.h, ../fake_sonos.cpp]
+
+host:
+
+logger:
+  level: DEBUG
+
+packages:
+  ui: !include ../../esphome/dial-ui.yaml
+
+external_components:
+  - source: {type: local, path: ../../esphome/components}
+    components: [sonos, sonos_dial_ui]
+  - source: {type: local, path: components}
+
+wifi:
+
+time:
+  - platform: host
+    id: sntp_time
+
+sonos:
+  id: sonos_ctl
+
+dial_art:
+
+panel_settings:
+  default_room: RINCON_K
+
+display:
+  - platform: snapshot
+    id: main_display
+    dimensions: 240x240
+    update_interval: never
+    auto_clear_enabled: false
+
+output:
+  - platform: template
+    id: backlight_pwm
+    type: float
+    write_action: []
+
+light:
+  - platform: monochromatic
+    id: backlight
+    output: backlight_pwm
+
+sensor:
+  - platform: template
+    id: ring
+
+binary_sensor:
+  - platform: template
+    id: ring_press
+
+touchscreen:
+  - platform: test_touch
+    id: main_touch
+    display: main_display
+    update_interval: 10ms
+
+ui_test:
+  display: main_display
+  touch: main_touch
+  ring: ring
+  press: ring_press
