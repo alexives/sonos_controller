@@ -472,15 +472,21 @@ void Controller::discover_() {
 }
 
 void Controller::read_household_(const std::string &household, const std::string &ip) {
+  // After no answer, no more calls to that speaker: each can wait 4 s. The
+  // groups on other speakers are still read.
   this->refresh_topology_(household, ip);
-  this->read_alarms_(household, ip);
-  this->read_favorites_(household, ip);
+  if (!this->silent_ips_.count(ip))
+    this->read_alarms_(household, ip);
+  if (!this->silent_ips_.count(ip))
+    this->read_favorites_(household, ip);
+  const bool gone = this->silent_ips_.count(ip) != 0;
+  const std::set<std::string> offline = this->offline_ips_();
   auto topo = this->topology_.find(household);
   if (topo == this->topology_.end())
     return;
   for (const auto &g : topo->second.groups) {
     const Room *c = topo->second.room(g.coordinator);
-    if (c != nullptr)
+    if (c != nullptr && !offline.count(c->ip) && !(gone && c->ip == ip))
       this->read_group_(c->uuid, c->ip);
   }
 }
@@ -828,14 +834,20 @@ bool Controller::sync_subscriptions_(const std::string &only_ip) {
       want.emplace_back(ip->second, Service::CONTENT_DIRECTORY);
     }
   }
+  // The speakers that get no call: offline, or no answer in this pass.
+  std::set<std::string> skip = this->offline_ips_();
   for (const auto &have : this->gena_.subscriptions()) {
-    if (std::find(want.begin(), want.end(), have) == want.end())
-      this->gena_.unsubscribe(have.first, have.second);
+    if (std::find(want.begin(), want.end(), have) != want.end())
+      continue;
+    this->gena_.unsubscribe(have.first, have.second, !skip.count(have.first));
+    if (this->silent_ips_.count(have.first))
+      skip.insert(have.first);
   }
   int failed = 0;
   std::string first_err;
   for (const auto &w : want) {
-    if ((!only_ip.empty() && w.first != only_ip) || this->gena_.is_subscribed(w.first, w.second))
+    if ((!only_ip.empty() && w.first != only_ip) || skip.count(w.first) ||
+        this->gena_.is_subscribed(w.first, w.second))
       continue;
     std::string err;
     if (!this->gena_.subscribe(w.first, w.second, &err)) {
@@ -843,6 +855,8 @@ bool Controller::sync_subscriptions_(const std::string &only_ip) {
         first_err = std::string(service_info(w.second).name) + " on " + w.first + ": " + err;
       if (!only_ip.empty())
         break;  // each one can wait 4 s for a speaker that does not answer
+      if (this->silent_ips_.count(w.first))
+        skip.insert(w.first);
     }
   }
   if (failed > 0)
@@ -1120,12 +1134,24 @@ void Controller::set_offline_(const std::string &uuid, const char *why) {
   this->last_seen_[uuid] = 0;
 }
 
+std::set<std::string> Controller::offline_ips_() {
+  std::set<std::string> out;
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (const auto &r : this->state_.rooms)
+    if (!r.online)
+      out.insert(r.ip);
+  return out;
+}
+
 void Controller::on_http(const std::string &host, HttpOutcome outcome) {
   this->answered_ = outcome == HttpOutcome::ANSWER;
-  if (outcome == HttpOutcome::ANSWER)
+  if (outcome == HttpOutcome::ANSWER) {
+    this->silent_ips_.erase(host);
     this->seen_(host);
+  }
   if (outcome != HttpOutcome::NO_ANSWER)
     return;
+  this->silent_ips_.insert(host);
   std::vector<std::string> uuids;
   for (const auto &hk : this->topology_)
     for (const auto &r : hk.second.rooms)
@@ -1224,9 +1250,10 @@ void Controller::poll_unsubscribed_() {
       if (!gs.subscribed)
         coords.push_back(gs.coordinator);
   }
+  const std::set<std::string> offline = this->offline_ips_();
   for (const auto &uuid : coords) {
     std::string ip = this->ip_of_(uuid);
-    if (!ip.empty())
+    if (!ip.empty() && !offline.count(ip))
       this->read_group_(uuid, ip);
   }
 }

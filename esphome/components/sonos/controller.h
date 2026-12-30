@@ -175,6 +175,9 @@ class Controller : private HttpObserver {
   void seen_(const std::string &ip);  // activity from a speaker
   void on_http(const std::string &host, HttpOutcome outcome) override;
   void set_offline_(const std::string &uuid, const char *why);
+  // The speakers of offline rooms. Only probe_() and commands call them: the
+  // return of a room subscribes and reads again.
+  std::set<std::string> offline_ips_();
   void set_alarm_running_(const std::string &coordinator, const std::string &ip, bool running, bool snooze);
   void derive_group_(GroupState &g, const GroupRaw &raw);  // lock held
 
@@ -210,6 +213,7 @@ class Controller : private HttpObserver {
   std::map<std::string, int64_t> confirm_at_;           // room uuid that did not answer -> ms; an answer takes it away
   int64_t last_offline_probe_ = 0;
   bool answered_ = true;  // the last request got a reply
+  std::set<std::string> silent_ips_;  // speakers that did not answer their last request
   std::map<std::string, std::string> favorites_update_;  // household -> last FavoritesUpdateID event value
   std::set<std::string> room_subscribed_;               // room uuids with RenderingControl events
   struct Recovery {

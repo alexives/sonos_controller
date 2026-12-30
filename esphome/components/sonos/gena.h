@@ -61,7 +61,9 @@ class GenaClient {
   // Subscribes; returns false and fills `error` on failure.
   bool subscribe(const std::string &ip, Service service, std::string *error = nullptr,
                  int timeout_s = 1200);
-  bool unsubscribe(const std::string &ip, Service service);
+  // With `tell` false the speaker gets no message: it drops the subscription
+  // when its next event is refused.
+  bool unsubscribe(const std::string &ip, Service service, bool tell = true);
   void unsubscribe_all();
   // Drops the subscriptions on a speaker. It is told, in case it did not
   // restart and still sends their events; after one call without an answer
@@ -71,7 +73,8 @@ class GenaClient {
 
   // Handles waiting NOTIFY messages (up to `timeout_ms`) and renews
   // subscriptions that are due. A failed renewal drops the subscription and
-  // calls `on_lost`, so the caller can fall back to polling.
+  // calls `on_lost`, so the caller can fall back to polling. No answer drops
+  // all subscriptions on that speaker: each call can wait 4 s.
   void poll(int timeout_ms, const Callback &on_event,
             const std::function<void(const std::string &ip, Service)> &on_lost = nullptr);
 
@@ -91,7 +94,7 @@ class GenaClient {
     int timeout_s;
     int64_t renew_at_ms;
   };
-  bool renew_(Sub &sub);
+  bool renew_(Sub &sub, bool &answered);
 
   HttpServer server_;
   std::string callback_host_;

@@ -85,23 +85,24 @@ bool GenaClient::subscribe(const std::string &ip, Service service, std::string *
   return true;
 }
 
-bool GenaClient::renew_(Sub &sub) {
+bool GenaClient::renew_(Sub &sub, bool &answered) {
   HttpResponse resp;
   Headers h = {{"SID", sub.sid}, {"TIMEOUT", "Second-" + std::to_string(sub.timeout_s)}};
-  if (!http_request(sub.ip, 1400, "SUBSCRIBE", service_info(sub.service).event, h, "", resp, 4000, nullptr) ||
-      resp.status != 200)
+  answered = http_request(sub.ip, 1400, "SUBSCRIBE", service_info(sub.service).event, h, "", resp, 4000, nullptr);
+  if (!answered || resp.status != 200)
     return false;
   sub.timeout_s = parse_timeout(resp.header("timeout"), sub.timeout_s);
   sub.renew_at_ms = renew_time(sub.timeout_s);
   return true;
 }
 
-bool GenaClient::unsubscribe(const std::string &ip, Service service) {
+bool GenaClient::unsubscribe(const std::string &ip, Service service, bool tell) {
   for (auto it = this->subs_.begin(); it != this->subs_.end(); ++it) {
     if (it->ip == ip && it->service == service) {
       HttpResponse resp;
-      http_request(ip, 1400, "UNSUBSCRIBE", service_info(service).event, {{"SID", it->sid}}, "", resp, 2000,
-                   nullptr);
+      if (tell)
+        http_request(ip, 1400, "UNSUBSCRIBE", service_info(service).event, {{"SID", it->sid}}, "", resp, 2000,
+                     nullptr);
       this->subs_.erase(it);
       return true;
     }
@@ -163,12 +164,23 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
   int64_t now = now_ms();
   for (size_t i = 0; i < this->subs_.size();) {
     Sub &s = this->subs_[i];
-    if (now >= s.renew_at_ms && !this->renew_(s)) {
-      std::string ip = s.ip;
-      Service svc = s.service;
-      this->subs_.erase(this->subs_.begin() + static_cast<long>(i));
+    bool answered = true;
+    if (now >= s.renew_at_ms && !this->renew_(s, answered)) {
+      const std::string ip = s.ip;
+      const Service svc = s.service;
+      std::vector<Service> lost;
+      for (auto it = this->subs_.begin(); it != this->subs_.end();) {
+        if (it->ip == ip && (!answered || it->service == svc)) {
+          lost.push_back(it->service);
+          it = this->subs_.erase(it);
+        } else {
+          ++it;
+        }
+      }
       if (on_lost)
-        on_lost(ip, svc);
+        for (Service l : lost)
+          on_lost(ip, l);
+      i = 0;  // the ones before it are renewed or not due
       continue;
     }
     i++;

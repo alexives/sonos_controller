@@ -55,6 +55,7 @@ struct Rig {
   Controller ctl;
   std::vector<ChangeEvent> changes;
   std::vector<std::string> log;
+  std::map<std::string, int> asked;  // address -> requests, also to a dead speaker
 
   static ControllerConfig config() {
     ControllerConfig c;
@@ -82,6 +83,7 @@ struct Rig {
     net.set_alarms(H1, {{"11", "07:00:00", B}});
     net.start();
     set_http_route_for_test([this](std::string &host, uint16_t &port) {
+      this->asked[host]++;
       port = this->net.port_of(host);
       host = "127.0.0.1";
       return port != 0;
@@ -649,6 +651,59 @@ void test_two_dead_rooms() {
     r.net.with(u, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
 }
 
+// The renewals, the 60 s check and the 10 s poll call a dead speaker once
+// each, and not at all when its room is offline.
+void test_dead_subscriptions() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  r.asked.clear();
+  r.advance(1141 * 1000);  // everything is due
+  r.step();
+  printf("  %d requests in the step\n", r.asked["10.0.0.3"]);
+  CHECK(r.asked["10.0.0.3"] >= 3 && r.asked["10.0.0.3"] <= 5);
+  CHECK(!r.group(D).subscribed && r.group(K).subscribed);
+  CHECK(r.wait(20, [](const State &s) { return !s.room(D)->online; }) > 0);
+  r.asked.clear();
+  r.wait(120, [](const State &) { return false; }, 10);
+  printf("  %d requests in 2 minutes offline\n", r.asked["10.0.0.3"]);
+  CHECK(r.asked["10.0.0.3"] >= 1 && r.asked["10.0.0.3"] <= 2);  // only the probes
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  CHECK(r.wait(90, [](const State &s) { return s.room(D)->online && s.group(D)->subscribed; }, 5) > 0);
+}
+
+// Den joins another group and dies: it gets one UNSUBSCRIBE, not two.
+void test_dead_leaves_group() {
+  Rig r;
+  r.boot();
+  size_t subs = r.ctl.subscription_count();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.coordinator = K;
+    s.dead = true;
+  });
+  r.asked.clear();
+  r.net.send_topology(H1);
+  CHECK(r.until([](const State &s) { return s.group(D) == nullptr; }));
+  r.settle();
+  CHECK(r.asked["10.0.0.3"] == 1 && r.ctl.subscription_count() == subs - 2);
+}
+
+// The speaker that the household is read from dies just before the read.
+void test_full_read_dead_household() {
+  Rig r;
+  r.boot();
+  r.ctl.set_discover_for_test([] {
+    return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}, {"10.0.0.1", K, ""}, {"10.0.0.7", O, ""}};
+  });
+  r.net.with(B, [](fake::Speaker &s) { s.dead = true; });
+  r.net.with(D, [](fake::Speaker &s) { s.uri = RADIO; });
+  r.asked.clear();
+  r.advance(300000);
+  r.step();
+  CHECK(r.asked["10.0.0.2"] >= 1 && r.asked["10.0.0.2"] <= 2);  // the topology, and at most one probe
+  CHECK(r.group(D).source == Source::STREAM);  // the other speakers are read
+}
+
 // Back with other state, and with no byebye, alive or topology event.
 void test_return_after_silence() {
   Rig r;
@@ -1101,6 +1156,9 @@ const Test TESTS[] = {
     {"errors_stay_online", test_errors_stay_online},
     {"full_read_hanging", test_full_read_hanging},
     {"two_dead_rooms", test_two_dead_rooms},
+    {"dead_subscriptions", test_dead_subscriptions},
+    {"dead_leaves_group", test_dead_leaves_group},
+    {"full_read_dead_household", test_full_read_dead_household},
     {"return_after_silence", test_return_after_silence},
     {"quiet_requests", test_quiet_requests},
     {"byebye", test_byebye},
