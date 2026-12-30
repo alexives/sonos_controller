@@ -1,5 +1,6 @@
 // The HTTP client and the event server with good, bad and broken messages.
 #include <chrono>
+#include <cstdio>
 #include <exception>
 #include <string>
 #include <thread>
@@ -165,13 +166,65 @@ void test_huge_length() {
   CHECK(!s.threw && s.handled == 0 && server.failed() == 1);
 }
 
+std::string chunk_of(const std::string &data) {
+  char size[20];
+  snprintf(size, sizeof(size), "%zx\r\n", data.size());
+  return size + data + "\r\n";
+}
+
+// The three ways to send a body: up to the limit is read, one byte more is
+// an error.
+void test_size_limit() {
+  const std::string ok = "HTTP/1.1 200 OK\r\n", chunked = ok + "Transfer-Encoding: chunked\r\n\r\n";
+  std::string text;
+  while (text.size() <= HTTP_MAX_BODY)
+    text += std::to_string(text.size()) + ",";
+  for (size_t size : {size_t(40000), HTTP_MAX_BODY, HTTP_MAX_BODY + 1}) {
+    const std::string body = text.substr(0, size);
+    std::string chunks;
+    for (size_t p = 0; p < size; p += 3000)
+      chunks += chunk_of(body.substr(p, 3000));
+    for (const std::string &reply : {ok + "Content-Length: " + std::to_string(size) + "\r\n\r\n" + body,
+                                     chunked + chunk_of(body) + "0\r\n\r\n", chunked + chunks + "0\r\n\r\n",
+                                     ok + "\r\n" + body}) {
+      Result r = get({reply});
+      CHECK(!r.threw);
+      if (size <= HTTP_MAX_BODY)
+        CHECK(r.ok && r.resp.body == body);
+      else
+        CHECK(!r.ok && r.error == "body too large");
+    }
+  }
+}
+
+void test_chunked_too_large() {
+  const std::string head = "NOTIFY / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+  HttpServer server;
+  CHECK(server.start(0));
+  uint32_t failed = 0;
+  // Too large at once, sums that overflow, and too large with the chunk before.
+  for (const char *chunks : {"40001\r\nabc", "ffffffffffffffff\r\nabc", "fffffffffffffffd\r\nabc", "fffffffd\r\nabc",
+                             "3\r\nabc\r\n3fffe\r\nabc"}) {
+    Sent s = send_to(server, head + chunks);
+    CHECK(!s.threw && s.handled == 0 && server.failed() == ++failed);
+  }
+  Sent s = send_to(server, head + std::string(3000, '1'));  // a size line with no end
+  CHECK(!s.threw && s.handled == 0 && server.failed() == ++failed);
+  CHECK(get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + std::string(3000, '1')}).error ==
+        "chunk size line too long");
+  s = send_to(server, head + "3\r\nabc\r\n0\r\n\r\n");  // the server still works
+  CHECK(s.handled == 1 && s.request.body == "abc" && server.failed() == failed);
+}
+
 const Test TESTS[] = {
     {"replies", test_replies},
     {"broken_replies", test_broken_replies},
     {"no_connection", test_no_connection},
     {"urls", test_urls},
     {"server", test_server},
-    {"huge_length", test_huge_length, "a huge Content-Length throws an exception"},
+    {"huge_length", test_huge_length},
+    {"size_limit", test_size_limit},
+    {"chunked_too_large", test_chunked_too_large},
 };
 
 }  // namespace

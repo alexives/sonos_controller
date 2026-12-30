@@ -1,5 +1,6 @@
 #include "http.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdlib>
@@ -91,21 +92,47 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
 // Whether a body of `size` fits in RAM with the decoded copies its parser
 // makes. A chip with no PSRAM can be short for a moment (a picture decodes):
 // waits up to 3 s. A failed allocation restarts the chip, so ask first.
-bool wait_for_memory(size_t size) {
+// `held`: what the body already uses of that. `size` is at most
+// HTTP_MAX_BODY, so the sums cannot overflow.
+bool wait_for_memory(size_t size, size_t held = 0) {
 #ifdef ESP_PLATFORM
   if (size < 4096)
     return true;
   for (int i = 0; i < 60; i++) {
     if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) > size + 1024 &&
-        heap_caps_get_free_size(MALLOC_CAP_8BIT) > 3 * size + 8192)
+        heap_caps_get_free_size(MALLOC_CAP_8BIT) + held > 3 * size + 8192)
       return true;
     usleep(50000);
   }
   return false;
 #else
   (void) size;
+  (void) held;
   return true;
 #endif
+}
+
+// Makes room in `body` for `more` bytes, or returns false: the body is over
+// HTTP_MAX_BODY, or the RAM is short. Grows in steps of 4 KB and not with
+// reserve(), which can double the capacity.
+bool make_room(std::string &body, size_t more, std::string *error) {
+  if (more > HTTP_MAX_BODY || body.size() > HTTP_MAX_BODY - more) {
+    set_error(error, "body too large");
+    return false;
+  }
+  const size_t need = body.size() + more;
+  if (need <= body.capacity())
+    return true;
+  const size_t size = (need + 4095) / 4096 * 4096;
+  if (!wait_for_memory(size, body.capacity())) {
+    set_error(error, "no memory for a body of " + std::to_string(need) + " bytes");
+    return false;
+  }
+  std::string bigger;
+  bigger.reserve(size);
+  bigger.append(body);
+  body.swap(bigger);
+  return true;
 }
 
 // Reads a message head (start line + headers) and its body from `fd`.
@@ -149,36 +176,53 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
   auto te = headers.find("transfer-encoding");
   auto cl = headers.find("content-length");
   if (te != headers.end() && lower(te->second).find("chunked") != std::string::npos) {
-    // Decode chunks as they arrive.
-    std::string raw = rest;
-    size_t p = 0;
+    // Decode chunks as they arrive; `raw` holds only what is not decoded yet.
+    std::string raw = std::move(rest);
+    auto receive = [&]() {
+      ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+      if (n <= 0) {
+        set_error(error, "chunked body cut short");
+        return false;
+      }
+      raw.append(chunk, static_cast<size_t>(n));
+      return true;
+    };
     while (true) {
       size_t line_end;
-      while ((line_end = raw.find("\r\n", p)) == std::string::npos) {
-        ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
-        if (n <= 0) {
-          set_error(error, "chunked body cut short");
+      while ((line_end = raw.find("\r\n")) == std::string::npos) {
+        if (raw.size() > 1024) {
+          set_error(error, "chunk size line too long");
           return false;
         }
-        raw.append(chunk, static_cast<size_t>(n));
+        if (!receive())
+          return false;
       }
-      size_t size = strtoul(raw.substr(p, line_end - p).c_str(), nullptr, 16);
-      p = line_end + 2;
-      if (size == 0)
+      size_t left = strtoul(raw.substr(0, line_end).c_str(), nullptr, 16);
+      raw.erase(0, line_end + 2);
+      if (left == 0)
         break;
-      while (raw.size() < p + size + 2) {
-        ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
-        if (n <= 0) {
-          set_error(error, "chunked body cut short");
+      if (!make_room(body, left, error))
+        return false;
+      while (left > 0) {
+        if (raw.empty() && !receive())
           return false;
-        }
-        raw.append(chunk, static_cast<size_t>(n));
+        size_t n = std::min(left, raw.size());
+        body.append(raw, 0, n);
+        raw.erase(0, n);
+        left -= n;
       }
-      body.append(raw, p, size);
-      p += size + 2;
+      while (raw.size() < 2) {  // the line end after the data
+        if (!receive())
+          return false;
+      }
+      raw.erase(0, 2);
     }
   } else if (cl != headers.end()) {
     size_t want = strtoul(cl->second.c_str(), nullptr, 10);
+    if (want > HTTP_MAX_BODY) {
+      set_error(error, "body too large");
+      return false;
+    }
     if (!wait_for_memory(want)) {
       set_error(error, "no memory for a body of " + std::to_string(want) + " bytes");
       return false;
@@ -196,11 +240,15 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
     }
     body.resize(want);
   } else if (read_to_close) {
-    body = rest;
+    if (!make_room(body, rest.size(), error))
+      return false;
+    body.append(rest);
     while (true) {
       ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
       if (n <= 0)
         break;
+      if (!make_room(body, static_cast<size_t>(n), error))
+        return false;
       body.append(chunk, static_cast<size_t>(n));
     }
   }
