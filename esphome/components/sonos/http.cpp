@@ -206,16 +206,35 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
   return true;
 }
 
+#ifndef ESP_PLATFORM
+HttpRoute &route_for_test() {
+  static HttpRoute route;
+  return route;
+}
+#endif
+
 }  // namespace
+
+#ifndef ESP_PLATFORM
+void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(route); }
+#endif
 
 bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms,
                   std::string *error) {
   out = HttpResponse{};
+  std::string to_host = host;
+  uint16_t to_port = port;
+#ifndef ESP_PLATFORM
+  if (route_for_test() && !route_for_test()(to_host, to_port)) {
+    set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");
+    return false;
+  }
+#endif
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-  if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+  addr.sin_port = htons(to_port);
+  if (inet_pton(AF_INET, to_host.c_str(), &addr.sin_addr) != 1) {
     set_error(error, "not an IPv4 address: " + host);
     return false;
   }

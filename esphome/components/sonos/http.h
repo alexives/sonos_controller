@@ -31,6 +31,14 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms = 4000,
                   std::string *error = nullptr);
 
+#ifndef ESP_PLATFORM
+// Tests send requests for a speaker's address to a local port. The function
+// changes host and port, or returns false: the speaker cannot be reached. Set
+// it before any thread makes a request; an empty function takes it away.
+using HttpRoute = std::function<bool(std::string &host, uint16_t &port)>;
+void set_http_route_for_test(HttpRoute route);
+#endif
+
 // Splits "http://192.168.1.10:1400/xml/x.xml" into host, port and path.
 bool parse_url(const std::string &url, std::string &host, uint16_t &port, std::string &path);
 

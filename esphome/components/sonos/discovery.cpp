@@ -11,20 +11,15 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cstdlib>
 
+#include "clock.h"
 #include "http.h"
 #include "xml.h"
 
 namespace sonos_core {
 
 namespace {
-
-int64_t now_ms() {
-  using namespace std::chrono;
-  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
 
 void set_error(std::string *error, const std::string &msg) {
   if (error != nullptr)

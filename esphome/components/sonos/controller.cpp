@@ -1,21 +1,17 @@
 #include "controller.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 
 #include <unistd.h>
 
+#include "clock.h"
+
 namespace sonos_core {
 
 namespace {
-
-int64_t now_ms() {
-  using namespace std::chrono;
-  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
 
 DidlItem first_didl(const std::string &didl) {
   if (didl.empty() || didl == "NOT_IMPLEMENTED")
@@ -422,9 +418,16 @@ void Controller::run_commands_() {
 void Controller::discover_() {
   std::string err;
   int64_t t0 = now_ms();
-  auto players = mdns_discover(2000, &err);
+  std::vector<DiscoveredPlayer> players;
   const char *how = "mDNS";
-  if (players.empty()) {
+#ifndef ESP_PLATFORM
+  if (this->discover_for_test_) {
+    players = this->discover_for_test_();
+    how = "test";
+  } else
+#endif
+    players = mdns_discover(2000, &err);
+  if (players.empty() && how[0] == 'm') {
     players = ssdp_discover(2000, &err);
     how = "SSDP";
   }
