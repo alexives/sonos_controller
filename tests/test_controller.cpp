@@ -29,7 +29,7 @@ struct ControllerTest {
   static int64_t last_seen(Controller &c, const std::string &uuid) { return c.last_seen_.at(uuid); }
   static std::string household_of(Controller &c, const std::string &uuid) { return c.household_of_(uuid); }
   static size_t kept(Controller &c) {
-    return c.last_probe_.size() + c.confirm_at_.size() + c.fixed_open_.size() + c.silent_ips_.size() + c.cut_by_.size();
+    return c.last_probe_.size() + c.confirm_at_.size() + c.fixed_open_.size() + c.silent_ips_.size();
   }
   static size_t known_players(Controller &c) { return c.household_of_uuid_.size(); }
 };
@@ -707,22 +707,6 @@ void test_dead_leaves_group() {
   CHECK(r.asked["10.0.0.3"] == 1 && r.ctl.subscription_count() == subs - 2);
 }
 
-// The speaker that the household is read from dies just before the read.
-void test_full_read_dead_household() {
-  Rig r;
-  r.boot();
-  r.ctl.set_discover_for_test([] {
-    return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}, {"10.0.0.1", K, ""}, {"10.0.0.7", O, ""}};
-  });
-  r.net.with(B, [](fake::Speaker &s) { s.dead = true; });
-  r.net.with(D, [](fake::Speaker &s) { s.uri = RADIO; });
-  r.asked.clear();
-  r.advance(300000);
-  r.step();
-  CHECK(r.asked["10.0.0.2"] >= 1 && r.asked["10.0.0.2"] <= 2);  // the topology, and at most one probe
-  CHECK(r.group(D).source == Source::STREAM);  // the other speakers are read
-}
-
 // This device had no network for a while, and the worker did not run: the
 // rooms are asked before one of them can be offline.
 void test_gap_in_steps() {
@@ -844,40 +828,6 @@ void test_fixed_volume_later() {
   CHECK(r.wait(20, [](const State &s) { return s.room(L)->fixed_volume && s.room(L)->volume_available; }) > 0);
 }
 
-// One speaker never gives the alarm list: the favorites come from another one.
-void test_cut_by_alarms() {
-  Rig r;
-  r.net.with(B, [](fake::Speaker &s) {
-    s.fault = fake::Fault::HANG;
-    s.fault_action = "ListAlarms";
-  });
-  CHECK(r.wait(30, [&](const State &s) {
-    // The fake speaker takes one call at a time, a real one answers the others.
-    ControllerTest::http(r.ctl, "10.0.0.2", HttpOutcome::ANSWER);
-    return s.favorites_for(K).size() == 6;
-  }, 5) > 0);
-  r.net.with(B, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
-}
-
-// Every speaker goes away in a full read: no endless search every 10 s.
-void test_cut_then_no_players() {
-  Rig r;
-  bool found = true;
-  r.ctl.set_discover_for_test([&] {
-    return found ? std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}} : std::vector<DiscoveredPlayer>{};
-  });
-  r.boot();
-  for (const auto &u : {K, B, D, L, O})
-    r.net.with(u, [](fake::Speaker &s) { s.dead = true; });
-  r.log.clear();
-  r.advance(300000);
-  r.step();
-  found = false;
-  r.wait(200, [](const State &) { return false; }, 10);
-  CHECK(std::count_if(r.log.begin(), r.log.end(),
-                      [](const std::string &l) { return l.find("Discovery:") == 0; }) == 4);
-}
-
 // An access point starts again: the rooms on it return together, without the
 // wait that is for rooms that are still gone.
 void test_many_return() {
@@ -895,35 +845,6 @@ void test_many_return() {
   int t = r.wait(150, [&](const State &s) { return count(s) == 4; });
   printf("  all online after %d s\n", t);
   CHECK(t > 0 && t <= 80);
-}
-
-// One timeout at the start: what was not read is read soon, not in 5 minutes.
-void test_cut_read_again() {
-  Rig r;
-  r.net.with(B, [](fake::Speaker &s) {  // the household is read from it
-    s.fault = fake::Fault::HANG;
-    s.fault_action = "ListAlarms";
-  });
-  r.step();
-  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.ctl.snapshot().favorites_for(K).empty());
-  r.net.with(B, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
-  CHECK(r.wait(20, [](const State &s) { return s.favorites_for(K).size() == 6; }) > 0);
-}
-
-// A speaker that never answers does not start a full read every 10 s.
-void test_cut_read_limit() {
-  Rig r;
-  r.ctl.set_discover_for_test([] { return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}}; });
-  r.boot();
-  r.net.with(B, [](fake::Speaker &s) { s.dead = true; });
-  auto reads = [&] {
-    return std::count_if(r.log.begin(), r.log.end(), [](const std::string &l) { return l.find("Discovery:") == 0; });
-  };
-  auto before = reads();
-  r.advance(300000);
-  r.step();
-  r.wait(200, [](const State &) { return false; }, 10);
-  CHECK(reads() - before == 4);  // the first, and 3 more
 }
 
 // Back with other state, and with no byebye, alive or topology event.
@@ -1441,7 +1362,6 @@ const Test TESTS[] = {
     {"two_dead_rooms", test_two_dead_rooms},
     {"dead_subscriptions", test_dead_subscriptions},
     {"dead_leaves_group", test_dead_leaves_group},
-    {"full_read_dead_household", test_full_read_dead_household},
     {"gap_in_steps", test_gap_in_steps},
     {"gap_forgets_failure", test_gap_forgets_failure},
     {"offline_turns", test_offline_turns},
@@ -1450,11 +1370,7 @@ const Test TESTS[] = {
     {"renewal_not_sent", test_renewal_not_sent},
     {"group_read_in_part", test_group_read_in_part},
     {"fixed_volume_later", test_fixed_volume_later},
-    {"cut_by_alarms", test_cut_by_alarms},
-    {"cut_then_no_players", test_cut_then_no_players},
     {"many_return", test_many_return},
-    {"cut_read_again", test_cut_read_again},
-    {"cut_read_limit", test_cut_read_limit},
     {"return_after_silence", test_return_after_silence},
     {"quiet_requests", test_quiet_requests},
     {"byebye", test_byebye},

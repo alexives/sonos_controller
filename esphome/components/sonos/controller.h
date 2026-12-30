@@ -152,8 +152,7 @@ class Controller : private HttpObserver {
   void run_commands_();
 
   void discover_();
-  // Returns false when the speaker did not answer, so that some was not read.
-  bool read_household_(const std::string &household, const std::string &ip);
+  void read_household_(const std::string &household, const std::string &ip);
   bool refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed = nullptr);
   void rebuild_layout_();  // worker only, lock held
   void apply_hidden_();    // hidden_ to the rooms and groups of state_; lock held
@@ -219,7 +218,6 @@ class Controller : private HttpObserver {
   int64_t last_offline_probe_ = 0;
   bool answered_ = true;  // the last request got a reply
   std::set<std::string> silent_ips_;  // speakers that did not answer their last request
-  std::set<std::string> cut_by_;      // speakers that cut a full read short, until one is complete
   std::set<std::string> fixed_open_;  // room uuids whose GetOutputFixed got no answer yet
   std::string recovering_;            // room uuid in run_recovery_()
   std::map<std::string, std::string> favorites_update_;  // household -> last FavoritesUpdateID event value
@@ -236,7 +234,6 @@ class Controller : private HttpObserver {
   int64_t last_liveness_ = 0;
   bool paused_ = false;       // no_network() since the last step
   int64_t silence_from_ = 0;  // offline_after_ms counts from here at the earliest
-  int cut_reads_ = 0;         // full reads in a row that a silent speaker cut short
   bool started_ = false;
   bool discovered_ = false;
 };

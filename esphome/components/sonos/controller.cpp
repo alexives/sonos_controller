@@ -350,8 +350,6 @@ void Controller::step() {
     this->discovered_ = !this->household_ip_.empty();
     if (!this->discovered_)
       this->last_discovery_ = now_ms() - this->cfg_.discovery_interval_ms + 10000;  // retry in 10 s
-    else if (this->cut_reads_ > 0 && this->cut_reads_ <= 3)
-      this->last_discovery_ = now_ms() - this->cfg_.discovery_interval_ms + 10000;  // the rest, from another speaker
   }
 
   this->run_commands_();
@@ -450,15 +448,10 @@ void Controller::discover_() {
   }
   this->log_(LogLevel::INFO, "Discovery: %u players by %s in %d ms%s%s", (unsigned) players.size(), how,
              (int) (now_ms() - t0), err.empty() ? "" : ", ", err.c_str());
-  if (players.empty()) {
-    if (this->cut_reads_ > 0)
-      this->cut_reads_++;
+  if (players.empty())
     return;
-  }
 
   std::map<std::string, std::string> found;  // household -> ip
-  const std::set<std::string> silent = this->silent_ips_;  // before seen_() and other calls
-  auto avoid = [&](const std::string &ip) { return silent.count(ip) != 0 || this->cut_by_.count(ip) != 0; };
   for (const auto &p : players) {
     this->seen_(p.ip);
     std::string hh = p.household;
@@ -474,10 +467,9 @@ void Controller::discover_() {
     if (!p.uuid.empty())
       this->household_of_uuid_[p.uuid] = hh;
     auto prev = this->household_ip_.find(hh);
-    // The same one as before, but one that did not answer only if there is no other.
-    auto have = found.find(hh);
-    if (have == found.end() || (!avoid(p.ip) && avoid(have->second)) ||
-        (!avoid(p.ip) && prev != this->household_ip_.end() && prev->second == p.ip))
+    if (prev != this->household_ip_.end() && prev->second == p.ip)
+      found[hh] = p.ip;
+    else if (!found.count(hh))
       found[hh] = p.ip;
   }
   this->household_ip_ = found;
@@ -504,38 +496,23 @@ void Controller::discover_() {
   };
   keep(this->fixed_open_, current);
   keep(this->silent_ips_, ips);
-  keep(this->cut_by_, ips);
-  bool all = true;
-  for (const auto &kv : this->household_ip_) {
-    if (!this->read_household_(kv.first, kv.second)) {
-      this->cut_by_.insert(kv.second);
-      all = false;
-    }
-  }
-  if (all)
-    this->cut_by_.clear();
-  this->cut_reads_ = all ? 0 : this->cut_reads_ + 1;
+  for (const auto &kv : this->household_ip_)
+    this->read_household_(kv.first, kv.second);
 }
 
-bool Controller::read_household_(const std::string &household, const std::string &ip) {
-  // After no answer, no more calls to that speaker: each can wait 4 s. The
-  // groups on other speakers are still read.
+void Controller::read_household_(const std::string &household, const std::string &ip) {
   this->refresh_topology_(household, ip);
-  if (!this->silent_ips_.count(ip))
-    this->read_alarms_(household, ip);
-  if (!this->silent_ips_.count(ip))
-    this->read_favorites_(household, ip);
-  const bool gone = this->silent_ips_.count(ip) != 0;
+  this->read_alarms_(household, ip);
+  this->read_favorites_(household, ip);
   const std::set<std::string> offline = this->offline_ips_();
   auto topo = this->topology_.find(household);
   if (topo == this->topology_.end())
-    return !gone;
+    return;
   for (const auto &g : topo->second.groups) {
     const Room *c = topo->second.room(g.coordinator);
-    if (c != nullptr && !offline.count(c->ip) && !(gone && c->ip == ip))
+    if (c != nullptr && !offline.count(c->ip))
       this->read_group_(c->uuid, c->ip);
   }
-  return !gone;
 }
 
 bool Controller::refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed) {
