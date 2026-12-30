@@ -10,6 +10,12 @@
 #include <utility>
 #include <vector>
 
+// The hooks for fake speakers: in the tests on a computer, and on a chip only
+// with `fake_network:` in the YAML. No normal or release build has them.
+#if !defined(ESP_PLATFORM) || defined(SONOS_FAKE_NETWORK)
+#define SONOS_TEST_HOOKS
+#endif
+
 namespace sonos_core {
 
 // The largest reply body that is read. The largest known reply (a service
@@ -46,7 +52,7 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms = 4000,
                   std::string *error = nullptr, BodyFilter filter = nullptr);
 
-#ifndef ESP_PLATFORM
+#ifdef SONOS_TEST_HOOKS
 // Tests send requests for a speaker's address to a local port. The function
 // changes host and port, or returns false: the speaker cannot be reached. Set
 // it before any thread makes a request; an empty function takes it away.

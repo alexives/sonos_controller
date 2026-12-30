@@ -94,12 +94,16 @@ int64_t steady_ms() {
 
 // ---- Sockets ----
 
-int listen_local(uint16_t &port) {
+int listen_on(const std::string &host, uint16_t &port) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in a{};
   a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons(port);
+  inet_pton(AF_INET, host.c_str(), &a.sin_addr);
   socklen_t len = sizeof(a);
+  int yes = 1;
+  if (port != 0)
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
   if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 || ::listen(fd, 16) != 0 ||
       ::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len) != 0)
     return -1;
@@ -107,11 +111,18 @@ int listen_local(uint16_t &port) {
   return fd;
 }
 
-int connect_local(uint16_t port, int timeout_ms) {
+int listen_local(uint16_t &port) {
+  port = 0;
+  return listen_on("127.0.0.1", port);
+}
+
+int connect_local(uint16_t port) { return connect_to("127.0.0.1", port); }
+
+int connect_to(const std::string &host, uint16_t port, int timeout_ms) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in a{};
   a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  inet_pton(AF_INET, host.c_str(), &a.sin_addr);
   a.sin_port = htons(port);
   const int flags = fcntl(fd, F_GETFL, 0);
   if (timeout_ms > 0)
@@ -188,7 +199,8 @@ Speaker &Network::add(const std::string &uuid, const std::string &ip, const std:
 void Network::start() {
   for (auto &kv : this->speakers_) {
     Server &srv = this->servers_[kv.first];
-    srv.fd = listen_local(srv.port);
+    srv.port = kv.second.port;
+    srv.fd = listen_on(this->options.listen_host, srv.port);
     if (srv.fd < 0)
       abort();
     srv.thread = std::thread([this, uuid = kv.first, fd = srv.fd] { this->serve_(uuid, fd); });
@@ -317,6 +329,27 @@ void Network::send_topology(const std::string &household) {
   this->notify_topology_(household);
 }
 
+std::vector<std::string> add_large(Network &net, int players) {
+  std::vector<std::string> uuids;
+  for (int h = 1; h <= 2; h++) {
+    const std::string house = "Sonos_S" + std::to_string(h);
+    for (int i = 1; i <= players; i++) {
+      char uuid[32], name[32];
+      snprintf(uuid, sizeof(uuid), "RINCON_5CAAFD%02X%04X01400", h, i);
+      snprintf(name, sizeof(name), "S%d Living Room %02d", h, i);
+      auto &s = net.add(uuid, "10.0." + std::to_string(h) + "." + std::to_string(i), name, house);
+      s.uri = std::string("x-rincon-queue:") + uuid + "#0";
+      s.queue = {{"First", "Ann", "LP", "x-sonos-http:1"}, {"Second", "Bob", "LP", "x-sonos-http:2"}};
+      uuids.push_back(uuid);
+    }
+    std::vector<Favorite> favs;
+    for (int f = 1; f <= 20; f++)
+      favs.push_back({"FV:2/" + std::to_string(f), "Radio " + std::to_string(f), "x-sonosapi-stream:s" + std::to_string(f)});
+    net.set_favorites(house, favs);
+  }
+  return uuids;
+}
+
 // ---- State ----
 
 std::vector<Speaker *> Network::members_(const std::string &coordinator) {
@@ -408,8 +441,9 @@ std::string Network::track_meta_(const Speaker &s) {
   if (s.track < s.queue.size() && starts(s.uri, "x-rincon-queue:")) {
     const Track &t = s.queue[s.track];
     return didl("<item id=\"-1\" parentID=\"-1\" restricted=\"true\"><res protocolInfo=\"http:*:audio/mp4:*\">" +
-                esc(t.uri) + "</res><r:streamContent></r:streamContent><upnp:albumArtURI>/getaa?s=1&amp;u=" +
-                esc(t.uri) + "</upnp:albumArtURI><dc:title>" + esc(t.title) +
+                esc(t.uri) + "</res><r:streamContent></r:streamContent>" +
+                (this->options.art ? "<upnp:albumArtURI>/getaa?s=1&amp;u=" + esc(t.uri) + "</upnp:albumArtURI>" : "") +
+                "<dc:title>" + esc(t.title) +
                 "</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><dc:creator>" + esc(t.artist) +
                 "</dc:creator><upnp:album>" + esc(t.album) + "</upnp:album></item>");
   }
@@ -562,7 +596,8 @@ void Network::send_loop_(const std::string &uuid) {
                       "\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: " + sub->sid +
                       "\r\nSEQ: " + std::to_string(sub->seq++) + "\r\nCONTENT-LENGTH: " +
                       std::to_string(n.body.size()) + "\r\nConnection: close\r\n\r\n" + n.body;
-    uint16_t port = sub->port;
+    const uint16_t port = sub->port;
+    const std::string host = sub->host;
     g.unlock();
     std::string reply;
     const int64_t t0 = steady_ms();
@@ -570,7 +605,7 @@ void Network::send_loop_(const std::string &uuid) {
     int64_t begin = t0;  // of this try
     for (int64_t wait = 1000;; wait *= 2, retried++) {
       const int64_t tried = steady_ms();
-      int fd = connect_local(port, this->options.event_timeout_ms);
+      int fd = connect_to(host, port, this->options.event_timeout_ms);
       if (fd >= 0) {
         set_timeout(fd, this->options.event_timeout_ms);
         if (send_text(fd, msg))
@@ -907,7 +942,7 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
                "</dc:title><upnp:class>object.itemobject.item.sonos-favorite</upnp:class><r:ordinal>" +
                std::to_string(i) + "</r:ordinal>" +
                (f.uri.empty() ? "" : "<res protocolInfo=\"sonos.com-http:*:*:*\">" + esc(f.uri) + "</res>") +
-               "<upnp:albumArtURI>/getaa?f=" + f.id + "</upnp:albumArtURI><r:type>" + f.type +
+               (this->options.art ? "<upnp:albumArtURI>/getaa?f=" + f.id + "</upnp:albumArtURI>" : "") + "<r:type>" + f.type +
                "</r:type><r:description>" + esc(f.description) + "</r:description><r:resMD>" + esc(f.res_md) +
                "</r:resMD></item>";
     }

@@ -35,6 +35,12 @@ class SonosComponent : public Component {
   void set_offline_after(uint32_t ms) { this->config_.offline_after_ms = ms; }
   void set_task_stack_size(uint32_t size) { this->task_stack_size_ = size; }
 
+#ifdef SONOS_FAKE_NETWORK
+  // A test build: every speaker is a fake one on this computer
+  // (tests/fake_speakers.cpp), and no request can reach a real one.
+  void set_fake_network(const std::string &host);
+#endif
+
   // Made on first use; ESPHome runs every setter before any setup(), so
   // other components may call this from their setup().
   ::sonos_core::Controller &controller() {

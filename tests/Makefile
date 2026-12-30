@@ -4,6 +4,7 @@
 #   make -C tests tsan        with data race checks
 #   make -C tests coverage    a table, and build/coverage/index.html
 #   make -C tests scale       measures two households of 32 players; not in check
+#   make -C tests fake        fake speakers in the real network, for esphome/dial-fake.yaml
 #   make -C tests floor       raises the coverage floor to what is measured
 #   make -C tests ui          the real Dial UI in Docker (tests/ui), not in check
 #   make -C tests lint        the GitHub workflows (arbitre, from mise), not in check
@@ -19,6 +20,8 @@ FLAGS_coverage := -O0 -fprofile-instr-generate -fcoverage-mapping
 
 # The protocol core only; sonos_component.cpp is the ESPHome layer.
 SRCS := $(filter-out $(CORE)/sonos_component.cpp,$(wildcard $(CORE)/*.cpp))
+PLAYERS ?= 32
+DELAY ?= 0
 # SCALE=<players in each household> <ms before each reply> <ms that a speaker waits>
 SCALE ?= 32 20 15000
 PROGRAMS := test_core test_http test_controller
@@ -55,6 +58,13 @@ coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
 	LLVM_PROFILE_FILE=build/coverage/controller.profraw ./build/coverage/test_controller
 	python3 coverage.py $(CXX) $(COVERAGE_ARGS)
 
+# The core is not in it: it only pretends to be the speakers.
+build/asan/fake_speakers: build/asan/fake_speakers.o build/asan/fake_sonos.o
+	$(CXX) $(FLAGS_asan) -pthread -o $@ $^
+
+fake: build/asan/fake_speakers
+	./build/asan/fake_speakers $(or $(HOST),$(shell ipconfig getifaddr en0)) $(PLAYERS) $(DELAY)
+
 scale: build/asan/test_scale
 	./build/asan/test_scale $(SCALE)
 
@@ -83,4 +93,4 @@ lint:
 clean:
 	rm -rf build
 
-.PHONY: check scale asan tsan coverage floor ui lint clean
+.PHONY: check fake scale asan tsan coverage floor ui lint clean

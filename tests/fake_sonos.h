@@ -51,6 +51,7 @@ struct Speaker {
   int volume = 20;
   bool mute = false;
   std::string coordinator;  // own uuid when not grouped
+  uint16_t port = 0;        // set before start(); 0: a free one
 
   // Playback, on the coordinator.
   std::string state = "STOPPED";
@@ -93,6 +94,8 @@ struct Options {
   // once, and they wait). 0: no second try.
   int resend_after_ms = 0;
   int reply_delay_ms = 0;       // before each reply
+  bool art = true;              // songs and favorites have a picture (which no fake speaker serves)
+  std::string listen_host = "127.0.0.1";  // where the speakers listen
 };
 
 struct Stats {
@@ -219,8 +222,15 @@ class Network {
 };
 
 // Raw sockets, also for the HTTP tests.
-int listen_local(uint16_t &port);  // on 127.0.0.1, a free port; -1 on failure
-int connect_local(uint16_t port, int timeout_ms = 0);  // 0: the limit of the system
+int listen_on(const std::string &host, uint16_t &port);  // port 0: a free one; -1 on failure
+int listen_local(uint16_t &port);                        // on 127.0.0.1, a free port
+int connect_to(const std::string &host, uint16_t port, int timeout_ms = 0);  // 0: the limit of the system
+int connect_local(uint16_t port);
+
+// Two households, "Sonos_S1" and "Sonos_S2", with `players` rooms each at
+// 10.0.<household>.<player>, one song each and 20 favorites. Before start().
+// Returns the uuids.
+std::vector<std::string> add_large(Network &net, int players);
 bool send_text(int fd, const std::string &data);
 std::string read_all(int fd, int timeout_ms = 3000);  // to close or timeout
 

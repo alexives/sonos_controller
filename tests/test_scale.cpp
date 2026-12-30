@@ -50,22 +50,7 @@ struct Scale {
     this->net.options.reply_delay_ms = reply_ms;
     this->net.options.event_timeout_ms = event_ms;
     this->net.options.resend_after_ms = 4000;
-    for (int h = 1; h <= 2; h++) {
-      const std::string house = "Sonos_S" + std::to_string(h);
-      for (int i = 1; i <= players; i++) {
-        char uuid[32], name[32];
-        snprintf(uuid, sizeof(uuid), "RINCON_5CAAFD%02X%04X01400", h, i);
-        snprintf(name, sizeof(name), "S%d Living Room %02d", h, i);
-        auto &s = this->net.add(uuid, "10.0." + std::to_string(h) + "." + std::to_string(i), name, house);
-        s.uri = std::string("x-rincon-queue:") + uuid + "#0";
-        s.queue = {{"First", "Ann", "LP", "x-sonos-http:1"}, {"Second", "Bob", "LP", "x-sonos-http:2"}};
-        this->uuids.push_back(uuid);
-      }
-      std::vector<fake::Favorite> favs;
-      for (int f = 1; f <= 20; f++)
-        favs.push_back({"FV:2/" + std::to_string(f), "Radio " + std::to_string(f), "x-sonosapi-stream:s" + std::to_string(f)});
-      this->net.set_favorites(house, favs);
-    }
+    this->uuids = fake::add_large(this->net, players);
     this->net.start();
     set_http_route_for_test([this](std::string &host, uint16_t &port) {
       port = this->net.port_of(host);
