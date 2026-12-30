@@ -25,7 +25,17 @@ CONFIG_SCHEMA = cv.Schema(
 ).extend(cv.COMPONENT_SCHEMA)
 
 
+# Our own components: run.py reads their line counts with gcov.
+COVERAGE_FLAGS = [
+    "--coverage",
+    "-fprofile-update=atomic",
+    "-fprofile-filter-files=.*/components/(sonos|sonos_ui|sonos_dial_ui|panel_settings|dial_art|lvgl_screenshot)/.*",
+]
+
+
 async def to_code(config):
+    for flag in COVERAGE_FLAGS:
+        cg.add_build_flag(flag)
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     cg.add(var.set_sonos(await cg.get_variable(config["sonos_id"])))

@@ -2,6 +2,8 @@
 make -C tests ui runs this in the container: run.py <program> <output folder>
 """
 
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -35,9 +37,32 @@ def same_picture(bmp: Path) -> bool:
     return False
 
 
+def line_counts(build: Path) -> dict[str, dict[int, int]]:
+    """How often each line of our components ran, from the data of GCC."""
+    counts: dict[str, dict[int, int]] = {}
+    # .gcno: a file that is compiled but never ran has no .gcda.
+    for notes in sorted(build.glob("obj/src/esphome/components/*/*.gcno")):
+        # A failure here must stop the run, or a file would leave the numbers.
+        text = subprocess.run(["gcov", "--json-format", "--stdout", notes], cwd=build, check=True,
+                              capture_output=True, text=True).stdout
+        for file in (f for line in text.splitlines() for f in json.loads(line)["files"]):
+            name = file["file"].rpartition("esphome/components/")[2]
+            if (HERE / "components" / name).parent.is_dir():
+                continue  # a test version, not the real file
+            lines = counts.setdefault(name, {})
+            for line in file["lines"]:
+                number = line["line_number"]
+                lines[number] = max(lines.get(number, 0), line["count"])
+    return counts
+
+
 def main() -> int:
-    program, out = sys.argv[1], Path(sys.argv[2])
+    program, out = Path(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
+    coverage = out / "coverage.json"
+    coverage.unlink(missing_ok=True)
+    for old in program.parent.rglob("*.gcda"):
+        old.unlink()
     for old in (*out.glob("*.bmp"), *out.glob("*.png")):
         old.unlink()
     log = out / "log.txt"
@@ -54,6 +79,9 @@ def main() -> int:
     if code != 0 or not all(ok):
         print(f"UI tests failed (exit code {code}). The log and the pictures: tests/build/ui-*/out")
         return 1
+    # A part of the tests would give low numbers.
+    if not os.environ.get("TEST"):
+        coverage.write_text(json.dumps(line_counts(program.parent)))
     return 0
 
 

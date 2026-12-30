@@ -14,6 +14,8 @@
 
 #include "check.h"
 
+extern "C" void __gcov_dump();
+
 namespace esphome::ui_test {
 
 namespace {
@@ -102,6 +104,7 @@ void UiTest::setup() {
   std::thread([] {
     const int code = run_tests(TESTS, getenv("TEST"));
     fflush(nullptr);
+    __gcov_dump();  // _exit() does not write the line counts
     _exit(code);  // the main loop and the Sonos worker still run
   }).detach();
 }
