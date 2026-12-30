@@ -4,7 +4,8 @@
 #   make -C tests tsan        with data race checks
 #   make -C tests coverage    a table, and build/coverage/index.html
 #   make -C tests floor       raises the coverage floor to what is measured
-# TEST=<part of a name> runs only those controller scenarios (asan, tsan).
+# TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
+# quarantined ones too.
 CORE := ../esphome/components/sonos
 CXX := clang++
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
@@ -38,7 +39,7 @@ $(foreach m,asan tsan coverage,$(eval $(call MODE,$(m))))
 
 asan tsan: %: $(foreach p,$(PROGRAMS),build/%/$(p))
 	./build/$@/test_core $(RECORDED)
-	./build/$@/test_http
+	./build/$@/test_http $(TEST)
 	./build/$@/test_controller $(TEST)
 
 # Only what is in git counts here, so that CI measures the same.

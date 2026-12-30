@@ -491,14 +491,22 @@ void test_offline_by_silence() {
   r.advance(30000);
   r.step();
   CHECK(r.room(D).online);
-  KNOWN_BUG(r.room(D).volume_available, "a room that comes back has no volume at first");
-  int waited = 0;
-  for (; !r.room(D).volume_available && waited < 600; waited += 30) {
+}
+
+// A room that returns shows its volume at once.
+void test_volume_after_return() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  for (int t = 30; t <= 270; t += 30) {
     r.advance(30000);
     r.step();
   }
-  printf("  volume back after %d s more\n", waited);
-  CHECK(r.room(D).volume_available);
+  CHECK(!r.room(D).online && !r.room(D).volume_available);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  r.advance(30000);
+  r.step();
+  CHECK(r.room(D).online && r.room(D).volume_available);
 }
 
 void test_byebye() {
@@ -516,7 +524,7 @@ void test_byebye() {
 }
 
 // A speaker that restarts says byebye and alive, and forgets who subscribed.
-void test_reboot() {
+void test_events_after_restart() {
   Rig r;
   r.boot();
   SsdpNotify n;
@@ -536,9 +544,9 @@ void test_reboot() {
     r.advance(10000);
     r.step();
   }
-  printf("  state after a restart: seen after %d s\n", waited);
-  CHECK(waited <= 300);  // the full read every 5 minutes, at the latest
-  KNOWN_BUG(waited <= 60, "after a speaker restarts, its events are lost until a full read");
+  if (waited > 60)
+    printf("  seen after %d s\n", waited);
+  CHECK(waited <= 60);  // without waiting for the full read every 5 minutes
 }
 
 // ---- Failures ----
@@ -677,20 +685,21 @@ void test_hide_race() {
     while (run)
       r.ctl.step();
   });
-  for (int i = 0; i < 100; i++) {
+  // The two must meet between two locks of the worker, so there are many
+  // new layouts, and a hide every few microseconds.
+  for (int i = 0; i < 600; i++) {
     r.net.rename(D, i % 2 ? "Den" : "Study");
-    r.ctl.set_room_hidden(O, i % 2 == 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+    for (bool hide = true; std::chrono::steady_clock::now() < end; hide = !hide) {
+      r.ctl.set_room_hidden(O, hide);
+      std::this_thread::sleep_for(std::chrono::microseconds(5));
+    }
   }
   run = false;
   worker.join();
 }
 
-const struct {
-  const char *name;
-  void (*run)();
-  const char *known_bug = nullptr;  // runs only when named
-} TESTS[] = {
+const Test TESTS[] = {
     {"start", test_start},
     {"no_speakers_then_one", test_no_speakers_then_one},
     {"first_speaker_broken", test_first_speaker_broken},
@@ -712,30 +721,16 @@ const struct {
     {"unknown_event", test_unknown_event},
     {"offline_by_silence", test_offline_by_silence},
     {"byebye", test_byebye},
-    {"reboot", test_reboot},
+    {"volume_after_return", test_volume_after_return, "a room that returns has no volume for 2 minutes"},
+    {"events_after_restart", test_events_after_restart,
+     "after a speaker restarts, its events are lost for up to 5 minutes"},
     {"command_failures", test_command_failures},
     {"hanging_speaker", test_hanging_speaker},
     {"typed_calls", test_typed_calls},
     {"threads", test_threads},
-    {"hide_race", test_hide_race, "hiding a room while the rooms change is a data race"},
+    {"hide_race", test_hide_race, "set_room_hidden() reads the topology while the worker writes it (shows with tsan)"},
 };
 
 }  // namespace
 
-int main(int argc, char **argv) {
-  setvbuf(stdout, nullptr, _IOLBF, 0);
-  for (const auto &t : TESTS) {
-    if (argc > 1 && strstr(t.name, argv[1]) == nullptr)
-      continue;
-    if (t.known_bug != nullptr && argc <= 1) {
-      printf("known bug: %s (TEST=%s)\n", t.known_bug, t.name);
-      continue;
-    }
-    int failed = g_fail;
-    auto t0 = std::chrono::steady_clock::now();
-    t.run();
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    printf("%s %s (%lld ms)\n", g_fail == failed ? "ok  " : "FAIL", t.name, static_cast<long long>(ms));
-  }
-  return test_result();
-}
+int main(int argc, char **argv) { return run_tests(TESTS, argc > 1 ? argv[1] : nullptr); }

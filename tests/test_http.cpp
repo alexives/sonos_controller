@@ -80,8 +80,6 @@ void test_broken_replies() {
   CHECK(get({"nonsense\r\n\r\n"}).error == "bad status line: nonsense");
   Result r = get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n"});
   CHECK(!r.ok && !r.threw);
-  r = get({"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\nabc"});
-  KNOWN_BUG(!r.threw, "a huge Content-Length in a reply stops the program");
 }
 
 void test_no_connection() {
@@ -150,22 +148,35 @@ void test_server() {
   CHECK(s.handled == 0 && server.failed() == 1);
   s = send_to(server, "junk\r\n\r\n");
   CHECK(s.handled == 1 && s.request.method.empty());
-  s = send_to(server, "NOTIFY / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\nabc");
-  KNOWN_BUG(!s.threw, "a huge Content-Length sent to the event port stops the program");
   HttpServer other;
   CHECK(!other.start(server.port()));  // taken
   server.stop();
   CHECK(!server.running() && server.port() == 0);
 }
 
+// A length that no memory can hold: an error, not an exception (which
+// restarts the chip).
+void test_huge_length() {
+  Result r = get({"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\nabc"});
+  CHECK(!r.threw && !r.ok && !r.error.empty());
+  HttpServer server;
+  CHECK(server.start(0));
+  Sent s = send_to(server, "NOTIFY / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\nabc");
+  CHECK(!s.threw && s.handled == 0 && server.failed() == 1);
+}
+
+const Test TESTS[] = {
+    {"replies", test_replies},
+    {"broken_replies", test_broken_replies},
+    {"no_connection", test_no_connection},
+    {"urls", test_urls},
+    {"server", test_server},
+    {"huge_length", test_huge_length, "a huge Content-Length throws an exception"},
+};
+
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
-  test_replies();
-  test_broken_replies();
-  test_no_connection();
-  test_urls();
-  test_server();
-  return test_result();
+  return run_tests(TESTS, argc > 1 ? argv[1] : nullptr);
 }

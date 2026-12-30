@@ -1,8 +1,10 @@
-// The test macros. Each test program ends main() with `return test_result();`.
+// CHECK, and the runner for a list of named tests.
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 
 inline std::atomic<int> g_pass{0}, g_fail{0};
 
@@ -21,14 +23,31 @@ inline int test_result() {
   return g_fail == 0 ? 0 : 1;
 }
 
-// A fault that a test found and that is not fixed yet: it is printed, and
-// does not fail the run. Once the fix is in, this fails: use CHECK then.
-#define KNOWN_BUG(cond, what)                                                 \
-  do {                                                                        \
-    if (cond) {                                                               \
-      g_fail++;                                                               \
-      fprintf(stderr, "FIXED %s:%d: %s: use CHECK\n", __FILE__, __LINE__, what); \
-    } else {                                                                  \
-      printf("known bug: %s\n", what);                                        \
-    }                                                                         \
-  } while (0)
+struct Test {
+  const char *name;
+  void (*run)();
+  // Not empty: the test fails because of a fault that is not fixed yet. It
+  // is listed and skipped, unless it is asked for by name. The fix for the
+  // fault takes this text away.
+  const char *quarantine = "";
+};
+
+// Runs every test, or those with `only` in the name.
+template<size_t N> int run_tests(const Test (&tests)[N], const char *only) {
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  for (const Test &t : tests) {
+    if (only != nullptr && strstr(t.name, only) == nullptr)
+      continue;
+    if (only == nullptr && t.quarantine[0] != 0) {
+      printf("QUARANTINED %s: %s\n", t.name, t.quarantine);
+      continue;
+    }
+    const int failed = g_fail;
+    const auto t0 = std::chrono::steady_clock::now();
+    t.run();
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    printf("%s %s (%lld ms)\n", g_fail == failed ? "ok  " : "FAIL", t.name, static_cast<long long>(ms));
+  }
+  return test_result();
+}
