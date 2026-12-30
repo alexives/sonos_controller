@@ -280,6 +280,12 @@ void Network::reboot(const std::string &uuid) {
   this->subs_.erase(
       std::remove_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.uuid == uuid; }),
       this->subs_.end());
+  this->speakers_.at(uuid).boot_seq++;
+}
+
+void Network::send_topology(const std::string &household) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->notify_topology_(household);
 }
 
 // ---- State ----
@@ -331,7 +337,7 @@ std::string Network::topology_(const std::string &household) {
     return std::string("<") + tag + " UUID=\"" + s.uuid + "\" Location=\"http://" + s.ip +
            ":1400/xml/device_description.xml\" ZoneName=\"" + esc(s.name) +
            "\" Icon=\"\" Configuration=\"1\" SoftwareVersion=\"85.0-64200\" SWGen=\"2\"" + more +
-           " BootSeq=\"33\" WirelessMode=\"1\" IdleState=\"1\"" +
+           " BootSeq=\"" + std::to_string(s.boot_seq) + "\" WirelessMode=\"1\" IdleState=\"1\"" +
            (inner.empty() ? "/>" : ">" + inner + "</" + tag + ">");
   };
   std::string out = "<ZoneGroupState><ZoneGroups>";
@@ -675,6 +681,7 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
       return rp;
     }
   } else {
+    s.calls.push_back("SUBSCRIBE");
     if (s.refuse_subscribe) {
       rp.status = 503;
       return rp;

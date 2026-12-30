@@ -358,6 +358,7 @@ void Controller::step() {
                 this->room_subscribed_.erase(r.uuid);
       });
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
+  this->run_recoveries_();
 
   now = now_ms();
   if (this->gena_.failed_events() != this->failed_events_) {
@@ -490,15 +491,21 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
   }
   auto old = this->topology_.find(household);
   bool same = old != this->topology_.end() && room_names(old->second) == room_names(topo);
-  std::set<std::string> known;
+  std::map<std::string, std::string> known;  // uuid -> BootSeq
   if (old != this->topology_.end())
     for (const auto &r : old->second.rooms)
-      known.insert(r.uuid);
+      known[r.uuid] = r.boot_seq;
   this->topology_[household] = topo;
   for (const auto &r : topo.rooms) {
     this->household_of_uuid_[r.uuid] = household;
     if (!this->last_seen_.count(r.uuid))
       this->last_seen_[r.uuid] = now_ms();
+    // A restart without a byebye: the room never went offline.
+    auto was = known.find(r.uuid);
+    if (was != known.end() && !was->second.empty() && !r.boot_seq.empty() && was->second != r.boot_seq) {
+      this->log_(LogLevel::INFO, "%s restarted", r.name.c_str());
+      this->recover_[r.uuid] = Recovery{};
+    }
   }
   if (!same) {
     std::lock_guard<std::mutex> g(this->lock_);
@@ -599,7 +606,7 @@ void Controller::read_room_(const std::string &uuid, const std::string &ip, bool
   }
 }
 
-void Controller::read_group_(const std::string &coord, const std::string &ip) {
+bool Controller::read_group_(const std::string &coord, const std::string &ip) {
   std::string err;
   TransportInfo ti;
   PositionInfo pi;
@@ -619,7 +626,7 @@ void Controller::read_group_(const std::string &coord, const std::string &ip) {
   bool ra_ok = get_running_alarm(ip, ra, nullptr);
   if (!ok) {
     this->log_(LogLevel::WARN, "Group %s (%s): %s", coord.c_str(), ip.c_str(), err.c_str());
-    return;
+    return false;
   }
   this->seen_(ip);
   {
@@ -649,6 +656,7 @@ void Controller::read_group_(const std::string &coord, const std::string &ip) {
     }
     this->set_alarm_running_(coord, ip, ra.running, snooze);
   }
+  return true;
 }
 
 void Controller::derive_group_(GroupState &g, const GroupRaw &raw) {
@@ -771,9 +779,9 @@ void Controller::set_alarm_running_(const std::string &coord, const std::string 
              info.id.c_str());
 }
 
-void Controller::sync_subscriptions_() {
+bool Controller::sync_subscriptions_(const std::string &only_ip) {
   if (this->gena_.port() == 0)
-    return;
+    return true;  // no events at all; state is polled
   std::vector<std::pair<std::string, Service>> want;
   for (const auto &hk : this->topology_) {
     for (const auto &g : hk.second.groups) {
@@ -799,12 +807,14 @@ void Controller::sync_subscriptions_() {
   int failed = 0;
   std::string first_err;
   for (const auto &w : want) {
-    if (this->gena_.is_subscribed(w.first, w.second))
+    if ((!only_ip.empty() && w.first != only_ip) || this->gena_.is_subscribed(w.first, w.second))
       continue;
     std::string err;
     if (!this->gena_.subscribe(w.first, w.second, &err)) {
       if (failed++ == 0)
         first_err = std::string(service_info(w.second).name) + " on " + w.first + ": " + err;
+      if (!only_ip.empty())
+        break;  // each one can wait 4 s for a speaker that does not answer
     }
   }
   if (failed > 0)
@@ -828,6 +838,49 @@ void Controller::sync_subscriptions_() {
     }
   }
   this->room_subscribed_ = rooms_sub;
+  return failed == 0;
+}
+
+void Controller::run_recoveries_() {
+  static const int64_t RETRY_MS[] = {2000, 4000, 8000, 16000, 30000};
+  static const size_t RETRIES = sizeof(RETRY_MS) / sizeof(RETRY_MS[0]);
+  std::vector<std::string> due;
+  for (const auto &kv : this->recover_)
+    if (now_ms() >= kv.second.due)
+      due.push_back(kv.first);
+  for (const auto &uuid : due) {
+    size_t attempt = this->recover_[uuid].attempt;
+    this->recover_.erase(uuid);
+    std::string ip = this->ip_of_(uuid);
+    std::string label;
+    bool online = false, coordinator = false;
+    {
+      std::lock_guard<std::mutex> g(this->lock_);
+      const RoomState *r = this->state_.room(uuid);
+      if (r != nullptr) {
+        label = r->label;
+        online = r->online;
+        coordinator = r->is_coordinator;
+      }
+    }
+    if (ip.empty() || !online)
+      continue;  // its return starts a new recovery
+    if (attempt == 0)
+      this->gena_.forget(ip);
+    // Subscribe first, so that no change falls between the read and the events.
+    bool ok = this->sync_subscriptions_(ip);
+    if (ok) {
+      this->read_room_(uuid, ip, false);
+      ok = !coordinator || this->read_group_(uuid, ip);
+    }
+    if (ok) {
+      this->log_(LogLevel::INFO, "%s: subscribed and read again", label.c_str());
+    } else if (attempt < RETRIES) {
+      this->recover_[uuid] = Recovery{attempt + 1, now_ms() + RETRY_MS[attempt]};
+    } else {
+      this->log_(LogLevel::WARN, "%s does not answer after its return; next try with the 60 s check", label.c_str());
+    }
+  }
 }
 
 void Controller::handle_event_(const GenaEvent &ev) {
@@ -1044,6 +1097,7 @@ void Controller::seen_(const std::string &ip) {
       if (r.uuid == u && !r.online) {
         r.online = true;
         this->log_(LogLevel::INFO, "%s is online again", r.label.c_str());
+        this->recover_[u] = Recovery{};  // it may have restarted
         this->note_(Change::TOPOLOGY, "");
       }
     }

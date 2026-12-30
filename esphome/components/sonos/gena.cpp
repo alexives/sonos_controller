@@ -1,6 +1,7 @@
 #include "gena.h"
 
 #include <cstdlib>
+#include <iterator>
 
 #include "clock.h"
 #include "xml.h"
@@ -114,6 +115,11 @@ void GenaClient::unsubscribe_all() {
     Sub s = this->subs_.back();
     this->unsubscribe(s.ip, s.service);
   }
+}
+
+void GenaClient::forget(const std::string &ip) {
+  for (auto it = this->subs_.begin(); it != this->subs_.end();)
+    it = it->ip == ip ? this->subs_.erase(it) : std::next(it);
 }
 
 bool GenaClient::is_subscribed(const std::string &ip, Service service) const {
