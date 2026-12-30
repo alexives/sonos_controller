@@ -1,0 +1,957 @@
+#include "fake_sonos.h"
+
+#include <arpa/inet.h>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+
+namespace fake {
+
+namespace {
+
+const std::pair<const char *, const char *> EVENT_PATHS[] = {
+    {"/MediaRenderer/AVTransport/Event", "AVTransport"},
+    {"/MediaRenderer/RenderingControl/Event", "RenderingControl"},
+    {"/MediaRenderer/GroupRenderingControl/Event", "GroupRenderingControl"},
+    {"/MediaServer/ContentDirectory/Event", "ContentDirectory"},
+    {"/AlarmClock/Event", "AlarmClock"},
+    {"/DeviceProperties/Event", "DeviceProperties"},
+    {"/ZoneGroupTopology/Event", "ZoneGroupTopology"},
+};
+
+std::string replace_all(std::string s, const std::string &from, const std::string &to) {
+  for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size())
+    s.replace(p, from.size(), to);
+  return s;
+}
+
+std::string esc(std::string s) {
+  s = replace_all(s, "&", "&amp;");
+  s = replace_all(s, "<", "&lt;");
+  s = replace_all(s, ">", "&gt;");
+  return replace_all(s, "\"", "&quot;");
+}
+
+std::string unesc(std::string s) {
+  s = replace_all(s, "&lt;", "<");
+  s = replace_all(s, "&gt;", ">");
+  s = replace_all(s, "&quot;", "\"");
+  s = replace_all(s, "&apos;", "'");
+  return replace_all(s, "&amp;", "&");
+}
+
+std::string arg(const std::string &body, const std::string &name) {
+  size_t a = body.find("<" + name + ">");
+  size_t b = body.find("</" + name + ">");
+  if (a == std::string::npos || b == std::string::npos)
+    return "";
+  a += name.size() + 2;
+  return unesc(body.substr(a, b - a));
+}
+
+std::string lower(std::string s) {
+  for (auto &c : s)
+    c = static_cast<char>(tolower(c));
+  return s;
+}
+
+std::string didl(const std::string &inner) {
+  return "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
+         "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" "
+         "xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\" "
+         "xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\">" +
+         inner + "</DIDL-Lite>";
+}
+
+bool starts(const std::string &s, const char *prefix) { return s.rfind(prefix, 0) == 0; }
+
+void set_timeout(int fd, int ms) {
+  timeval tv{};
+  tv.tv_sec = ms / 1000;
+  tv.tv_usec = (ms % 1000) * 1000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+}  // namespace
+
+// ---- Sockets ----
+
+int listen_local(uint16_t &port) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t len = sizeof(a);
+  if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 || ::listen(fd, 16) != 0 ||
+      ::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len) != 0)
+    return -1;
+  port = ntohs(a.sin_port);
+  return fd;
+}
+
+int connect_local(uint16_t port) {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons(port);
+  if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+bool send_text(int fd, const std::string &data) {
+  for (size_t n = 0; n < data.size();) {
+    ssize_t r = ::send(fd, data.data() + n, data.size() - n, 0);
+    if (r <= 0)
+      return false;
+    n += static_cast<size_t>(r);
+  }
+  return true;
+}
+
+std::string read_all(int fd, int timeout_ms) {
+  set_timeout(fd, timeout_ms);
+  std::string out;
+  char buf[2048];
+  ssize_t n;
+  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0)
+    out.append(buf, static_cast<size_t>(n));
+  return out;
+}
+
+int Speaker::count(const std::string &action) const {
+  return static_cast<int>(std::count(this->calls.begin(), this->calls.end(), action));
+}
+
+// ---- Setup ----
+
+Network::Network() { signal(SIGPIPE, SIG_IGN); }
+
+Network::~Network() {
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    this->stop_ = true;
+  }
+  this->wake_.notify_all();
+  for (auto &s : this->servers_)
+    if (s.second.thread.joinable())
+      s.second.thread.join();
+  if (this->sender_.joinable())
+    this->sender_.join();
+  for (auto &s : this->servers_)
+    ::close(s.second.fd);
+}
+
+Speaker &Network::add(const std::string &uuid, const std::string &ip, const std::string &name,
+                      const std::string &household) {
+  Speaker &s = this->speakers_[uuid];
+  s.uuid = s.coordinator = uuid;
+  s.ip = ip;
+  s.name = name;
+  s.household = household;
+  this->houses_[household];
+  return s;
+}
+
+void Network::start() {
+  for (auto &kv : this->speakers_) {
+    Server &srv = this->servers_[kv.first];
+    srv.fd = listen_local(srv.port);
+    if (srv.fd < 0)
+      abort();
+    srv.thread = std::thread([this, uuid = kv.first, fd = srv.fd] { this->serve_(uuid, fd); });
+  }
+  this->sender_ = std::thread([this] { this->send_loop_(); });
+}
+
+void Network::with(const std::string &uuid, const std::function<void(Speaker &)> &fn) {
+  {
+    std::lock_guard<std::mutex> g(this->lock_);
+    fn(this->speakers_.at(uuid));
+  }
+  this->wake_.notify_all();
+}
+
+Speaker Network::get(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->speakers_.at(uuid);
+}
+
+uint16_t Network::port_of(const std::string &ip) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (const auto &s : this->speakers_)
+    if (s.second.ip == ip)
+      return s.second.dead ? 0 : this->servers_.at(s.first).port;
+  return 0;
+}
+
+std::vector<std::pair<std::string, std::string>> Network::alive() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  std::vector<std::pair<std::string, std::string>> out;
+  for (const auto &s : this->speakers_)
+    if (!s.second.dead)
+      out.emplace_back(s.first, s.second.ip);
+  return out;
+}
+
+size_t Network::subscriptions() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->subs_.size();
+}
+
+bool Network::idle() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->out_.empty() && !this->sending_;
+}
+
+// ---- Changes that a person or another app makes ----
+
+void Network::set_favorites(const std::string &household, std::vector<Favorite> favs) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->houses_[household].favorites = std::move(favs);
+  this->houses_[household].favorites_version++;
+  this->notify_house_(household, "ContentDirectory");
+}
+
+void Network::change_favorites_in_read(const std::string &household, std::vector<Favorite> favs) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->houses_[household].next_favorites = std::move(favs);
+  this->houses_[household].change_in_read = true;
+}
+
+void Network::set_alarms(const std::string &household, std::vector<Alarm> alarms) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->houses_[household].alarms = std::move(alarms);
+  this->houses_[household].alarms_version++;
+  this->notify_house_(household, "AlarmClock");
+}
+
+void Network::start_alarm(const std::string &coordinator, const std::string &id) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(coordinator);
+  s.alarm = true;
+  s.alarm_id = id;
+  s.state = "PLAYING";
+  this->notify_change_(s, "AVTransport", "<r:AlarmRunning val=\"1\"/>");
+}
+
+void Network::end_alarm(const std::string &coordinator) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(coordinator);
+  s.alarm = s.snooze = false;
+  s.state = "STOPPED";
+  this->notify_change_(s, "AVTransport", "<r:AlarmRunning val=\"0\"/><r:SnoozeRunning val=\"0\"/>");
+}
+
+void Network::play_track(const std::string &coordinator, size_t index) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(coordinator);
+  s.track = index;
+  s.state = "PLAYING";
+  this->notify_transport_(s);
+}
+
+void Network::rename(const std::string &uuid, const std::string &name) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->speakers_.at(uuid).name = name;
+  this->notify_topology_(this->speakers_.at(uuid).household);
+}
+
+void Network::leave(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->leave_(this->speakers_.at(uuid));
+}
+
+void Network::reboot(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->subs_.erase(
+      std::remove_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.uuid == uuid; }),
+      this->subs_.end());
+}
+
+// ---- State ----
+
+std::vector<Speaker *> Network::members_(const std::string &coordinator) {
+  std::vector<Speaker *> out;
+  for (auto &s : this->speakers_)
+    if (!s.second.hidden() && s.second.coordinator == coordinator)
+      out.push_back(&s.second);
+  return out;
+}
+
+int Network::group_volume_(const std::string &coordinator) {
+  int sum = 0, n = 0;
+  for (const Speaker *m : this->members_(coordinator)) {
+    sum += m->volume;
+    n++;
+  }
+  return n ? sum / n : 0;
+}
+
+void Network::leave_(Speaker &s) {
+  auto members = this->members_(s.coordinator);
+  if (s.coordinator == s.uuid && members.size() > 1) {
+    // The music stays with the others: one of them takes over.
+    Speaker *heir = members[0] == &s ? members[1] : members[0];
+    heir->state = s.state;
+    heir->uri = replace_all(s.uri, s.uuid, heir->uuid);
+    heir->meta = s.meta;
+    heir->queue = s.queue;
+    heir->track = s.track;
+    heir->enqueued_uri = s.enqueued_uri;
+    heir->enqueued_meta = s.enqueued_meta;
+    for (Speaker *m : members)
+      if (m != &s)
+        m->coordinator = heir->uuid;
+    this->notify_transport_(*heir);
+  }
+  s.coordinator = s.uuid;
+  s.state = "STOPPED";
+  s.uri = "x-rincon-queue:" + s.uuid + "#0";
+  s.queue.clear();
+  this->notify_topology_(s.household);
+  this->notify_transport_(s);
+}
+
+std::string Network::topology_(const std::string &household) {
+  auto member = [](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
+    return std::string("<") + tag + " UUID=\"" + s.uuid + "\" Location=\"http://" + s.ip +
+           ":1400/xml/device_description.xml\" ZoneName=\"" + esc(s.name) +
+           "\" Icon=\"\" Configuration=\"1\" SoftwareVersion=\"85.0-64200\" SWGen=\"2\"" + more +
+           " BootSeq=\"33\" WirelessMode=\"1\" IdleState=\"1\"" +
+           (inner.empty() ? "/>" : ">" + inner + "</" + tag + ">");
+  };
+  std::string out = "<ZoneGroupState><ZoneGroups>";
+  for (const auto &kv : this->speakers_) {
+    const Speaker &c = kv.second;
+    if (c.household != household || c.hidden() || c.coordinator != c.uuid)
+      continue;
+    out += "<ZoneGroup Coordinator=\"" + c.uuid + "\" ID=\"" + c.uuid + ":1\">";
+    for (const Speaker *m : this->members_(c.uuid)) {
+      std::string inner, more, pairs;
+      for (const auto &o : this->speakers_) {
+        if (o.second.satellite_of == m->uuid)
+          inner += member(o.second, "Satellite", " Invisible=\"1\"", "");
+        if (o.second.pair_of == m->uuid)
+          pairs = m->uuid + ":LF,LF;" + o.first + ":RF,RF";
+      }
+      if (!pairs.empty())
+        more = " ChannelMapSet=\"" + pairs + "\"";
+      out += member(*m, "ZoneGroupMember", more, inner);
+      for (const auto &o : this->speakers_)
+        if (o.second.pair_of == m->uuid)
+          out += member(o.second, "ZoneGroupMember", " Invisible=\"1\"" + more, "");
+    }
+    out += "</ZoneGroup>";
+  }
+  return out + "</ZoneGroups><VanishedDevices></VanishedDevices></ZoneGroupState>";
+}
+
+std::string Network::track_meta_(const Speaker &s) {
+  if (s.track < s.queue.size() && starts(s.uri, "x-rincon-queue:")) {
+    const Track &t = s.queue[s.track];
+    return didl("<item id=\"-1\" parentID=\"-1\" restricted=\"true\"><res protocolInfo=\"http:*:audio/mp4:*\">" +
+                esc(t.uri) + "</res><r:streamContent></r:streamContent><upnp:albumArtURI>/getaa?s=1&amp;u=" +
+                esc(t.uri) + "</upnp:albumArtURI><dc:title>" + esc(t.title) +
+                "</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><dc:creator>" + esc(t.artist) +
+                "</dc:creator><upnp:album>" + esc(t.album) + "</upnp:album></item>");
+  }
+  if (!s.uri.empty() && !starts(s.uri, "x-rincon"))
+    return didl("<item id=\"-1\" parentID=\"-1\" restricted=\"true\"><res protocolInfo=\"sonos.com-http:*:*:*\">" +
+                esc(s.uri) + "</res><r:streamContent></r:streamContent><dc:title>stream.mp3</dc:title>"
+                "<upnp:class>object.item</upnp:class></item>");
+  return "";
+}
+
+std::string Network::actions_(const Speaker &s) {
+  if (!starts(s.uri, "x-rincon-queue:"))
+    return "Set, Stop, Play";
+  std::string a = "Set, Stop, Pause, Play, X_DLNA_SeekTime";
+  if (s.track + 1 < s.queue.size())
+    a += ", Next";
+  if (s.track > 0)
+    a += ", Previous";
+  return a + ", X_DLNA_SeekTrackNr";
+}
+
+// ---- Events ----
+
+std::string Network::transport_values_(const Speaker &s) {
+  auto v = [](const char *name, const std::string &val) {
+    return std::string("<") + name + " val=\"" + esc(val) + "\"/>";
+  };
+  return v("TransportState", s.state) + v("CurrentPlayMode", s.play_mode) +
+         v("CurrentCrossfadeMode", s.crossfade ? "1" : "0") + v("AVTransportURI", s.uri) +
+         v("AVTransportURIMetaData", s.meta) + v("CurrentTrackMetaData", this->track_meta_(s)) +
+         v("r:EnqueuedTransportURI", s.enqueued_uri) + v("r:EnqueuedTransportURIMetaData", s.enqueued_meta) +
+         v("CurrentTransportActions", this->actions_(s)) +
+         v("r:CurrentValidPlayModes",
+           starts(s.uri, "x-rincon-queue:") ? "SHUFFLE,REPEAT,REPEATONE,CROSSFADE" : "");
+}
+
+std::string Network::volume_values_(const Speaker &s) {
+  return "<Volume channel=\"Master\" val=\"" + std::to_string(s.volume) +
+         "\"/><Volume channel=\"LF\" val=\"100\"/><Volume channel=\"RF\" val=\"100\"/><Mute channel=\"Master\" val=\"" +
+         (s.mute ? "1" : "0") + "\"/><OutputFixed val=\"" + (s.fixed ? "1" : "0") + "\"/>";
+}
+
+Network::Vars Network::house_vars_(const Speaker &s, const std::string &service) {
+  const House &h = this->houses_.at(s.household);
+  if (service == "ZoneGroupTopology")
+    return {{"ZoneGroupState", this->topology_(s.household)}};
+  if (service == "AlarmClock")
+    return {{"AlarmListVersion", s.household + ":" + std::to_string(h.alarms_version)}};
+  if (service == "ContentDirectory")
+    return {{"FavoritesUpdateID", s.uuid + "," + std::to_string(h.favorites_version)}};
+  return {};
+}
+
+void Network::notify_(const Speaker &s, const std::string &service, const Vars &vars) {
+  if (s.mute_events)
+    return;
+  std::string body = "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">";
+  for (const auto &v : vars)
+    body += "<e:property><" + v.first + ">" + esc(v.second) + "</" + v.first + "></e:property>";
+  body += "</e:propertyset>";
+  for (const auto &sub : this->subs_)
+    if (sub.uuid == s.uuid && sub.service == service && (this->only_sid_.empty() || this->only_sid_ == sub.sid))
+      this->out_.push_back({sub.sid, body});
+  this->wake_.notify_all();
+}
+
+void Network::notify_change_(const Speaker &s, const std::string &service, const std::string &values) {
+  const char *ns = service == "AVTransport" ? "AVT" : "RCS";
+  this->notify_(s, service,
+                {{"LastChange", std::string("<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/") + ns +
+                                    "/\" xmlns:r=\"urn:schemas-rinconnetworks-com:metadata-1-0/\"><InstanceID "
+                                    "val=\"0\">" + values + "</InstanceID></Event>"}});
+}
+
+void Network::notify_transport_(const Speaker &s) {
+  this->notify_change_(s, "AVTransport", this->transport_values_(s));
+}
+
+void Network::notify_volume_(const Speaker &s) {
+  this->notify_change_(s, "RenderingControl", this->volume_values_(s));
+}
+
+void Network::notify_group_volume_(const std::string &coordinator) {
+  bool mute = true;
+  for (const Speaker *m : this->members_(coordinator))
+    mute &= m->mute;
+  this->notify_(this->speakers_.at(coordinator), "GroupRenderingControl",
+                {{"GroupVolume", std::to_string(this->group_volume_(coordinator))},
+                 {"GroupMute", mute ? "1" : "0"},
+                 {"GroupVolumeChangeable", "1"}});
+}
+
+void Network::notify_house_(const std::string &household, const std::string &service) {
+  for (const auto &s : this->speakers_)
+    if (s.second.household == household)
+      this->notify_(s.second, service, this->house_vars_(s.second, service));
+}
+
+void Network::notify_topology_(const std::string &household) { this->notify_house_(household, "ZoneGroupTopology"); }
+
+void Network::initial_event_(Speaker &s, const std::string &service, const std::string &sid) {
+  this->only_sid_ = sid;
+  if (service == "AVTransport") {
+    this->notify_change_(s, service, this->transport_values_(s) + "<r:AlarmRunning val=\"" + (s.alarm ? "1" : "0") +
+                                         "\"/><r:SnoozeRunning val=\"" + (s.snooze ? "1" : "0") + "\"/>");
+  } else if (service == "RenderingControl") {
+    this->notify_volume_(s);
+  } else if (service == "GroupRenderingControl") {
+    this->notify_group_volume_(s.coordinator);
+  } else {
+    this->notify_(s, service, this->house_vars_(s, service));
+  }
+  this->only_sid_.clear();
+}
+
+// One thread sends every event, so that a speaker's own replies never wait
+// for the controller to read an event.
+void Network::send_loop_() {
+  std::unique_lock<std::mutex> g(this->lock_);
+  while (true) {
+    this->sending_ = false;
+    this->wake_.wait(g, [this] { return this->stop_ || !this->out_.empty(); });
+    if (this->stop_)
+      return;
+    Notify n = std::move(this->out_.front());
+    this->out_.pop_front();
+    auto sub = std::find_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.sid == n.sid; });
+    if (sub == this->subs_.end())
+      continue;
+    this->sending_ = true;
+    std::string msg = "NOTIFY " + sub->path + " HTTP/1.1\r\nHOST: " + sub->host + ":" + std::to_string(sub->port) +
+                      "\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: " + sub->sid +
+                      "\r\nSEQ: " + std::to_string(sub->seq++) + "\r\nCONTENT-LENGTH: " +
+                      std::to_string(n.body.size()) + "\r\nConnection: close\r\n\r\n" + n.body;
+    uint16_t port = sub->port;
+    g.unlock();
+    std::string reply;
+    int fd = connect_local(port);
+    if (fd >= 0) {
+      if (send_text(fd, msg))
+        reply = read_all(fd, 2000);
+      ::close(fd);
+    }
+    g.lock();
+    if (reply.find(" 412 ") != std::string::npos)
+      this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(),
+                                       [&](const Sub &s) { return s.sid == n.sid; }),
+                        this->subs_.end());
+  }
+}
+
+// ---- Requests ----
+
+void Network::serve_(const std::string &uuid, int listen_fd) {
+  while (true) {
+    {
+      std::lock_guard<std::mutex> g(this->lock_);
+      if (this->stop_)
+        return;
+    }
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(listen_fd, &r);
+    timeval tv{};
+    tv.tv_usec = 20000;
+    if (select(listen_fd + 1, &r, nullptr, nullptr, &tv) <= 0)
+      continue;
+    int fd = ::accept(listen_fd, nullptr, nullptr);
+    if (fd < 0)
+      continue;
+    this->handle_client_(uuid, fd);
+    ::close(fd);
+  }
+}
+
+void Network::handle_client_(const std::string &uuid, int fd) {
+  set_timeout(fd, 3000);
+  std::string buf;
+  char chunk[4096];
+  size_t head = std::string::npos, want = 0;
+  Request rq;
+  while (true) {
+    if (head == std::string::npos && (head = buf.find("\r\n\r\n")) != std::string::npos) {
+      size_t eol = buf.find("\r\n");
+      std::string first = buf.substr(0, eol);
+      size_t a = first.find(' '), b = first.rfind(' ');
+      rq.method = first.substr(0, a);
+      rq.path = first.substr(a + 1, b - a - 1);
+      for (size_t p = eol + 2; p < head;) {
+        size_t e = buf.find("\r\n", p), c = buf.find(": ", p);
+        rq.headers[lower(buf.substr(p, c - p))] = buf.substr(c + 2, e - c - 2);
+        p = e + 2;
+      }
+      want = static_cast<size_t>(atoi(rq.headers["content-length"].c_str()));
+    }
+    if (head != std::string::npos && buf.size() >= head + 4 + want)
+      break;
+    ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+    if (n <= 0)
+      return;
+    buf.append(chunk, static_cast<size_t>(n));
+  }
+  rq.body = buf.substr(head + 4, want);
+
+  Reply rp;
+  {
+    std::unique_lock<std::mutex> g(this->lock_);
+    Speaker &s = this->speakers_.at(uuid);
+    rp = this->handle_(s, rq);
+    if (rp.fault == Fault::HANG) {
+      this->wake_.wait(g, [&] { return this->stop_ || s.fault != Fault::HANG; });
+      return;
+    }
+  }
+  std::string msg = "HTTP/1.1 " + std::to_string(rp.status) + (rp.status == 200 ? " OK" : " Error") +
+                    "\r\nCONTENT-LENGTH: " + std::to_string(rp.body.size()) +
+                    "\r\nCONTENT-TYPE: text/xml; charset=\"utf-8\"\r\nServer: Linux UPnP/1.0 Sonos/85.0-64200 "
+                    "(ZPS14)\r\n";
+  for (const auto &h : rp.headers)
+    msg += h.first + ": " + h.second + "\r\n";
+  msg += "Connection: close\r\n\r\n";
+  msg += rp.fault == Fault::CUT ? rp.body.substr(0, rp.body.size() / 2) : rp.body;
+  send_text(fd, msg);
+}
+
+Network::Reply Network::handle_(Speaker &s, const Request &rq) {
+  Reply rp;
+  if (rq.method == "GET") {
+    if (rq.path == "/xml/device_description.xml") {
+      rp.body = "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><modelNumber>S14"
+                "</modelNumber><modelName>Sonos Beam</modelName><softwareVersion>85.0-64200</softwareVersion>"
+                "<swGen>2</swGen><UDN>uuid:" + s.uuid + "</UDN><displayVersion>27.5</displayVersion><roomName>" +
+                esc(s.name) + "</roomName></device></root>";
+    } else if (rq.path == "/xml/AVTransport1.xml") {
+      rp.body = "<?xml version=\"1.0\"?><scpd><actionList><action><name>Play</name></action><action><name>Pause"
+                "</name></action></actionList></scpd>";
+    } else {
+      rp.status = 404;
+    }
+    return rp;
+  }
+  if (rq.method == "SUBSCRIBE" || rq.method == "UNSUBSCRIBE") {
+    for (const auto &p : EVENT_PATHS)
+      if (rq.path == p.first)
+        return this->subscribe_(s, p.second, rq);
+    rp.status = 404;
+    return rp;
+  }
+  // SOAPACTION: "urn:schemas-upnp-org:service:AVTransport:1#Play"
+  auto h = rq.headers.find("soapaction");
+  std::string sa = h == rq.headers.end() ? "" : h->second;
+  size_t svc = sa.find(":service:"), hash = sa.find('#');
+  if (rq.method != "POST" || svc == std::string::npos || hash == std::string::npos) {
+    rp.status = 400;
+    return rp;
+  }
+  std::string service = sa.substr(svc + 9, hash - svc - 11);
+  std::string action = sa.substr(hash + 1, sa.size() - hash - 2);
+  s.calls.push_back(action);
+  bool faulty = s.fault != Fault::NONE && (s.fault_action.empty() || s.fault_action == action);
+  if (faulty && s.fault == Fault::HANG) {
+    rp.fault = Fault::HANG;
+    return rp;
+  }
+  if (faulty && s.fault == Fault::UPNP) {
+    rp.status = 501;
+  } else {
+    rp = this->soap_(s, service, action, rq.body);
+    if (faulty)
+      rp.fault = s.fault;
+  }
+  const std::string open = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                           "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body>";
+  if (rp.status == 200) {
+    rp.body = open + "<u:" + action + "Response xmlns:u=\"urn:schemas-upnp-org:service:" + service + ":1\">" +
+              rp.body + "</u:" + action + "Response></s:Body></s:Envelope>";
+  } else {  // soap_() gives the UPnP error as the status
+    rp.body = open + "<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError "
+              "xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>" + std::to_string(rp.status) +
+              "</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>";
+    rp.status = 500;
+  }
+  return rp;
+}
+
+Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const Request &rq) {
+  Reply rp;
+  auto header = [&](const char *n) {
+    auto it = rq.headers.find(n);
+    return it == rq.headers.end() ? std::string() : it->second;
+  };
+  std::string sid = header("sid");
+  auto sub = std::find_if(this->subs_.begin(), this->subs_.end(),
+                          [&](const Sub &x) { return x.sid == sid && x.uuid == s.uuid; });
+  if (rq.method == "UNSUBSCRIBE") {
+    if (sub == this->subs_.end())
+      rp.status = 412;
+    else
+      this->subs_.erase(sub);
+    return rp;
+  }
+  if (!sid.empty()) {  // a renewal
+    if (sub == this->subs_.end() || s.refuse_renew) {
+      if (sub != this->subs_.end())
+        this->subs_.erase(sub);
+      rp.status = 412;
+      return rp;
+    }
+  } else {
+    if (s.refuse_subscribe) {
+      rp.status = 503;
+      return rp;
+    }
+    // CALLBACK: <http://127.0.0.1:50000/notify/1>
+    std::string cb = header("callback");
+    size_t colon = cb.rfind(':'), slash = cb.find('/', 9);
+    if (!starts(cb, "<http://") || header("nt") != "upnp:event" || slash == std::string::npos) {
+      rp.status = 412;
+      return rp;
+    }
+    sid = "uuid:" + s.uuid + "_sub" + std::to_string(this->next_sid_++);
+    this->subs_.push_back({sid, s.uuid, service, cb.substr(8, colon - 8), cb.substr(slash, cb.size() - slash - 1),
+                           static_cast<uint16_t>(atoi(cb.c_str() + colon + 1)), 0});
+    this->initial_event_(s, service, sid);
+  }
+  rp.headers = {{"SID", sid}, {"TIMEOUT", header("timeout")}};
+  return rp;
+}
+
+Network::Reply Network::soap_(Speaker &s, const std::string &service, const std::string &action,
+                              const std::string &body) {
+  Reply rp;
+  auto a = [&](const char *name) { return arg(body, name); };
+  auto ok = [&](const Vars &out) {
+    for (const auto &v : out)
+      rp.body += "<" + v.first + ">" + esc(v.second) + "</" + v.first + ">";
+    return rp;
+  };
+  auto fault = [&](int code) {
+    rp.status = code;
+    return rp;
+  };
+  const House &house = this->houses_.at(s.household);
+  const std::string call = service + "." + action;
+
+  if (call == "DeviceProperties.GetHouseholdID")
+    return ok({{"CurrentHouseholdID", s.household}});
+  if (call == "ZoneGroupTopology.GetZoneGroupState")
+    return ok({{"ZoneGroupState", this->topology_(s.household)}});
+
+  if (service == "RenderingControl") {
+    if (action == "GetVolume")
+      return ok({{"CurrentVolume", std::to_string(s.volume)}});
+    if (action == "GetMute")
+      return ok({{"CurrentMute", s.mute ? "1" : "0"}});
+    if (action == "GetOutputFixed")
+      return ok({{"CurrentFixed", s.fixed ? "1" : "0"}});
+    if (action == "GetEQ")
+      return ok({{"CurrentValue", std::to_string(s.eq[a("EQType")])}});
+    if (action == "SetEQ") {
+      s.eq[a("EQType")] = atoi(a("DesiredValue").c_str());
+      return ok({});
+    }
+    if (action == "SetVolume" || action == "SetMute") {
+      if (action == "SetVolume")
+        s.volume = atoi(a("DesiredVolume").c_str());
+      else
+        s.mute = a("DesiredMute") == "1";
+      this->notify_volume_(s);
+      this->notify_group_volume_(s.coordinator);
+      return ok({});
+    }
+  }
+
+  if (service == "GroupRenderingControl") {
+    if (s.coordinator != s.uuid)
+      return fault(701);
+    auto members = this->members_(s.uuid);
+    if (action == "GetGroupVolume")
+      return ok({{"CurrentVolume", std::to_string(this->group_volume_(s.uuid))}});
+    if (action == "GetGroupMute") {
+      bool all = true;
+      for (const Speaker *m : members)
+        all &= m->mute;
+      return ok({{"CurrentMute", all ? "1" : "0"}});
+    }
+    if (action == "SnapshotGroupVolume") {
+      for (const Speaker *m : members)
+        this->volume_snapshot_[m->uuid] = m->volume;
+      return ok({});
+    }
+    if (action == "SetGroupVolume" || action == "SetGroupMute") {
+      int want = atoi(a("DesiredVolume").c_str()), sum = 0;
+      for (Speaker *m : members) {
+        if (!this->volume_snapshot_.count(m->uuid))
+          this->volume_snapshot_[m->uuid] = m->volume;
+        sum += this->volume_snapshot_[m->uuid];
+      }
+      for (Speaker *m : members) {
+        if (action == "SetGroupMute")
+          m->mute = a("DesiredMute") == "1";
+        else
+          m->volume = sum == 0 ? want
+                               : std::min(100, this->volume_snapshot_[m->uuid] * want * static_cast<int>(members.size()) / sum);
+        this->notify_volume_(*m);
+      }
+      this->notify_group_volume_(s.uuid);
+      return ok({});
+    }
+  }
+
+  if (call == "ContentDirectory.Browse") {
+    House &h = this->houses_.at(s.household);
+    size_t from = static_cast<size_t>(atoi(a("StartingIndex").c_str()));
+    size_t n = static_cast<size_t>(atoi(a("RequestedCount").c_str())), returned = 0;
+    if (a("ObjectID") != "FV:2")
+      return fault(701);
+    if (from > 0 && h.change_in_read) {
+      h.change_in_read = false;
+      h.favorites = h.next_favorites;
+      h.favorites_version++;
+    }
+    std::string items;
+    for (size_t i = from; i < h.favorites.size() && returned < n; i++, returned++) {
+      const Favorite &f = h.favorites[i];
+      items += "<item id=\"" + f.id + "\" parentID=\"FV:2\" restricted=\"false\"><dc:title>" + esc(f.title) +
+               "</dc:title><upnp:class>object.itemobject.item.sonos-favorite</upnp:class><r:ordinal>" +
+               std::to_string(i) + "</r:ordinal>" +
+               (f.uri.empty() ? "" : "<res protocolInfo=\"sonos.com-http:*:*:*\">" + esc(f.uri) + "</res>") +
+               "<upnp:albumArtURI>/getaa?f=" + f.id + "</upnp:albumArtURI><r:type>" + f.type +
+               "</r:type><r:description>" + esc(f.description) + "</r:description><r:resMD>" + esc(f.res_md) +
+               "</r:resMD></item>";
+    }
+    return ok({{"Result", didl(items)},
+               {"NumberReturned", std::to_string(returned)},
+               {"TotalMatches", std::to_string(h.favorites.size())},
+               {"UpdateID", std::to_string(h.favorites_version)}});
+  }
+
+  if (call == "AlarmClock.ListAlarms") {
+    std::string list = "<Alarms>";
+    for (const auto &al : house.alarms)
+      list += "<Alarm ID=\"" + al.id + "\" StartTime=\"" + al.start_time +
+              "\" Duration=\"01:00:00\" Recurrence=\"DAILY\" Enabled=\"1\" RoomUUID=\"" + al.room_uuid +
+              "\" ProgramURI=\"x-rincon-buzzer:0\" ProgramMetaData=\"\" PlayMode=\"SHUFFLE\" Volume=\"25\" "
+              "IncludeLinkedZones=\"0\"/>";
+    return ok({{"CurrentAlarmList", list + "</Alarms>"},
+               {"CurrentAlarmListVersion", s.household + ":" + std::to_string(house.alarms_version)}});
+  }
+  if (call == "AlarmClock.UpdateAlarm") {
+    House &h = this->houses_.at(s.household);
+    for (auto &al : h.alarms) {
+      if (al.id != a("ID"))
+        continue;
+      al.start_time = a("StartLocalTime");
+      h.alarms_version++;
+      this->notify_house_(s.household, "AlarmClock");
+      return ok({});
+    }
+    return fault(801);
+  }
+
+  if (service != "AVTransport")
+    return fault(401);
+
+  if (action == "GetMediaInfo")
+    return ok({{"NrTracks", std::to_string(s.queue.size())},
+               {"CurrentURI", s.coordinator == s.uuid ? s.uri : "x-rincon:" + s.coordinator},
+               {"CurrentURIMetaData", s.meta},
+               {"PlayMedium", "NETWORK"}});
+  if (action == "SetAVTransportURI") {
+    std::string uri = a("CurrentURI");
+    if (starts(uri, "x-rincon:")) {
+      auto to = this->speakers_.find(uri.substr(9));
+      if (to == this->speakers_.end() || to->second.household != s.household)
+        return fault(402);
+      if (this->members_(s.coordinator).size() > 1)
+        this->leave_(s);
+      s.coordinator = to->second.coordinator;
+      s.uri.clear();
+      s.queue.clear();
+      this->notify_topology_(s.household);
+      this->notify_group_volume_(s.coordinator);
+      return ok({});
+    }
+    s.uri = uri;
+    s.meta = a("CurrentURIMetaData");
+    if (!starts(uri, "x-rincon-queue:"))
+      s.enqueued_uri = s.enqueued_meta = "";
+    s.state = "STOPPED";
+    this->notify_transport_(s);
+    return ok({});
+  }
+  if (action == "BecomeCoordinatorOfStandaloneGroup") {
+    this->leave_(s);
+    return ok({});
+  }
+  if (action == "GetTransportInfo")
+    return ok({{"CurrentTransportState", s.state}, {"CurrentTransportStatus", "OK"}, {"CurrentSpeed", "1"}});
+  if (action == "GetPositionInfo") {
+    std::string meta = this->track_meta_(s);
+    return ok({{"Track", std::to_string(s.track + 1)},
+               {"TrackDuration", "0:03:21"},
+               {"TrackMetaData", meta.empty() ? "NOT_IMPLEMENTED" : meta},
+               {"TrackURI", s.uri},
+               {"RelTime", "0:00:05"}});
+  }
+
+  // Only a coordinator takes what follows.
+  if (s.coordinator != s.uuid)
+    return fault(701);
+  const bool queue = starts(s.uri, "x-rincon-queue:");
+  if (action == "GetTransportSettings")
+    return ok({{"PlayMode", s.play_mode}, {"RecQualityMode", "NOT_IMPLEMENTED"}});
+  if (action == "GetCrossfadeMode")
+    return ok({{"CrossfadeMode", s.crossfade ? "1" : "0"}});
+  if (action == "GetCurrentTransportActions")
+    return ok({{"Actions", this->actions_(s)}});
+  if (action == "GetRemainingSleepTimerDuration")
+    return ok({{"RemainingSleepTimerDuration", s.sleep_timer}, {"CurrentSleepTimerGeneration", "1"}});
+  if (action == "ConfigureSleepTimer") {
+    s.sleep_timer = a("NewSleepTimerDuration");
+    return ok({});
+  }
+  if (action == "GetRunningAlarmProperties") {
+    if (!s.alarm)
+      return fault(800);
+    return ok({{"AlarmID", s.alarm_id}, {"GroupID", s.uuid + ":1"}, {"LoggedStartTime", "2026-12-20 07:00:00"}});
+  }
+  if (action == "Play") {
+    if (s.uri.empty() || (queue && s.queue.empty()))
+      return fault(701);
+    s.state = "PLAYING";
+  } else if (action == "Pause") {
+    if (s.state != "PLAYING" || !queue)
+      return fault(701);
+    s.state = "PAUSED_PLAYBACK";
+  } else if (action == "Stop") {
+    s.state = "STOPPED";
+    if (s.alarm) {
+      s.alarm = s.snooze = false;
+      this->notify_change_(s, "AVTransport", "<r:AlarmRunning val=\"0\"/><r:SnoozeRunning val=\"0\"/>");
+    }
+  } else if (action == "Next") {
+    if (!queue || s.track + 1 >= s.queue.size())
+      return fault(711);
+    s.track++;
+  } else if (action == "Previous") {
+    if (!queue || s.track == 0)
+      return fault(711);
+    s.track--;
+  } else if (action == "Seek") {
+    if (a("Unit") == "TRACK_NR") {
+      size_t t = static_cast<size_t>(atoi(a("Target").c_str()));
+      if (t < 1 || t > s.queue.size())
+        return fault(711);
+      s.track = t - 1;
+    }
+  } else if (action == "RemoveAllTracksFromQueue") {
+    s.queue.clear();
+    s.track = 0;
+  } else if (action == "AddURIToQueue") {
+    s.enqueued_uri = a("EnqueuedURI");
+    s.enqueued_meta = a("EnqueuedURIMetaData");
+    for (const char *n : {"One", "Two", "Three"})
+      s.queue.push_back({std::string("Song ") + n, "Band", "Album", std::string("x-sonos-http:song") + n});
+    ok({{"FirstTrackNumberEnqueued", "1"}, {"NumTracksAdded", "3"}, {"NewQueueLength", "3"}});
+  } else if (action == "SetPlayMode") {
+    if (!queue)
+      return fault(712);
+    s.play_mode = a("NewPlayMode");
+  } else if (action == "SetCrossfadeMode") {
+    s.crossfade = a("CrossfadeMode") == "1";
+  } else if (action == "SnoozeAlarm") {
+    if (!s.alarm)
+      return fault(701);
+    // A snooze leaves AlarmRunning at 1 (seen 2026-12-20).
+    s.snooze = true;
+    s.snooze_duration = a("Duration");
+    s.state = "STOPPED";
+    this->notify_change_(s, "AVTransport", "<r:SnoozeRunning val=\"1\"/>");
+    return rp;
+  } else {
+    return fault(401);
+  }
+  this->notify_transport_(s);
+  return rp;
+}
+
+}  // namespace fake
