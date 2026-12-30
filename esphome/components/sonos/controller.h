@@ -194,6 +194,7 @@ class Controller {
   struct Recovery {
     size_t attempt = 0;
     int64_t due = 0;  // ms; 0: at once
+    bool volume_failed = false;  // an earlier try could not read the volume
   };
   std::map<std::string, Recovery> recover_;  // room uuid -> its next try
   int64_t last_discovery_ = 0;

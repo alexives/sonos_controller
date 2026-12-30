@@ -851,10 +851,11 @@ void Controller::run_recovery_() {
     return;
   const std::string uuid = next->first;
   const size_t attempt = next->second.attempt;
+  bool volume_failed = next->second.volume_failed;
   this->recover_.erase(next);
   std::string ip = this->ip_of_(uuid);
   std::string label;
-  bool online = false, coordinator = false;
+  bool online = false, coordinator = false, has_volume = false;
   {
     std::lock_guard<std::mutex> g(this->lock_);
     const RoomState *r = this->state_.room(uuid);
@@ -862,6 +863,7 @@ void Controller::run_recovery_() {
       label = r->label;
       online = r->online;
       coordinator = r->is_coordinator;
+      has_volume = r->volume_available;
     }
   }
   if (ip.empty() || !online)
@@ -870,12 +872,18 @@ void Controller::run_recovery_() {
     this->gena_.drop(ip);
   // Subscribe first, so that no change falls between the read and the events.
   // The first failure ends the try: each call can wait for seconds.
-  bool ok = this->sync_subscriptions_(ip) && this->read_room_(uuid, ip, false) &&
-            (!coordinator || this->read_group_(uuid, ip));
+  bool ok = this->sync_subscriptions_(ip);
+  // A volume after a failed read came with an event: another failed read
+  // would take it away.
+  if (ok && !(volume_failed && has_volume)) {
+    ok = this->read_room_(uuid, ip, false);
+    volume_failed = !ok;
+  }
+  ok = ok && (!coordinator || this->read_group_(uuid, ip));
   if (ok) {
     this->log_(LogLevel::INFO, "%s: subscribed and read again", label.c_str());
   } else if (attempt < RETRIES) {
-    this->recover_[uuid] = Recovery{attempt + 1, now_ms() + RETRY_MS[attempt]};
+    this->recover_[uuid] = Recovery{attempt + 1, now_ms() + RETRY_MS[attempt], volume_failed};
   } else {
     this->log_(LogLevel::WARN, "%s does not answer after its return; next try with the 60 s check", label.c_str());
   }

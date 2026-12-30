@@ -686,6 +686,28 @@ void test_return_volume_retry() {
   CHECK(r.room(B).volume_available && r.room(B).volume == 40);
 }
 
+// GetVolume keeps failing, but the first event brings the volume: a retry
+// must not take it away, and goes on to the group.
+void test_return_volume_by_event() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.volume = 40;
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetVolume";
+  });
+  int reads = r.count(D, "GetTransportInfo");
+  r.leave_and_return(D, "10.0.0.3");
+  r.step();
+  CHECK(r.count(D, "GetTransportInfo") == reads);
+  r.settle();
+  CHECK(r.room(D).volume_available && r.room(D).volume == 40);
+  r.advance(2000);
+  r.step();
+  CHECK(r.room(D).volume_available && r.room(D).volume == 40);
+  CHECK(r.count(D, "GetTransportInfo") == reads + 1);
+}
+
 // Commands run between the rooms that return together.
 void test_return_one_per_step() {
   Rig r;
@@ -894,6 +916,7 @@ const Test TESTS[] = {
     {"return_without_restart", test_return_without_restart},
     {"return_hanging", test_return_hanging},
     {"return_volume_retry", test_return_volume_retry},
+    {"return_volume_by_event", test_return_volume_by_event},
     {"return_one_per_step", test_return_one_per_step},
     {"repeated_alive", test_repeated_alive},
     {"command_failures", test_command_failures},
