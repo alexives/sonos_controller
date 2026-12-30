@@ -33,7 +33,7 @@ struct Test {
 };
 
 // Runs every test, or those with `only` in the name.
-template<size_t N> int run_tests(const Test (&tests)[N], const char *only) {
+template<class Tests> int run_tests(const Tests &tests, const char *only) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   for (const Test &t : tests) {
     if (only != nullptr && strstr(t.name, only) == nullptr)

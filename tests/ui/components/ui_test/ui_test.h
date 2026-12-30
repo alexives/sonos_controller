@@ -1,5 +1,6 @@
 #pragma once
 
+#include <ctime>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include "esphome/components/test_touch/test_touch.h"
 #include "esphome/core/component.h"
 
+#include "check.h"
 #include "fake_sonos.h"
 
 namespace esphome::ui_test {
@@ -40,6 +42,11 @@ class UiTest : public Component {
   // Waits until `ok` is true; false after 10 s.
   bool until(const std::function<bool()> &ok);
   void tap(int x, int y);
+  // Taps the first label with this text; false when none shows.
+  bool tap(const std::string &text);
+  void drag(int x0, int y0, int x1, int y1);
+  // The clock on the wall. It stands still, also for the UI.
+  void set_time(time_t now);
   void turn(int steps);
   void picture(const char *name);
 
@@ -56,5 +63,21 @@ class UiTest : public Component {
   std::mutex lock_;
   std::vector<std::packaged_task<void()>> queue_;
 };
+
+// The component, for the tests.
+extern UiTest *t;
+
+// Each device has its own: the speakers at the start.
+void add_speakers(fake::Network &net);
+
+struct AddTest {
+  AddTest(const char *file, const Test &test);
+};
+
+// A test in dial/ or panel/: UI_TEST(name) { ... }. No list to add it to.
+#define UI_TEST(name) \
+  void test_##name(); \
+  const esphome::ui_test::AddTest add_##name{__FILE__, {#name, test_##name}}; \
+  void test_##name()
 
 }  // namespace esphome::ui_test

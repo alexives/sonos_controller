@@ -1,5 +1,5 @@
 """Runs the UI test program and compares its pictures with the saved ones.
-make -C tests ui runs this in the container: run.py <program> <output folder>
+make -C tests ui runs this in the container: run.py <dial or panel> <program> <output folder>
 """
 
 import json
@@ -8,20 +8,21 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 from PIL import Image, ImageChops
 
 HERE = Path(__file__).parent
-TIMEOUT_S = 120
+TIMEOUT_S = 60  # for each test
 
 
-def same_picture(bmp: Path) -> bool:
-    saved = HERE / f"{bmp.stem}.png"
+def same_picture(bmp: Path, saved_in: Path) -> bool:
+    saved = saved_in / f"{bmp.stem}.png"
     png = bmp.with_suffix(".png")
     now = Image.open(bmp).convert("RGB")
     now.save(png)
     if not saved.exists():
-        print(f"FAIL picture {bmp.stem}: no saved picture tests/ui/{saved.name}")
+        print(f"FAIL picture {bmp.stem}: no saved picture tests/ui/{saved_in.name}/{saved.name}")
         return False
     old = Image.open(saved).convert("RGB")
     if old.size == now.size:
@@ -56,8 +57,21 @@ def line_counts(build: Path) -> dict[str, dict[int, int]]:
     return counts
 
 
+def run(program: Path, env: dict[str, str]) -> tuple[int | str, str]:
+    """The exit code and the output. Each run has its own saved preferences."""
+    # Empty is not the same as not set for the program.
+    base = {k: v for k, v in os.environ.items() if k != "TEST" or v}
+    with tempfile.TemporaryDirectory() as prefs:
+        try:
+            done = subprocess.run([program], env=base | {"ESPHOME_PREFDIR": prefs} | env, timeout=TIMEOUT_S,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return done.returncode, done.stdout.decode(errors="replace")
+        except subprocess.TimeoutExpired as e:
+            return f"no end in {TIMEOUT_S} s", (e.stdout or b"").decode(errors="replace")
+
+
 def main() -> int:
-    program, out = Path(sys.argv[1]), Path(sys.argv[2])
+    device, program, out = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
     out.mkdir(parents=True, exist_ok=True)
     coverage = out / "coverage.json"
     coverage.unlink(missing_ok=True)
@@ -65,19 +79,26 @@ def main() -> int:
         old.unlink()
     for old in (*out.glob("*.bmp"), *out.glob("*.png")):
         old.unlink()
-    log = out / "log.txt"
-    with log.open("w") as f:
-        try:
-            code = subprocess.run([program], stdout=f, stderr=subprocess.STDOUT, timeout=TIMEOUT_S).returncode
-        except subprocess.TimeoutExpired:
-            print(f"FAIL the test program did not end in {TIMEOUT_S} s")
-            code = 1
-    for line in log.read_text(errors="replace").splitlines():
-        if re.match(r"ok  |FAIL|QUARANTINED|\d+ passed", line):
-            print(line)
-    ok = [same_picture(bmp) for bmp in sorted(out.glob("*.bmp"))]
+    code = 0
+    names = run(program, {})[1].splitlines()
+    names = [n.removeprefix("test ") for n in names if n.startswith("test ")]
+    if not names or len(set(names)) != len(names):
+        print(f"FAIL no tests, or two with the same name: {names}")
+        return 1
+    only = os.environ.get("TEST") or ""
+    with (out / "log.txt").open("w") as log:
+        for name in (n for n in names if only in n):
+            this, text = run(program, {"UI_TEST": name})
+            log.write(f"======== {name}\n{text}")
+            for line in text.splitlines():
+                if re.match(r"ok  |FAIL|QUARANTINED", line):
+                    print(line)
+            if this not in (0, 1):
+                print(f"FAIL {name}: the program ended with {this}")
+            code = code or this
+    ok = [same_picture(bmp, HERE / device) for bmp in sorted(out.glob("*.bmp"))]
     if code != 0 or not all(ok):
-        print(f"UI tests failed (exit code {code}). The log and the pictures: tests/build/ui-*/out")
+        print(f"UI tests failed (exit code {code}). The log and the pictures: tests/build/ui-*/out/{device}")
         return 1
     # A part of the tests would give low numbers.
     if not os.environ.get("TEST"):
