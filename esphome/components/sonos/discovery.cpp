@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <iterator>
 
 #include "clock.h"
 #include "http.h"
@@ -66,6 +67,9 @@ void put_name(std::string &pkt, const char *dotted) {
   pkt += '\0';
 }
 
+// The longest DNS name as text (RFC 1035: 255 bytes with the length bytes).
+constexpr size_t MAX_NAME = 253;
+
 // Reads a (possibly compressed) DNS name at `off`. Moves `off` past it.
 bool read_name(const uint8_t *pkt, size_t len, size_t &off, std::string &out) {
   out.clear();
@@ -91,6 +95,8 @@ bool read_name(const uint8_t *pkt, size_t len, size_t &off, std::string &out) {
     }
     if (pos + 1 + l > len)
       return false;
+    if (out.size() + (out.empty() ? 0 : 1) + l > MAX_NAME)
+      return false;
     if (!out.empty())
       out += '.';
     out.append(reinterpret_cast<const char *>(pkt + pos + 1), l);
@@ -101,13 +107,8 @@ bool read_name(const uint8_t *pkt, size_t len, size_t &off, std::string &out) {
 
 uint16_t rd16(const uint8_t *p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
 
-struct MdnsRecords {
-  std::map<std::string, std::string> srv_target;  // instance -> host
-  std::map<std::string, std::string> a;           // host -> ip
-  std::vector<std::string> instances;             // from PTR
-};
-
-void parse_mdns(const uint8_t *pkt, size_t len, MdnsRecords &recs) {
+// Calls `on_record` for each record of `type`, up to the first bad one.
+template<typename F> void each_record(const uint8_t *pkt, size_t len, uint16_t type, F on_record) {
   if (len < 12)
     return;
   uint16_t qd = rd16(pkt + 4), an = rd16(pkt + 6), ns = rd16(pkt + 8), ar = rd16(pkt + 10);
@@ -122,30 +123,107 @@ void parse_mdns(const uint8_t *pkt, size_t len, MdnsRecords &recs) {
   for (int i = 0; i < total; i++) {
     if (!read_name(pkt, len, off, name) || off + 10 > len)
       return;
-    uint16_t type = rd16(pkt + off);
+    uint16_t rtype = rd16(pkt + off);
     uint16_t rdlen = rd16(pkt + off + 8);
     off += 10;
     if (off + rdlen > len)
       return;
-    size_t rd = off;
-    if (type == 12) {  // PTR
-      std::string target;
-      size_t t = rd;
-      if (read_name(pkt, len, t, target) && name == "_sonos._tcp.local")
-        recs.instances.push_back(target);
-    } else if (type == 33 && rdlen > 6) {  // SRV
-      std::string target;
-      size_t t = rd + 6;
-      if (read_name(pkt, len, t, target))
-        recs.srv_target[name] = target;
-    } else if (type == 1 && rdlen == 4) {  // A
-      char ip[INET_ADDRSTRLEN];
-      inet_ntop(AF_INET, pkt + rd, ip, sizeof(ip));
-      recs.a[name] = ip;
-    }
+    if (rtype == type)
+      on_record(name, off, rdlen);
     off += rdlen;
   }
 }
+
+// What a player needs on the heap besides its text, about.
+constexpr size_t PLAYER_BYTES = 112;
+
+size_t text_size(const MdnsInstance &i) { return i.name.size() + i.from.size() + i.host.size() + i.ip.size(); }
+size_t text_size(const SsdpPlayer &p) {
+  return p.player.ip.size() + p.player.uuid.size() + p.player.household.size() + p.from.size();
+}
+
+// True if `text` more bytes from this sender stay inside the limits, for a new
+// player or for one that is in `found`. When the list is full, the sender that
+// uses the most loses its last players to one that uses less.
+template<typename T> bool make_room(std::list<T> &found, const std::string &from, size_t text, bool is_new) {
+  struct Use {
+    size_t players = 0, bytes = 0;
+  };
+  Use all;
+  std::map<std::string, Use> senders;
+  auto add = [&](const std::string &sender, size_t players, size_t bytes) {
+    for (Use *u : {&all, &senders[sender]}) {
+      u->players += players;
+      u->bytes += bytes;
+    }
+  };
+  for (const auto &f : found)
+    add(f.from, 1, PLAYER_BYTES + text_size(f));
+  add(from, is_new ? 1 : 0, text + (is_new ? PLAYER_BYTES : 0));
+  const Use &own = senders[from];
+  if (own.players > DiscoveryLimits::SENDER_PLAYERS || own.bytes > DiscoveryLimits::SENDER_BYTES)
+    return false;
+  while (all.players > DiscoveryLimits::PLAYERS || all.bytes > DiscoveryLimits::BYTES) {
+    auto field = all.players > DiscoveryLimits::PLAYERS ? &Use::players : &Use::bytes;
+    auto most = std::max_element(senders.begin(), senders.end(),
+                                 [&](const auto &x, const auto &y) { return x.second.*field < y.second.*field; });
+    if (most->second.players < 2 || most->second.*field <= own.*field)
+      return false;
+    auto last = std::find_if(found.rbegin(), found.rend(), [&](const T &f) { return f.from == most->first; });
+    const size_t bytes = PLAYER_BYTES + text_size(*last);
+    for (Use *u : {&all, &most->second}) {
+      u->players--;
+      u->bytes -= bytes;
+    }
+    found.erase(std::next(last).base());
+  }
+  return true;
+}
+
+}  // namespace
+
+void parse_mdns(const uint8_t *pkt, size_t len, const std::string &from, std::list<MdnsInstance> &found) {
+  each_record(pkt, len, 12, [&](const std::string &name, size_t rd, size_t) {  // PTR
+    std::string target;
+    if (name != "_sonos._tcp.local" || !read_name(pkt, len, rd, target))
+      return;
+    for (const auto &i : found) {
+      if (i.name == target && i.from == from)
+        return;
+    }
+    if (make_room(found, from, target.size() + from.size(), true))
+      found.push_back({target, from, "", ""});
+  });
+  each_record(pkt, len, 33, [&](const std::string &name, size_t rd, size_t rdlen) {  // SRV
+    std::string target;
+    size_t t = rd + 6;
+    if (rdlen <= 6 || !read_name(pkt, len, t, target))
+      return;
+    for (auto &i : found) {
+      if (i.name != name || i.from != from || i.host == target)
+        continue;
+      i.host.clear();  // the new host takes the place of the old one
+      i.ip.clear();
+      if (make_room(found, from, target.size(), false))
+        i.host = target;
+    }
+  });
+  each_record(pkt, len, 1, [&](const std::string &name, size_t rd, size_t rdlen) {  // A
+    if (rdlen != 4)
+      return;
+    char ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, pkt + rd, ip, sizeof(ip));
+    for (auto &i : found) {
+      if (i.host != name || i.from != from)
+        continue;
+      i.ip.clear();
+      if (make_room(found, from, strlen(ip), false))
+        i.ip = ip;
+    }
+  });
+}
+
+namespace {
 
 // "RINCON_347E5CAAAAAA01400@Kitchen._sonos._tcp.local" -> "RINCON_347E5CAAAAAA01400"
 std::string uuid_from_instance(const std::string &instance) {
@@ -198,6 +276,23 @@ void merge(std::vector<DiscoveredPlayer> &into, const DiscoveredPlayer &p) {
 
 }  // namespace
 
+std::vector<DiscoveredPlayer> mdns_players(const std::list<MdnsInstance> &found) {
+  std::vector<DiscoveredPlayer> out;
+  for (const auto &inst : found) {
+    DiscoveredPlayer p;
+    p.uuid = uuid_from_instance(inst.name);
+    p.ip = inst.ip;
+    if (p.ip.empty()) {
+      // No A record: what another sender said, else the address that answered.
+      auto other = std::find_if(found.begin(), found.end(),
+                                [&](const MdnsInstance &i) { return i.name == inst.name && !i.ip.empty(); });
+      p.ip = other != found.end() ? other->ip : inst.from;
+    }
+    merge(out, p);
+  }
+  return out;
+}
+
 std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) {
   std::vector<DiscoveredPlayer> out;
   int fd = open_udp(error);
@@ -211,18 +306,14 @@ std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) 
   q.append("\0\x0c\0\x01", 4);  // PTR, IN
   send_to(fd, "224.0.0.251", 5353, q);
 
-  MdnsRecords recs;
-  std::map<std::string, std::string> instance_from_ip;  // fallback by source address
+  std::list<MdnsInstance> found;
   int64_t deadline = now_ms() + timeout_ms;
   int64_t resend = now_ms() + timeout_ms / 3;
   bool resent = false;
   while (now_ms() < deadline) {
     int64_t until = resent ? deadline : std::min(deadline, resend);
     receive_until(fd, until, [&](const uint8_t *pkt, size_t len, const std::string &from) {
-      size_t before = recs.instances.size();
-      parse_mdns(pkt, len, recs);
-      for (size_t i = before; i < recs.instances.size(); i++)
-        instance_from_ip[recs.instances[i]] = from;
+      parse_mdns(pkt, len, from, found);
     });
     if (!resent) {
       send_to(fd, "224.0.0.251", 5353, q);
@@ -231,25 +322,62 @@ std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) 
   }
   ::close(fd);
 
-  for (const auto &inst : recs.instances) {
-    DiscoveredPlayer p;
-    p.uuid = uuid_from_instance(inst);
-    auto srv = recs.srv_target.find(inst);
-    if (srv != recs.srv_target.end()) {
-      auto a = recs.a.find(srv->second);
-      if (a != recs.a.end())
-        p.ip = a->second;
+  return mdns_players(found);
+}
+
+void parse_ssdp_reply(const std::string &s, const std::string &from, std::list<SsdpPlayer> &found) {
+  if (s.find("ZonePlayer") == std::string::npos)
+    return;
+  DiscoveredPlayer p;
+  p.ip = from;
+  size_t pos = 0;
+  while (pos < s.size()) {
+    size_t eol = s.find("\r\n", pos);
+    std::string line = s.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+    pos = eol == std::string::npos ? s.size() : eol + 2;
+    size_t colon = line.find(':');
+    if (colon == std::string::npos)
+      continue;
+    std::string key = line.substr(0, colon);
+    for (auto &c : key)
+      c = static_cast<char>(toupper(c));
+    std::string val = line.substr(colon + 1);
+    val.erase(0, val.find_first_not_of(' '));
+    if (key == "X-RINCON-HOUSEHOLD") {
+      p.household = val;
+    } else if (key == "USN") {
+      // uuid:RINCON_...::urn:...
+      size_t a = val.find("uuid:");
+      size_t b = val.find("::");
+      if (a != std::string::npos)
+        p.uuid = val.substr(a + 5, b == std::string::npos ? std::string::npos : b - a - 5);
+    } else if (key == "LOCATION") {
+      std::string host, path;
+      uint16_t port;
+      in_addr addr;
+      if (parse_url(val, host, port, path) && inet_pton(AF_INET, host.c_str(), &addr) == 1)
+        p.ip = host;
     }
-    if (p.ip.empty())
-      p.ip = instance_from_ip[inst];
-    if (!p.ip.empty())
-      merge(out, p);
   }
-  return out;
+  if (p.uuid.size() > MAX_NAME || p.household.size() > MAX_NAME)
+    return;
+  for (auto &f : found) {
+    if (f.player.ip != p.ip || f.from != from)
+      continue;
+    // The second reply of a player adds what the first did not say.
+    for (auto field : {&DiscoveredPlayer::uuid, &DiscoveredPlayer::household}) {
+      if ((f.player.*field).empty() && make_room(found, from, (p.*field).size(), false))
+        f.player.*field = p.*field;
+    }
+    return;
+  }
+  if (make_room(found, from, text_size(SsdpPlayer{p, from}), true))
+    found.push_back({p, from});
 }
 
 std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) {
   std::vector<DiscoveredPlayer> out;
+  std::list<SsdpPlayer> found;
   int fd = open_udp(error);
   if (fd < 0)
     return out;
@@ -261,45 +389,15 @@ std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) 
       "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n";
   send_to(fd, "239.255.255.250", 1900, msg);
   auto handle = [&](const uint8_t *pkt, size_t len, const std::string &from) {
-    std::string s(reinterpret_cast<const char *>(pkt), len);
-    DiscoveredPlayer p;
-    p.ip = from;
-    size_t pos = 0;
-    while (pos < s.size()) {
-      size_t eol = s.find("\r\n", pos);
-      std::string line = s.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
-      pos = eol == std::string::npos ? s.size() : eol + 2;
-      size_t colon = line.find(':');
-      if (colon == std::string::npos)
-        continue;
-      std::string key = line.substr(0, colon);
-      for (auto &c : key)
-        c = static_cast<char>(toupper(c));
-      std::string val = line.substr(colon + 1);
-      val.erase(0, val.find_first_not_of(' '));
-      if (key == "X-RINCON-HOUSEHOLD") {
-        p.household = val;
-      } else if (key == "USN") {
-        // uuid:RINCON_...::urn:...
-        size_t a = val.find("uuid:");
-        size_t b = val.find("::");
-        if (a != std::string::npos)
-          p.uuid = val.substr(a + 5, b == std::string::npos ? std::string::npos : b - a - 5);
-      } else if (key == "LOCATION") {
-        std::string host, path;
-        uint16_t port;
-        if (parse_url(val, host, port, path))
-          p.ip = host;
-      }
-    }
-    if (s.find("ZonePlayer") != std::string::npos)
-      merge(out, p);
+    parse_ssdp_reply(std::string(reinterpret_cast<const char *>(pkt), len), from, found);
   };
   int64_t half = now_ms() + timeout_ms / 2;
   receive_until(fd, half, handle);
   send_to(fd, "239.255.255.250", 1900, msg);
   receive_until(fd, now_ms() + timeout_ms / 2, handle);
   ::close(fd);
+  for (const auto &f : found)
+    merge(out, f.player);
   return out;
 }
 

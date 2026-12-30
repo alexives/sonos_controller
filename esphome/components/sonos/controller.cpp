@@ -481,6 +481,30 @@ void Controller::discover_() {
       found[hh] = p.ip;
   }
   this->household_ip_ = found;
+  // Forget the players that are gone, or this map grows with each discovery.
+  // The same for what is known about the silence of a speaker.
+  std::set<std::string> current, ips;
+  for (const auto &p : players) {
+    current.insert(p.uuid);
+    ips.insert(p.ip);
+  }
+  for (const auto &hk : this->topology_)
+    for (const auto &r : hk.second.rooms) {
+      current.insert(r.uuid);
+      ips.insert(r.ip);
+    }
+  for (auto it = this->household_of_uuid_.begin(); it != this->household_of_uuid_.end();)
+    it = current.count(it->first) ? std::next(it) : this->household_of_uuid_.erase(it);
+  for (auto *m : {&this->last_probe_, &this->confirm_at_})
+    for (auto it = m->begin(); it != m->end();)
+      it = current.count(it->first) ? std::next(it) : m->erase(it);
+  auto keep = [](std::set<std::string> &from, const std::set<std::string> &in) {
+    for (auto it = from.begin(); it != from.end();)
+      it = in.count(*it) ? std::next(it) : from.erase(it);
+  };
+  keep(this->fixed_open_, current);
+  keep(this->silent_ips_, ips);
+  keep(this->cut_by_, ips);
   bool all = true;
   for (const auto &kv : this->household_ip_) {
     if (!this->read_household_(kv.first, kv.second)) {
@@ -1180,7 +1204,10 @@ void Controller::handle_ssdp_(const SsdpNotify &n) {
 void Controller::set_offline_(const std::string &uuid, const char *why, bool keep_volume) {
   std::lock_guard<std::mutex> g(this->lock_);
   for (auto &r : this->state_.rooms) {
-    if (r.uuid == uuid && r.online) {
+    if (r.uuid != uuid)
+      continue;  // any device can send a byebye: keep nothing for an unknown room
+    this->last_seen_[uuid] = 0;
+    if (r.online) {
       r.online = false;
       if (!keep_volume) {
         r.volume = -1;
@@ -1192,7 +1219,6 @@ void Controller::set_offline_(const std::string &uuid, const char *why, bool kee
       this->note_(Change::TOPOLOGY, "");
     }
   }
-  this->last_seen_[uuid] = 0;
 }
 
 std::set<std::string> Controller::offline_ips_() {

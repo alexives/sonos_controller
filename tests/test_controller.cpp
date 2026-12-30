@@ -24,6 +24,14 @@ struct ControllerTest {
   static void ssdp(Controller &c, const SsdpNotify &n) { c.handle_ssdp_(n); }
   static void http(Controller &c, const std::string &ip, HttpOutcome o) { c.on_http(ip, o); }
   static ControllerConfig &config(Controller &c) { return c.cfg_; }
+  static void discover(Controller &c) { c.discover_(); }
+  static size_t last_seen(Controller &c) { return c.last_seen_.size(); }
+  static int64_t last_seen(Controller &c, const std::string &uuid) { return c.last_seen_.at(uuid); }
+  static std::string household_of(Controller &c, const std::string &uuid) { return c.household_of_(uuid); }
+  static size_t kept(Controller &c) {
+    return c.last_probe_.size() + c.confirm_at_.size() + c.fixed_open_.size() + c.silent_ips_.size() + c.cut_by_.size();
+  }
+  static size_t known_players(Controller &c) { return c.household_of_uuid_.size(); }
 };
 }  // namespace sonos_core
 
@@ -989,6 +997,67 @@ void test_byebye() {
   CHECK(r.room(D).online);
 }
 
+// Messages from devices that are not a room leave nothing behind.
+void test_unknown_players() {
+  Rig r;
+  r.boot();
+  const size_t seen = ControllerTest::last_seen(r.ctl), known = ControllerTest::known_players(r.ctl);
+  SsdpNotify n;
+  n.alive = false;
+  for (int i = 0; i < 50; i++) {
+    n.uuid = "RINCON_X" + std::to_string(i);
+    ControllerTest::ssdp(r.ctl, n);
+  }
+  CHECK(ControllerTest::last_seen(r.ctl) == seen);
+  n.uuid = D;  // a room
+  ControllerTest::ssdp(r.ctl, n);
+  CHECK(ControllerTest::last_seen(r.ctl, D) == 0 && !r.room(D).online);
+
+  // New fake players in each discovery: only those of the last one stay.
+  int run = 0;
+  r.ctl.set_discover_for_test([&] {
+    std::vector<DiscoveredPlayer> out{{"10.0.0.1", K, ""}};
+    for (int i = 0; i < 10; i++)
+      out.push_back({"10.9.9.9", "RINCON_X" + std::to_string(run) + "_" + std::to_string(i), H1});
+    run++;
+    return out;
+  });
+  for (int i = 0; i < 5; i++)
+    ControllerTest::discover(r.ctl);
+  CHECK(run == 5 && ControllerTest::known_players(r.ctl) <= known + 10);
+  // The Office did not answer these, but it is still a room.
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && ControllerTest::household_of(r.ctl, O) == H2);
+}
+
+// The same for players that are found and do not answer.
+void test_unknown_silent_players() {
+  Rig r;
+  r.boot();
+  const size_t kept = ControllerTest::kept(r.ctl);
+  SsdpNotify n;
+  n.alive = false;
+  for (int i = 0; i < 50; i++) {
+    n.uuid = "RINCON_X" + std::to_string(i);
+    ControllerTest::ssdp(r.ctl, n);
+  }
+  CHECK(ControllerTest::kept(r.ctl) == kept);
+  int next = 0;
+  r.ctl.set_discover_for_test([&] {
+    std::vector<DiscoveredPlayer> out{{"10.0.0.1", K, ""}};
+    for (int i = 0; i < 10; i++, next++)
+      out.push_back({"10.9.9." + std::to_string(next), "RINCON_X" + std::to_string(next), ""});
+    return out;
+  });
+  r.advance(300000);
+  r.step();
+  CHECK(r.asked["10.9.9.0"] == 1);
+  for (int i = 0; i < 4; i++) {
+    r.advance(300000);
+    r.step();
+  }
+  CHECK(next == 50 && ControllerTest::kept(r.ctl) <= kept + 10);
+}
+
 // A speaker that restarts says byebye and alive, and forgets who subscribed.
 void test_events_after_restart() {
   Rig r;
@@ -1389,6 +1458,8 @@ const Test TESTS[] = {
     {"return_after_silence", test_return_after_silence},
     {"quiet_requests", test_quiet_requests},
     {"byebye", test_byebye},
+    {"unknown_players", test_unknown_players},
+    {"unknown_silent_players", test_unknown_silent_players},
     {"volume_after_return", test_volume_after_return},
     {"events_after_restart", test_events_after_restart},
     {"restart_without_byebye", test_restart_without_byebye},
