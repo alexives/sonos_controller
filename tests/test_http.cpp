@@ -71,6 +71,9 @@ void test_replies() {
   CHECK(r.request.find("Content-Length: 3\r\n") != std::string::npos);
   r = get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4;x=y\r\nWi", "ki\r\nA\r\n0123456789\r\n0\r\n\r\n"});
   CHECK(r.ok && r.resp.body == "Wiki0123456789");
+  // The line end after a chunk comes by itself.
+  r = get({"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki", "\r\n0\r\n\r\n"});
+  CHECK(r.ok && r.resp.body == "Wiki");
   r = get({"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"});
   CHECK(r.ok && r.resp.body.empty());
 }
@@ -97,6 +100,9 @@ void test_no_connection() {
   CHECK(!http_request("127.0.0.1", port, "GET", "/", {}, "", resp, 250, &error));
   CHECK(error.find("connect to 127.0.0.1:") == 0);
   CHECK(!http_request("127.0.0.1", port, "GET", "/", {}, "", resp, 250));
+  // No TCP to the broadcast address: the system refuses at once, and sends nothing.
+  CHECK(!http_request("255.255.255.255", 1400, "GET", "/", {}, "", resp, 250, &error));
+  CHECK(error == "connect to 255.255.255.255:1400 failed");
 }
 
 // What the controller learns about a speaker from each request.
@@ -126,7 +132,7 @@ void test_outcomes() {
   http_request("kitchen.local", 1400, "GET", "/", {}, "", resp, 250);
   CHECK(last.outcome == HttpOutcome::NOT_SENT && last.count == 6);
   // A socket cannot run out of memory here, so only the list of codes is tested.
-  CHECK(http_own_fault(ENOMEM) && http_own_fault(ENOBUFS) && http_own_fault(ENETUNREACH));
+  CHECK(http_own_fault(ENOMEM) && http_own_fault(ENOBUFS) && http_own_fault(ECONNABORTED) && http_own_fault(ENETUNREACH));
   CHECK(!http_own_fault(0) && !http_own_fault(ECONNREFUSED) && !http_own_fault(ETIMEDOUT) && !http_own_fault(EAGAIN));
   set_http_observer(nullptr);
   get({});

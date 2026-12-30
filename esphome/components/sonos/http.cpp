@@ -62,12 +62,15 @@ bool send_all(int fd, const std::string &data) {
   return true;
 }
 
+// Sets errno when it fails.
 bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
   int flags = fcntl(fd, F_GETFL, 0);
   fcntl(fd, F_SETFL, flags | O_NONBLOCK);
   int rc = ::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
   if (rc < 0 && errno != EINPROGRESS) {
+    const int err = errno;
     fcntl(fd, F_SETFL, flags);
+    errno = err;
     return false;
   }
   if (rc < 0) {
@@ -78,6 +81,7 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
     rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
     if (rc <= 0) {
       fcntl(fd, F_SETFL, flags);
+      errno = ETIMEDOUT;
       return false;
     }
     int err = 0;
@@ -85,6 +89,7 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
     getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
     if (err != 0) {
       fcntl(fd, F_SETFL, flags);
+      errno = err;
       return false;
     }
   }
@@ -393,13 +398,15 @@ void set_http_observer(HttpObserver *observer) { t_observer = observer; }
 
 // No route: this device has no network. lwIP gives EHOSTUNREACH for that, and
 // a timeout for a host that is gone. Other systems give EHOSTUNREACH for both.
-// No memory: lwIP could not queue the packet.
+// No memory: lwIP could not queue the packet. ECONNABORTED: the interface lost
+// its address.
 bool http_own_fault(int err) {
 #ifdef ESP_PLATFORM
   if (err == EHOSTUNREACH)
     return true;
 #endif
-  return err == ENETUNREACH || err == ENETDOWN || err == ENOMEM || err == ENOBUFS;
+  return err == ENETUNREACH || err == ENETDOWN || err == ENOMEM || err == ENOBUFS ||
+         err == ECONNABORTED;
 }
 
 namespace {
@@ -460,11 +467,14 @@ bool send_request(const std::string &host, uint16_t port, const std::string &met
 
   Receiver in(fd, timeout_ms, 2 * timeout_ms);
   std::string status_line;
+  errno = 0;
   bool ok = read_message(in, status_line, out.headers, out.body, HTTP_MAX_BODY, true, error,
                          [&](const std::map<std::string, std::string> &) { return std::move(filter); });
-  ::close(fd);
   if (ok || !status_line.empty())  // it is set when the whole head is there
     outcome = HttpOutcome::ANSWER;
+  else if (http_own_fault(errno))
+    outcome = HttpOutcome::NOT_SENT;
+  ::close(fd);
   if (!ok)
     return false;
   // "HTTP/1.1 200 OK"
@@ -484,6 +494,7 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
                   std::string *error, BodyFilter filter) {
   HttpOutcome outcome = HttpOutcome::NOT_SENT;
   const bool ok = send_request(host, port, method, path, headers, body, out, timeout_ms, error, std::move(filter), outcome);
+  out.outcome = outcome;
   if (t_observer != nullptr)
     t_observer->on_http(host, outcome);
   return ok;

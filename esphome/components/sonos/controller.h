@@ -83,6 +83,9 @@ class Controller : private HttpObserver {
   // ---- Worker thread ----
   void start();  // opens the event server and the SSDP listener
   void step();   // one pass; waits up to 200 ms for events
+  // In place of step() while this device has no network. Nobody could be heard
+  // in that time, so the silence of a room counts from the next step.
+  void no_network() { this->paused_ = true; }
   void stop();   // unsubscribes everything
   // Any thread: the worker waits between two steps until hold(false), so that
   // something else can use the RAM it needs for its messages. Returns once
@@ -175,7 +178,7 @@ class Controller : private HttpObserver {
   // These three only change maps and state_: no network call, so no loop.
   void seen_(const std::string &ip);  // activity from a speaker
   void on_http(const std::string &host, HttpOutcome outcome) override;
-  void set_offline_(const std::string &uuid, const char *why);
+  void set_offline_(const std::string &uuid, const char *why, bool keep_volume = false);
   // The speakers of offline rooms. Only probe_() and commands call them: the
   // return of a room subscribes and reads again.
   std::set<std::string> offline_ips_();
@@ -216,6 +219,9 @@ class Controller : private HttpObserver {
   int64_t last_offline_probe_ = 0;
   bool answered_ = true;  // the last request got a reply
   std::set<std::string> silent_ips_;  // speakers that did not answer their last request
+  std::set<std::string> cut_by_;      // speakers that cut a full read short, until one is complete
+  std::set<std::string> fixed_open_;  // room uuids whose GetOutputFixed got no answer yet
+  std::string recovering_;            // room uuid in run_recovery_()
   std::map<std::string, std::string> favorites_update_;  // household -> last FavoritesUpdateID event value
   std::set<std::string> room_subscribed_;               // room uuids with RenderingControl events
   struct Recovery {
@@ -228,7 +234,7 @@ class Controller : private HttpObserver {
   int64_t last_poll_ = 0;
   int64_t last_resubscribe_ = 0;
   int64_t last_liveness_ = 0;
-  int64_t last_step_ = 0;     // its end; 0: none yet
+  bool paused_ = false;       // no_network() since the last step
   int64_t silence_from_ = 0;  // offline_after_ms counts from here at the earliest
   int cut_reads_ = 0;         // full reads in a row that a silent speaker cut short
   bool started_ = false;

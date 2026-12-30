@@ -89,8 +89,9 @@ bool GenaClient::subscribe(const std::string &ip, Service service, std::string *
 bool GenaClient::renew_(Sub &sub, bool &answered) {
   HttpResponse resp;
   Headers h = {{"SID", sub.sid}, {"TIMEOUT", "Second-" + std::to_string(sub.timeout_s)}};
-  answered = http_request(sub.ip, 1400, "SUBSCRIBE", service_info(sub.service).event, h, "", resp, 4000, nullptr);
-  if (!answered || resp.status != 200)
+  const bool ok = http_request(sub.ip, 1400, "SUBSCRIBE", service_info(sub.service).event, h, "", resp, 4000, nullptr);
+  answered = resp.outcome != HttpOutcome::NO_ANSWER;  // a fault on this side is no silence
+  if (!ok || resp.status != 200)
     return false;
   sub.timeout_s = parse_timeout(resp.header("timeout"), sub.timeout_s);
   sub.renew_at_ms = renew_time(sub.timeout_s);

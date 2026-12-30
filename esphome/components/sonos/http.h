@@ -26,7 +26,14 @@ using BodyFilter = std::function<void(std::string &piece)>;
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
+enum class HttpOutcome : uint8_t {
+  ANSWER,     // a reply, also an HTTP error or a body that is cut short
+  NO_ANSWER,  // no connection, or no reply in time
+  NOT_SENT,   // a fault on this side, such as no network or no RAM: says nothing about the host
+};
+
 struct HttpResponse {
+  HttpOutcome outcome = HttpOutcome::NOT_SENT;
   int status = 0;
   std::map<std::string, std::string> headers;  // keys in lower case
   std::string body;
@@ -46,11 +53,6 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms = 4000,
                   std::string *error = nullptr, BodyFilter filter = nullptr);
 
-enum class HttpOutcome : uint8_t {
-  ANSWER,     // a reply, also an HTTP error or a body that is cut short
-  NO_ANSWER,  // no connection, or no reply in time
-  NOT_SENT,   // a fault on this side, such as no network or no RAM: says nothing about the host
-};
 // Gets the outcome of every http_request() that its thread makes. nullptr:
 // none. The call comes before http_request() returns.
 class HttpObserver {

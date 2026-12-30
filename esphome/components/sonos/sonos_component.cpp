@@ -91,6 +91,7 @@ void SonosComponent::task_main_() {
   this->controller_->start();
   while (true) {
     if (!network::is_connected()) {
+      this->controller_->no_network();
       delay(1000);
       continue;
     }
