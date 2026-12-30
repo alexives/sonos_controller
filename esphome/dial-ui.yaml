@@ -2,23 +2,25 @@
 # widgets (layout: the "Sonos dial mockups" canvas).
 # Font keys: f<size><m|s> = Fredoka 500/600, n<size> = digits, i<size> = MDI
 # icons (the list is in sonos_dial_ui.cpp).
+# The fonts have fixed versions: a new one would change the pixels that the UI
+# test compares (tests/ui/home.png).
 
 substitutions:
   text_glyphs: "°·…–—’‘“”•×"
 
 font:
-  - {id: f14m, size: 14, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f15m, size: 15, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f15s, size: 15, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f18s, size: 18, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f19s, size: 19, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f20s, size: 20, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
-  - {id: f22s, size: 22, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "Snoze"}
-  - {id: n13, size: 13, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 500}, glyphs: "0123456789."}
-  - {id: n16, size: 16, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "0123456789"}
-  - {id: n50, size: 50, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "0123456789:"}
-  - {id: n56, size: 56, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 700}, glyphs: "0123456789"}
-  - {id: n62, size: 62, bpp: 4, file: {type: gfonts, family: Fredoka, weight: 600}, glyphs: "0123456789:"}
+  - {id: f14m, size: 14, bpp: 4, file: &fredoka_500 {type: web, url: "https://fonts.gstatic.com/s/fredoka/v17/X7nP4b87HvSqjb_WIi2yDCRwoQ_k7367_B-i2yQag0-mac3OwyLMFg.ttf"}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f15m, size: 15, bpp: 4, file: *fredoka_500, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f15s, size: 15, bpp: 4, file: &fredoka_600 {type: web, url: "https://fonts.gstatic.com/s/fredoka/v17/X7nP4b87HvSqjb_WIi2yDCRwoQ_k7367_B-i2yQag0-mac3OLyXMFg.ttf"}, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f18s, size: 18, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f19s, size: 19, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f20s, size: 20, bpp: 4, file: *fredoka_600, glyphsets: [GF_Latin_Core], ignore_missing_glyphs: true, glyphs: "${text_glyphs}"}
+  - {id: f22s, size: 22, bpp: 4, file: *fredoka_600, glyphs: "Snoze"}
+  - {id: n13, size: 13, bpp: 4, file: *fredoka_500, glyphs: "0123456789."}
+  - {id: n16, size: 16, bpp: 4, file: *fredoka_600, glyphs: "0123456789"}
+  - {id: n50, size: 50, bpp: 4, file: *fredoka_600, glyphs: "0123456789:"}
+  - {id: n56, size: 56, bpp: 4, file: &fredoka_700 {type: web, url: "https://fonts.gstatic.com/s/fredoka/v17/X7nP4b87HvSqjb_WIi2yDCRwoQ_k7367_B-i2yQag0-mac3OFiXMFg.ttf"}, glyphs: "0123456789"}
+  - {id: n62, size: 62, bpp: 4, file: *fredoka_600, glyphs: "0123456789:"}
   - id: i16
     size: 16
     bpp: 4

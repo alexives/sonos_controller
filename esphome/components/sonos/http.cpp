@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -91,12 +92,58 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
   return true;
 }
 
+// The real time: not now_ms(), which a test can stop.
+int64_t steady_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Reads one message with two limits: the wait for the next bytes, and the
+// time for the whole message. Without the second one, a sender of one byte
+// each second holds the worker for days.
+class Receiver {
+ public:
+  Receiver(int fd, int idle_ms, int total_ms) : fd_(fd), idle_ms_(idle_ms), end_(steady_ms() + total_ms) {}
+
+  // As recv(). After -1, late() tells whether the time for the message is over.
+  ssize_t read(char *buf, size_t size) {
+    const int64_t left = this->end_ - steady_ms();
+    if (left <= 0) {
+      this->late_ = true;
+      return -1;
+    }
+    const int wait_ms = static_cast<int>(std::min<int64_t>(left, this->idle_ms_));
+    if (wait_ms != this->set_ms_) {
+      timeval tv{};
+      tv.tv_sec = wait_ms / 1000;
+      tv.tv_usec = (wait_ms % 1000) * 1000;
+      setsockopt(this->fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      this->set_ms_ = wait_ms;
+    }
+    const ssize_t n = ::recv(this->fd_, buf, size, 0);
+    // The system can end the wait a moment early, so do not ask the clock.
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_ms < this->idle_ms_)
+      this->late_ = true;
+    return n;
+  }
+  bool late() const { return this->late_; }
+  bool expired() const { return steady_ms() >= this->end_; }
+  const char *why(const char *other) const { return this->late_ ? "message took too long" : other; }
+
+ private:
+  int fd_;
+  int idle_ms_;
+  int set_ms_ = -1;
+  int64_t end_;
+  bool late_ = false;
+};
+
 // Whether a body of `size` fits in RAM with the decoded copies its parser
 // makes. A chip with no PSRAM can be short for a moment (a picture decodes):
-// waits while `tries` (50 ms each) are left. A failed allocation restarts the
-// chip, so ask first. `held`: what the body already uses of that. `size` is at
-// most HTTP_MAX_BODY, so the sums cannot overflow.
-bool wait_for_memory(size_t size, int &tries, size_t held = 0) {
+// waits while `tries` (50 ms each) and time for the message are left. A failed
+// allocation restarts the chip, so ask first. `held`: what the body already
+// uses of that. `size` is at most HTTP_MAX_BODY, so the sums cannot overflow.
+bool wait_for_memory(size_t size, int &tries, const Receiver &in, size_t held = 0) {
 #ifdef ESP_PLATFORM
   if (size < 4096)
     return true;
@@ -104,7 +151,7 @@ bool wait_for_memory(size_t size, int &tries, size_t held = 0) {
     if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) > size + 1024 &&
         heap_caps_get_free_size(MALLOC_CAP_8BIT) + held > 3 * size + 8192)
       return true;
-    if (tries <= 0)
+    if (tries <= 0 || in.expired())
       return false;
     tries--;
     usleep(50000);
@@ -112,16 +159,17 @@ bool wait_for_memory(size_t size, int &tries, size_t held = 0) {
 #else
   (void) size;
   (void) tries;
+  (void) in;
   (void) held;
   return true;
 #endif
 }
 
 // Makes room in `body` for `more` bytes, or returns false: the body is over
-// HTTP_MAX_BODY, or the RAM is short. Grows in steps of 4 KB and not with
+// `max_body`, or the RAM is short. Grows in steps of 4 KB and not with
 // reserve(), which can double the capacity.
-bool make_room(std::string &body, size_t more, int &tries, std::string *error) {
-  if (more > HTTP_MAX_BODY || body.size() > HTTP_MAX_BODY - more) {
+bool make_room(std::string &body, size_t more, size_t max_body, int &tries, const Receiver &in, std::string *error) {
+  if (more > max_body || body.size() > max_body - more) {
     set_error(error, "body too large");
     return false;
   }
@@ -130,7 +178,7 @@ bool make_room(std::string &body, size_t more, int &tries, std::string *error) {
     return true;
   const size_t size = (need + 4095) / 4096 * 4096;
   // A small body needs no check: `need`, because `size` is never under 4 KB.
-  if (need >= 4096 && !wait_for_memory(size, tries, body.capacity())) {
+  if (need >= 4096 && !wait_for_memory(size, tries, in, body.capacity())) {
     set_error(error, "no memory for a body of " + std::to_string(need) + " bytes");
     return false;
   }
@@ -141,19 +189,76 @@ bool make_room(std::string &body, size_t more, int &tries, std::string *error) {
   return true;
 }
 
-// Reads a message head (start line + headers) and its body from `fd`.
+// Adds the pieces of one body to `body`, through the filter if there is one.
+class BodyWriter {
+ public:
+  BodyWriter(std::string &body, size_t max_body, const Receiver &in, std::string *error, BodyFilter filter)
+      : body_(body), max_body_(max_body), in_(in), error_(error), filter_(std::move(filter)) {}
+
+  // Before `size` more bytes arrive: whether they are within the limit and
+  // fit in RAM. A filter keeps an unknown part, so add() asks for that.
+  bool expect(size_t size) {
+    if (size > this->max_body_ || this->received_ > this->max_body_ - size) {
+      set_error(this->error_, "body too large");
+      return false;
+    }
+    return this->filter_ || make_room(this->body_, size, this->max_body_, this->tries_, this->in_, this->error_);
+  }
+  // The same for a length that is known: takes the exact size at once.
+  bool expect_all(size_t size) {
+    if (this->filter_ || size > this->max_body_)
+      return this->expect(size);
+    if (!wait_for_memory(size, this->tries_, this->in_)) {
+      set_error(this->error_, "no memory for a body of " + std::to_string(size) + " bytes");
+      return false;
+    }
+    // Growth by doubling needs up to three times the size.
+    this->body_.reserve(size);
+    return true;
+  }
+  // Adds bytes that expect() allowed.
+  bool add(const char *data, size_t size) {
+    this->received_ += size;
+    if (!this->filter_) {
+      this->body_.append(data, size);
+      return true;
+    }
+    this->piece_.assign(data, size);
+    this->filter_(this->piece_);
+    if (!make_room(this->body_, this->piece_.size(), this->max_body_, this->tries_, this->in_, this->error_))
+      return false;
+    this->body_.append(this->piece_);
+    return true;
+  }
+  size_t received() const { return this->received_; }
+
+ private:
+  std::string &body_;
+  size_t max_body_;
+  const Receiver &in_;
+  std::string *error_;
+  BodyFilter filter_;
+  std::string piece_;
+  size_t received_ = 0;
+  int tries_ = 60;  // 3 s of waits for memory in all, however the body grows
+};
+
+// Reads a message head (start line + headers) and its body from `in`.
 // `start_line` gets the first line, `headers` the lower-case header map.
-// `has_body_by_default`: a reply with no length is read to close; a request
-// with no length has no body.
-bool read_message(int fd, std::string &start_line, std::map<std::string, std::string> &headers, std::string &body,
-                  bool read_to_close, std::string *error) {
+// `read_to_close`: a reply with no length is read to close; a request with no
+// length has no body. `max_body` is for a body with no filter: one with a
+// filter has HTTP_MAX_BODY, because only a part takes memory. `choose` gives the filter for the body, `received` gets
+// the size of the body before it.
+bool read_message(Receiver &in, std::string &start_line, std::map<std::string, std::string> &headers, std::string &body,
+                  size_t max_body, bool read_to_close, std::string *error,
+                  const HttpServer::ChooseFilter &choose = nullptr, size_t *received = nullptr) {
   std::string buf;
   char chunk[1024];
   size_t head_end;
   while ((head_end = buf.find("\r\n\r\n")) == std::string::npos) {
-    ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+    ssize_t n = in.read(chunk, sizeof(chunk));
     if (n <= 0) {
-      set_error(error, n == 0 ? "connection closed before headers" : "recv failed or timed out");
+      set_error(error, n == 0 ? "connection closed before headers" : in.why("recv failed or timed out"));
       return false;
     }
     buf.append(chunk, static_cast<size_t>(n));
@@ -184,16 +289,19 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
     }
   }
 
-  int tries = 60;  // 3 s of waits for memory in all, however the body grows
+  BodyFilter filter = choose ? choose(headers) : nullptr;
+  if (filter)
+    max_body = HTTP_MAX_BODY;
+  BodyWriter out(body, max_body, in, error, std::move(filter));
   auto te = headers.find("transfer-encoding");
   auto cl = headers.find("content-length");
   if (te != headers.end() && lower(te->second).find("chunked") != std::string::npos) {
     // Decode chunks as they arrive; `raw` holds only what is not decoded yet.
     std::string raw = std::move(rest);
     auto receive = [&]() {
-      ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+      ssize_t n = in.read(chunk, sizeof(chunk));
       if (n <= 0) {
-        set_error(error, "chunked body cut short");
+        set_error(error, in.why("chunked body cut short"));
         return false;
       }
       raw.append(chunk, static_cast<size_t>(n));
@@ -213,13 +321,14 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
       raw.erase(0, line_end + 2);
       if (left == 0)
         break;
-      if (!make_room(body, left, tries, error))
+      if (!out.expect(left))
         return false;
       while (left > 0) {
         if (raw.empty() && !receive())
           return false;
         size_t n = std::min(left, raw.size());
-        body.append(raw, 0, n);
+        if (!out.add(raw.data(), n))
+          return false;
         raw.erase(0, n);
         left -= n;
       }
@@ -231,39 +340,37 @@ bool read_message(int fd, std::string &start_line, std::map<std::string, std::st
     }
   } else if (cl != headers.end()) {
     size_t want = strtoul(cl->second.c_str(), nullptr, 10);
-    if (want > HTTP_MAX_BODY) {
-      set_error(error, "body too large");
+    if (!out.expect_all(want))
       return false;
-    }
-    if (!wait_for_memory(want, tries)) {
-      set_error(error, "no memory for a body of " + std::to_string(want) + " bytes");
-      return false;
-    }
-    // The full size at once: growth by doubling needs up to three times it.
-    body.reserve(want);
     // Bytes past the length are dropped: they would make the body grow.
-    body.append(rest, 0, want);
-    while (body.size() < want) {
-      ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+    if (!out.add(rest.data(), std::min(rest.size(), want)))
+      return false;
+    while (out.received() < want) {
+      ssize_t n = in.read(chunk, sizeof(chunk));
       if (n <= 0) {
-        set_error(error, "body cut short");
+        set_error(error, in.why("body cut short"));
         return false;
       }
-      body.append(chunk, std::min(static_cast<size_t>(n), want - body.size()));
+      if (!out.add(chunk, std::min(static_cast<size_t>(n), want - out.received())))
+        return false;
     }
   } else if (read_to_close) {
-    if (!make_room(body, rest.size(), tries, error))
+    if (!out.expect(rest.size()) || !out.add(rest.data(), rest.size()))
       return false;
-    body.append(rest);
     while (true) {
-      ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+      ssize_t n = in.read(chunk, sizeof(chunk));
+      if (in.late()) {  // the reply is not complete
+        set_error(error, in.why(""));
+        return false;
+      }
       if (n <= 0)
         break;
-      if (!make_room(body, static_cast<size_t>(n), tries, error))
+      if (!out.expect(static_cast<size_t>(n)) || !out.add(chunk, static_cast<size_t>(n)))
         return false;
-      body.append(chunk, static_cast<size_t>(n));
     }
   }
+  if (received != nullptr)
+    *received = out.received();
   return true;
 }
 
@@ -282,7 +389,7 @@ void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(rou
 
 bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms,
-                  std::string *error) {
+                  std::string *error, BodyFilter filter) {
   out = HttpResponse{};
   std::string to_host = host;
   uint16_t to_port = port;
@@ -326,8 +433,10 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
     return false;
   }
 
+  Receiver in(fd, timeout_ms, 2 * timeout_ms);
   std::string status_line;
-  bool ok = read_message(fd, status_line, out.headers, out.body, true, error);
+  bool ok = read_message(in, status_line, out.headers, out.body, HTTP_MAX_BODY, true, error,
+                         [&](const std::map<std::string, std::string> &) { return std::move(filter); });
   ::close(fd);
   if (!ok)
     return false;
@@ -414,12 +523,13 @@ void HttpServer::stop() {
   this->port_ = 0;
 }
 
-int HttpServer::poll(int timeout_ms, const Handler &handler) {
+int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose) {
   if (this->fd_ < 0)
     return 0;
   int handled = 0;
   int wait_ms = timeout_ms;
-  while (true) {
+  int64_t last_accept = 0;  // set with the first connection
+  while (last_accept == 0 || steady_ms() < last_accept) {
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(this->fd_, &rfds);
@@ -432,13 +542,17 @@ int HttpServer::poll(int timeout_ms, const Handler &handler) {
     int cfd = ::accept(this->fd_, reinterpret_cast<sockaddr *>(&peer), &len);
     if (cfd < 0)
       return handled;
-    set_timeouts(cfd, 2000);
+    if (last_accept == 0)
+      last_accept = steady_ms() + this->limits_.poll_ms;
+    set_timeouts(cfd, this->limits_.idle_ms);
     HttpRequest req;
     char ip[INET_ADDRSTRLEN];
     if (inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)) != nullptr)
       req.peer_ip = ip;
     std::string start_line;
-    if (read_message(cfd, start_line, req.headers, req.body, false, nullptr)) {
+    Receiver in(cfd, this->limits_.idle_ms, this->limits_.event_ms);
+    if (read_message(in, start_line, req.headers, req.body, HTTP_MAX_EVENT, false, nullptr, choose,
+                     &req.received)) {
       size_t a = start_line.find(' ');
       size_t b = start_line.find(' ', a + 1);
       if (a != std::string::npos) {
@@ -456,6 +570,7 @@ int HttpServer::poll(int timeout_ms, const Handler &handler) {
     ::close(cfd);
     wait_ms = 0;  // drain other waiting connections, then return
   }
+  return handled;  // the rest waits for the next call
 }
 
 }  // namespace sonos_core

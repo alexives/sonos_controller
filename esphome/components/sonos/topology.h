@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "http.h"
+
 namespace sonos_core {
 
 struct Room {
@@ -12,6 +14,7 @@ struct Room {
   std::string ip;
   std::string group_id;
   std::string coordinator;               // uuid of the group coordinator
+  std::string boot_seq;                  // changes when the speaker restarts
   std::vector<std::string> satellites;   // uuids of bonded surrounds and Subs
   bool is_coordinator() const { return this->uuid == this->coordinator; }
 };
@@ -36,5 +39,12 @@ struct Topology {
 // bonded surrounds and Subs and are hidden; members with Invisible="1"
 // (the second speaker of a stereo pair) or IsZoneBridge="1" are hidden.
 bool parse_zone_group_state(const std::string &xml, Topology &out);
+
+// For the body of a GetZoneGroupState reply or a ZoneGroupTopology event,
+// where the ZoneGroupState value is escaped (&lt;ZoneGroup ...). Drops the
+// attributes that parse_zone_group_state() does not read: most of the list,
+// which is too large for the RAM of the Dial with 32 speakers. Text that does
+// not look like such an attribute passes unchanged.
+BodyFilter zone_group_filter();
 
 }  // namespace sonos_core

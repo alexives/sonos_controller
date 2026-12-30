@@ -2,3 +2,5 @@
 # The C6 update uses 2026.10.2 by path
 # (esp-hosted 2.12.13, which an old C6 answers).
 "pipx:esphome" = "2026.12.1"
+# Checks the GitHub workflows: make -C tests lint
+arbitre = "3.2.0"

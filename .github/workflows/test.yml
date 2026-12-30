@@ -1,10 +1,11 @@
-# The tests that need no hardware: make -C tests check, as on a Mac. The
-# release workflow calls this too, so a failed test stops a release.
+# The tests that need no hardware: make -C tests check and make -C tests ui,
+# as on a Mac. The release workflow calls this too, so a failed test stops a
+# release.
 name: Test
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
   workflow_call:
 
@@ -19,8 +20,6 @@ concurrency:
 jobs:
   core:
     name: Tests
-    # A pull request from this repository has its push run already.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -31,6 +30,17 @@ jobs:
 
       - name: Test
         run: make -C tests check
+
+      - name: Dial UI test
+        run: make -C tests ui
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: dial-ui
+          path: tests/build/ui-amd64/out/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@v7
         if: always()
