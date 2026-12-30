@@ -116,6 +116,21 @@ void GenaClient::unsubscribe_all() {
   }
 }
 
+void GenaClient::drop(const std::string &ip) {
+  bool answers = true;
+  for (auto it = this->subs_.begin(); it != this->subs_.end();) {
+    if (it->ip != ip) {
+      ++it;
+      continue;
+    }
+    HttpResponse resp;  // 412 after a restart: it does not know the SID
+    if (answers)
+      answers = http_request(ip, 1400, "UNSUBSCRIBE", service_info(it->service).event, {{"SID", it->sid}}, "", resp,
+                             2000, nullptr);
+    it = this->subs_.erase(it);
+  }
+}
+
 bool GenaClient::is_subscribed(const std::string &ip, Service service) const {
   for (const auto &s : this->subs_)
     if (s.ip == ip && s.service == service)

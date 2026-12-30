@@ -12,6 +12,7 @@ struct Room {
   std::string ip;
   std::string group_id;
   std::string coordinator;               // uuid of the group coordinator
+  std::string boot_seq;                  // changes when the speaker restarts
   std::vector<std::string> satellites;   // uuids of bonded surrounds and Subs
   bool is_coordinator() const { return this->uuid == this->coordinator; }
 };
