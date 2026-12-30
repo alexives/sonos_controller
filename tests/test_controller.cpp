@@ -208,6 +208,11 @@ void test_hidden_and_default_room() {
   CHECK(r.ctl.snapshot().default_room == K);
   r.ctl.set_room_hidden(D, false);
   CHECK(!r.room(D).hidden && !r.group(D).hidden);
+  // A group is hidden when all its rooms are, at once: no step here.
+  r.ctl.set_room_hidden(K, true);
+  CHECK(r.room(K).hidden && !r.group(K).hidden);
+  r.ctl.set_room_hidden(B, true);
+  CHECK(r.room(B).hidden && r.group(K).hidden);
 }
 
 // ---- Commands ----
@@ -674,9 +679,9 @@ void test_threads() {
   CHECK(!r.ctl.hold(true, 50));  // no worker: it gives up
 }
 
-// set_room_hidden() runs on the UI thread and reads the topology, which the
-// worker writes with no lock. The race checker (make tsan TEST=hide_race)
-// stops here.
+// set_room_hidden() runs on the UI thread, so it must not read the topology,
+// which the worker writes with no lock. Only the race checker sees it:
+// make tsan TEST=hide_race.
 void test_hide_race() {
   Rig r;
   r.boot();
@@ -728,7 +733,7 @@ const Test TESTS[] = {
     {"hanging_speaker", test_hanging_speaker},
     {"typed_calls", test_typed_calls},
     {"threads", test_threads},
-    {"hide_race", test_hide_race, "set_room_hidden() reads the topology while the worker writes it (shows with tsan)"},
+    {"hide_race", test_hide_race},
 };
 
 }  // namespace

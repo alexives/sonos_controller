@@ -142,7 +142,8 @@ class Controller {
   void discover_();
   void read_household_(const std::string &household, const std::string &ip);
   bool refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed = nullptr);
-  void rebuild_layout_();  // lock held
+  void rebuild_layout_();  // worker only, lock held
+  void apply_hidden_();    // hidden_ to the rooms and groups of state_; lock held
   void read_room_(const std::string &uuid, const std::string &ip, bool first);
   void read_group_(const std::string &coordinator, const std::string &ip);
   void read_favorites_(const std::string &household, const std::string &ip);

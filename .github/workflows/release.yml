@@ -30,9 +30,9 @@ jobs:
     permissions:
       contents: write   # the GitHub release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -47,13 +47,13 @@ jobs:
 
       # Both caches come from the Firmware workflow on the main branch.
       - name: Cache the ESPHome tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/esphome
           key: esphome-tools-2026.12.1-${{ runner.os }}
 
       - name: Cache the compiled files
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-release-2026.12.1-${{ github.sha }}
@@ -83,7 +83,7 @@ jobs:
           --title "Sonos Panel ${{ steps.v.outputs.version }}"
           --generate-notes
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
@@ -98,4 +98,4 @@ jobs:
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

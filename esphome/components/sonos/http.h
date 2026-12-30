@@ -2,6 +2,7 @@
 // IPv4 literal addresses only: Sonos speakers are always addressed by IP.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -10,6 +11,10 @@
 #include <vector>
 
 namespace sonos_core {
+
+// The largest body that is read, of a reply or an event. The largest known
+// reply (a service description) is 53 KB. A larger body is an error.
+constexpr size_t HTTP_MAX_BODY = 256 * 1024;
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
@@ -69,7 +74,7 @@ class HttpServer {
   // Waits up to `timeout_ms` for connections and handles each one.
   // Returns the number of requests handled.
   int poll(int timeout_ms, const Handler &handler);
-  // Requests that could not be read (cut short, or too large for the RAM).
+  // Requests that could not be read (cut short, over a limit, or too large for the RAM).
   uint32_t failed() const { return this->failed_; }
 
  private:
