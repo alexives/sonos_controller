@@ -1,4 +1,4 @@
-// Tests of the mDNS packet parser. No packet reaches the network.
+// Tests of the mDNS and SSDP packet parsers. No packet reaches the network.
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -120,12 +120,73 @@ static void test_limits() {
   CHECK(text <= MdnsRecords::MAX_BYTES && grow.bytes <= MdnsRecords::MAX_BYTES);
 }
 
+static std::string ssdp_reply(const std::string &host, const std::string &uuid, const std::string &household) {
+  return "HTTP/1.1 200 OK\r\nLOCATION: http://" + host + ":1400/xml/device_description.xml\r\n" +
+         "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\nUSN: uuid:" + uuid +
+         "::urn:schemas-upnp-org:device:ZonePlayer:1\r\n" +
+         (household.empty() ? "" : "X-RINCON-HOUSEHOLD: " + household + "\r\n") + "\r\n";
+}
+
+static size_t text_size(const std::vector<DiscoveredPlayer> &players) {
+  size_t n = 0;
+  for (const auto &p : players)
+    n += p.ip.size() + p.uuid.size() + p.household.size();
+  return n;
+}
+
+static void test_ssdp_reply() {
+  std::vector<DiscoveredPlayer> p;
+  parse_ssdp_reply(ssdp_reply("10.0.0.7", "RINCON_347E5CAAAAAA01400", ""), "10.0.0.9", p);
+  CHECK(p.size() == 1 && p[0].ip == "10.0.0.7" && p[0].uuid == "RINCON_347E5CAAAAAA01400" && p[0].household.empty());
+  // A second reply from the player adds what the first did not say.
+  parse_ssdp_reply(ssdp_reply("10.0.0.7", "RINCON_347E5CAAAAAA01400", "Sonos_H1"), "10.0.0.9", p);
+  CHECK(p.size() == 1 && p[0].household == "Sonos_H1");
+  parse_ssdp_reply("HTTP/1.1 200 OK\r\nST: ZonePlayer", "10.0.0.9", p);  // cut off: no LOCATION
+  CHECK(p.size() == 2 && p[1].ip == "10.0.0.9" && p[1].uuid.empty());
+  parse_ssdp_reply("HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.5/\r\nST: upnp:rootdevice\r\n\r\n", "10.0.0.5", p);
+  CHECK(p.size() == 2);
+}
+
+static void test_ssdp_limits() {
+  const std::string ok(253, 'x'), longer(254, 'x');
+  std::vector<DiscoveredPlayer> p;
+  parse_ssdp_reply(ssdp_reply(ok, ok, ok), "10.0.0.9", p);
+  CHECK(p.size() == 1);
+  parse_ssdp_reply(ssdp_reply(longer, "u", "h"), "10.0.0.9", p);
+  parse_ssdp_reply(ssdp_reply("a", longer, "h"), "10.0.0.9", p);
+  parse_ssdp_reply(ssdp_reply("a", "u", longer), "10.0.0.9", p);
+  CHECK(p.size() == 1);
+
+  // 64 players fit; past the limit only new players are ignored.
+  p.clear();
+  for (int i = 0; i < 1000; i++) {
+    parse_ssdp_reply(ssdp_reply("p" + std::to_string(i), "RINCON_347E5CAAAAAA01400", ""), "10.0.0.9", p);
+    CHECK(i >= 64 || p.size() == static_cast<size_t>(i) + 1);
+  }
+  CHECK(p.size() == MdnsRecords::MAX_INSTANCES);
+  parse_ssdp_reply(ssdp_reply("p0", "u", "Sonos_H1"), "10.0.0.9", p);
+  CHECK(p[0].household == "Sonos_H1");
+
+  // The limit on bytes, for new players and for what a known one adds.
+  std::vector<DiscoveredPlayer> big, grow;
+  for (int i = 0; i < 1000; i++)
+    parse_ssdp_reply(ssdp_reply("p" + std::to_string(i), ok, ok), "10.0.0.9", big);
+  CHECK(text_size(big) > MdnsRecords::MAX_BYTES / 2 && text_size(big) <= MdnsRecords::MAX_BYTES);
+  for (int i = 0; i < 120; i++)
+    parse_ssdp_reply(ssdp_reply("p" + std::to_string(i), "", ""), "10.0.0.9", grow);
+  for (int i = 0; i < 120; i++)
+    parse_ssdp_reply(ssdp_reply("p" + std::to_string(i), ok, ok), "10.0.0.9", grow);
+  CHECK(grow.size() == 120 && text_size(grow) <= MdnsRecords::MAX_BYTES);
+}
+
 int main(int argc, char **argv) {
   const Test tests[] = {
       {"mdns_answer", test_answer},
       {"mdns_name_length", test_name_length},
       {"mdns_64_players_fit", test_64_players_fit},
       {"mdns_limits", test_limits},
+      {"ssdp_reply", test_ssdp_reply},
+      {"ssdp_limits", test_ssdp_limits},
   };
   return run_tests(tests, argc > 1 ? argv[1] : nullptr);
 }

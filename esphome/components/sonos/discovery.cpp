@@ -232,6 +232,10 @@ void merge(std::vector<DiscoveredPlayer> &into, const DiscoveredPlayer &p) {
   into.push_back(p);
 }
 
+size_t player_bytes(const DiscoveredPlayer &p) {
+  return RECORD_BYTES + p.ip.size() + p.uuid.size() + p.household.size();
+}
+
 }  // namespace
 
 std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) {
@@ -280,6 +284,52 @@ std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) 
   return out;
 }
 
+void parse_ssdp_reply(const std::string &s, const std::string &from, std::vector<DiscoveredPlayer> &players) {
+  if (s.find("ZonePlayer") == std::string::npos)
+    return;
+  DiscoveredPlayer p;
+  p.ip = from;
+  size_t pos = 0;
+  while (pos < s.size()) {
+    size_t eol = s.find("\r\n", pos);
+    std::string line = s.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+    pos = eol == std::string::npos ? s.size() : eol + 2;
+    size_t colon = line.find(':');
+    if (colon == std::string::npos)
+      continue;
+    std::string key = line.substr(0, colon);
+    for (auto &c : key)
+      c = static_cast<char>(toupper(c));
+    std::string val = line.substr(colon + 1);
+    val.erase(0, val.find_first_not_of(' '));
+    if (key == "X-RINCON-HOUSEHOLD") {
+      p.household = val;
+    } else if (key == "USN") {
+      // uuid:RINCON_...::urn:...
+      size_t a = val.find("uuid:");
+      size_t b = val.find("::");
+      if (a != std::string::npos)
+        p.uuid = val.substr(a + 5, b == std::string::npos ? std::string::npos : b - a - 5);
+    } else if (key == "LOCATION") {
+      std::string host, path;
+      uint16_t port;
+      if (parse_url(val, host, port, path))
+        p.ip = host;
+    }
+  }
+  if (p.ip.size() > MAX_NAME || p.uuid.size() > MAX_NAME || p.household.size() > MAX_NAME)
+    return;
+  // The same limits as for the mDNS records.
+  size_t bytes = player_bytes(p);
+  bool known = false;
+  for (const auto &q : players) {
+    bytes += player_bytes(q);
+    known |= q.ip == p.ip;
+  }
+  if (bytes <= MdnsRecords::MAX_BYTES && (known || players.size() < MdnsRecords::MAX_INSTANCES))
+    merge(players, p);
+}
+
 std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) {
   std::vector<DiscoveredPlayer> out;
   int fd = open_udp(error);
@@ -293,39 +343,7 @@ std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) 
       "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n";
   send_to(fd, "239.255.255.250", 1900, msg);
   auto handle = [&](const uint8_t *pkt, size_t len, const std::string &from) {
-    std::string s(reinterpret_cast<const char *>(pkt), len);
-    DiscoveredPlayer p;
-    p.ip = from;
-    size_t pos = 0;
-    while (pos < s.size()) {
-      size_t eol = s.find("\r\n", pos);
-      std::string line = s.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
-      pos = eol == std::string::npos ? s.size() : eol + 2;
-      size_t colon = line.find(':');
-      if (colon == std::string::npos)
-        continue;
-      std::string key = line.substr(0, colon);
-      for (auto &c : key)
-        c = static_cast<char>(toupper(c));
-      std::string val = line.substr(colon + 1);
-      val.erase(0, val.find_first_not_of(' '));
-      if (key == "X-RINCON-HOUSEHOLD") {
-        p.household = val;
-      } else if (key == "USN") {
-        // uuid:RINCON_...::urn:...
-        size_t a = val.find("uuid:");
-        size_t b = val.find("::");
-        if (a != std::string::npos)
-          p.uuid = val.substr(a + 5, b == std::string::npos ? std::string::npos : b - a - 5);
-      } else if (key == "LOCATION") {
-        std::string host, path;
-        uint16_t port;
-        if (parse_url(val, host, port, path))
-          p.ip = host;
-      }
-    }
-    if (s.find("ZonePlayer") != std::string::npos)
-      merge(out, p);
+    parse_ssdp_reply(std::string(reinterpret_cast<const char *>(pkt), len), from, out);
   };
   int64_t half = now_ms() + timeout_ms / 2;
   receive_until(fd, half, handle);

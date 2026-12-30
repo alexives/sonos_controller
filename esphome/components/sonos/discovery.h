@@ -38,6 +38,10 @@ void parse_mdns(const uint8_t *pkt, size_t len, const std::string &from, MdnsRec
 // `timeout_ms`. Players come from the A and SRV records.
 std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error = nullptr);
 
+// Adds the player of one SSDP search reply, sent by `from`, with the limits of
+// MdnsRecords. Ignores devices that are not a ZonePlayer.
+void parse_ssdp_reply(const std::string &msg, const std::string &from, std::vector<DiscoveredPlayer> &players);
+
 // Sends SSDP M-SEARCH for urn:schemas-upnp-org:device:ZonePlayer:1 (twice)
 // and collects replies for `timeout_ms`.
 std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error = nullptr);
