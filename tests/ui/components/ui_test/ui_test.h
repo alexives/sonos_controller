@@ -45,7 +45,9 @@ class UiTest : public Component {
   int shown(const std::string &text);
   // The same for labels with this text in them.
   int shown_part(const std::string &text);
-  // Waits until `ok` is true; false after 10 s.
+  // Waits until `ok` is true; false after 10 s. After a failed CHECK it looks
+  // only once: a broken home screen fails every test, and all their waits
+  // together would pass the time limit of CI.
   bool until(const std::function<bool()> &ok);
   // Waits until the first events of the speakers are over: each one redraws
   // the screen, and would hide that a later one does not.

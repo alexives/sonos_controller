@@ -71,6 +71,7 @@ def run(program: Path, env: dict[str, str]) -> tuple[int | str, str]:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(line_buffering=True)  # each line at once, also in CI
     device, program, out = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
     out.mkdir(parents=True, exist_ok=True)
     coverage = out / "coverage.json"

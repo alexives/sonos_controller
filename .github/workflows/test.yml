@@ -37,8 +37,9 @@ jobs:
       - name: Coverage of everything
         run: make -C tests report
 
+      # Also when the time limit stops the job.
       - uses: actions/upload-artifact@v7
-        if: failure()
+        if: always()
         with:
           name: ui
           path: tests/build/ui-amd64/out/

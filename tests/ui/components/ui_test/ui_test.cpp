@@ -146,6 +146,8 @@ int UiTest::shown_part(const std::string &text) {
 }
 
 bool UiTest::until(const std::function<bool()> &ok) {
+  if (g_fail != 0)
+    return ok();
   const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (std::chrono::steady_clock::now() < end) {
     if (ok())

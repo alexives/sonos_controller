@@ -70,7 +70,9 @@ UI_DOCKER = docker run --rm --platform linux/$(UI_ARCH) --user "$(shell id -u):$
 
 DEVICES := dial panel
 
-ui: $(addprefix ui-,$(DEVICES))
+# One after the other, also with -j: both builds write to the same cache.
+ui:
+	@for d in $(DEVICES); do $(MAKE) --no-print-directory ui-$$d || exit 1; done
 
 $(addprefix ui-,$(DEVICES)): ui-%:
 	@mkdir -p $(UI_DIR)
