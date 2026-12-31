@@ -343,11 +343,23 @@ UI_TEST(photos_offline_mark) {
     wifi::global_wifi_component->connected = false;
   });
   CHECK(see("Offline") && photos_on());
+  // The Sonos worker rests too: a speaker gets no reply to its event. The
+  // worker can still be in its last step for the first ones.
+  t->net.take_stats();
+  size_t song = 1;
+  CHECK(t->until([&] {
+    song = 3 - song;
+    t->net.play_track(K, song);
+    return t->until([] { return t->net.idle(); }) && t->net.take_stats().lost != 0;
+  }));
   t->on_main([] {
     chip::online = true;
     wifi::global_wifi_component->connected = true;
   });
   CHECK(gone("Offline") && photos_on());
+  // With the WiFi back, the line follows the speakers again.
+  t->net.play_track(K, 0);
+  CHECK(see("Kitchen + Bath \u00B7 First"));
 }
 
 // ---- How they end ----
