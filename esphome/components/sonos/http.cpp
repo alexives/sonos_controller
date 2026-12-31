@@ -62,12 +62,15 @@ bool send_all(int fd, const std::string &data) {
   return true;
 }
 
+// Sets errno when it fails.
 bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
   int flags = fcntl(fd, F_GETFL, 0);
   fcntl(fd, F_SETFL, flags | O_NONBLOCK);
   int rc = ::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
   if (rc < 0 && errno != EINPROGRESS) {
+    const int err = errno;
     fcntl(fd, F_SETFL, flags);
+    errno = err;
     return false;
   }
   if (rc < 0) {
@@ -77,7 +80,9 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
     timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
     rc = select(fd + 1, nullptr, &wfds, nullptr, &tv);
     if (rc <= 0) {
+      const int err = rc == 0 ? ETIMEDOUT : errno;
       fcntl(fd, F_SETFL, flags);
+      errno = err;
       return false;
     }
     int err = 0;
@@ -85,6 +90,7 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
     getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
     if (err != 0) {
       fcntl(fd, F_SETFL, flags);
+      errno = err;
       return false;
     }
   }
@@ -374,6 +380,8 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
   return true;
 }
 
+thread_local HttpObserver *t_observer = nullptr;
+
 #ifdef SONOS_TEST_HOOKS
 HttpRoute &route_for_test() {
   static HttpRoute route;
@@ -387,14 +395,32 @@ HttpRoute &route_for_test() {
 void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(route); }
 #endif
 
-bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
+void set_http_observer(HttpObserver *observer) { t_observer = observer; }
+
+// No route: this device has no network. lwIP gives EHOSTUNREACH for that, and
+// a timeout for a host that is gone. Other systems give EHOSTUNREACH for both.
+// No memory: lwIP could not queue the packet. ECONNABORTED: the interface lost
+// its address.
+bool http_own_fault(int err) {
+#ifdef ESP_PLATFORM
+  if (err == EHOSTUNREACH)
+    return true;
+#endif
+  return err == ENETUNREACH || err == ENETDOWN || err == ENOMEM || err == ENOBUFS ||
+         err == ECONNABORTED;
+}
+
+namespace {
+
+bool send_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms,
-                  std::string *error, BodyFilter filter) {
+                  std::string *error, BodyFilter filter, HttpOutcome &outcome) {
   out = HttpResponse{};
   std::string to_host = host;
   uint16_t to_port = port;
 #ifdef SONOS_TEST_HOOKS
   if (route_for_test() && !route_for_test()(to_host, to_port)) {
+    outcome = HttpOutcome::NO_ANSWER;
     set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");
     return false;
   }
@@ -411,11 +437,15 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
     set_error(error, "socket failed");
     return false;
   }
+  errno = 0;
   if (!connect_timeout(fd, addr, timeout_ms)) {
+    if (!http_own_fault(errno))
+      outcome = HttpOutcome::NO_ANSWER;
     ::close(fd);
     set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");
     return false;
   }
+  outcome = HttpOutcome::NO_ANSWER;
   set_timeouts(fd, timeout_ms);
 
   std::string req = method + " " + path + " HTTP/1.1\r\n";
@@ -427,7 +457,10 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   req += "\r\n";
   req += body;
+  errno = 0;
   if (!send_all(fd, req)) {
+    if (http_own_fault(errno))
+      outcome = HttpOutcome::NOT_SENT;
     ::close(fd);
     set_error(error, "send failed");
     return false;
@@ -435,8 +468,13 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
 
   Receiver in(fd, timeout_ms, 2 * timeout_ms);
   std::string status_line;
+  errno = 0;
   bool ok = read_message(in, status_line, out.headers, out.body, HTTP_MAX_BODY, true, error,
                          [&](const std::map<std::string, std::string> &) { return std::move(filter); });
+  if (ok || !status_line.empty())  // it is set when the whole head is there
+    outcome = HttpOutcome::ANSWER;
+  else if (http_own_fault(errno))
+    outcome = HttpOutcome::NOT_SENT;
   ::close(fd);
   if (!ok)
     return false;
@@ -448,6 +486,19 @@ bool http_request(const std::string &host, uint16_t port, const std::string &met
   }
   out.status = atoi(status_line.c_str() + sp + 1);
   return true;
+}
+
+}  // namespace
+
+bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
+                  const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms,
+                  std::string *error, BodyFilter filter) {
+  HttpOutcome outcome = HttpOutcome::NOT_SENT;
+  const bool ok = send_request(host, port, method, path, headers, body, out, timeout_ms, error, std::move(filter), outcome);
+  out.outcome = outcome;
+  if (t_observer != nullptr)
+    t_observer->on_http(host, outcome);
+  return ok;
 }
 
 bool parse_url(const std::string &url, std::string &host, uint16_t &port, std::string &path) {

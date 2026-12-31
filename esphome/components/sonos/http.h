@@ -32,7 +32,14 @@ using BodyFilter = std::function<void(std::string &piece)>;
 
 using Headers = std::vector<std::pair<std::string, std::string>>;
 
+enum class HttpOutcome : uint8_t {
+  ANSWER,     // a reply, also an HTTP error or a body that is cut short
+  NO_ANSWER,  // no connection, or no reply in time
+  NOT_SENT,   // a fault on this side, such as no network or no RAM: says nothing about the host
+};
+
 struct HttpResponse {
+  HttpOutcome outcome = HttpOutcome::NOT_SENT;
   int status = 0;
   std::map<std::string, std::string> headers;  // keys in lower case
   std::string body;
@@ -51,6 +58,19 @@ struct HttpResponse {
 bool http_request(const std::string &host, uint16_t port, const std::string &method, const std::string &path,
                   const Headers &headers, const std::string &body, HttpResponse &out, int timeout_ms = 4000,
                   std::string *error = nullptr, BodyFilter filter = nullptr);
+
+// Gets the outcome of every http_request() that its thread makes. nullptr:
+// none. The call comes before http_request() returns.
+class HttpObserver {
+ public:
+  virtual void on_http(const std::string &host, HttpOutcome outcome) = 0;
+
+ protected:
+  ~HttpObserver() = default;
+};
+void set_http_observer(HttpObserver *observer);
+// Whether a socket error means NOT_SENT. Public for the tests.
+bool http_own_fault(int err);
 
 #ifdef SONOS_TEST_HOOKS
 // Tests send requests for a speaker's address to a local port. The function

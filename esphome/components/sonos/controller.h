@@ -50,11 +50,20 @@ struct ControllerConfig {
   uint16_t event_port = 1401;  // 0: any free port
   uint32_t poll_interval_ms = 10000;
   uint32_t offline_after_ms = 270000;
-  uint32_t probe_after_ms = 120000;  // a room this long without activity gets a GetVolume
+  uint32_t probe_after_ms = 30000;  // a room this long without activity gets a GetVolume
+  // A room that did not answer is asked again after this time. No answer then
+  // either: it is offline.
+  uint32_t confirm_after_ms = 5000;
+  // An offline room is asked this often. A speaker that starts says so (SSDP,
+  // topology), so this is for messages that got lost.
+  uint32_t offline_probe_ms = 60000;
+  // The wait after an offline room that is still gone. Each one holds the
+  // worker for 4 s, so this keeps it to 20% of the time.
+  uint32_t offline_gap_ms = 20000;
   bool listen_ssdp = true;           // ssdp:byebye marks a room offline at once
 };
 
-class Controller {
+class Controller : private HttpObserver {
  public:
   using LogFn = std::function<void(LogLevel, const char *)>;
 
@@ -75,6 +84,9 @@ class Controller {
   // ---- Worker thread ----
   void start();  // opens the event server and the SSDP listener
   void step();   // one pass; waits up to 200 ms for events
+  // In place of step() while this device has no network. Nobody could be heard
+  // in that time, so the silence of a room counts from the next step.
+  void no_network() { this->paused_ = true; }
   void stop();   // unsubscribes everything
   // Any thread: the worker waits between two steps until hold(false), so that
   // something else can use the RAM it needs for its messages. Returns once
@@ -154,12 +166,22 @@ class Controller {
   bool sync_subscriptions_(const std::string &only_ip = "");
   // A speaker that restarted forgot its subscriptions: subscribe and read
   // again. One room per call, so that commands run in between.
-  void run_recovery_();
+  // Returns false when no room was due.
+  bool run_recovery_();
   void handle_event_(const GenaEvent &ev);
   void handle_ssdp_(const SsdpNotify &n);
   void poll_unsubscribed_();
-  void check_liveness_();
+  // Reads the volume of the one room that is due most: a quiet one, one that
+  // did not answer, or an offline one.
+  void probe_();
+  void check_silence_();  // offline_after_ms, the last limit
+  // These three only change maps and state_: no network call, so no loop.
   void seen_(const std::string &ip);  // activity from a speaker
+  void on_http(const std::string &host, HttpOutcome outcome) override;
+  void set_offline_(const std::string &uuid, const char *why, bool keep_volume = false);
+  // The speakers of offline rooms. Only probe_() and commands call them: the
+  // return of a room subscribes and reads again.
+  std::set<std::string> offline_ips_();
   void set_alarm_running_(const std::string &coordinator, const std::string &ip, bool running, bool snooze);
   void derive_group_(GroupState &g, const GroupRaw &raw);  // lock held
 
@@ -192,6 +214,13 @@ class Controller {
   std::map<std::string, std::string> household_of_uuid_;
   std::map<std::string, Topology> topology_;            // by household
   std::map<std::string, int64_t> last_seen_;            // room uuid -> ms
+  std::map<std::string, int64_t> last_probe_;           // room uuid -> ms of its last volume read, or when it went offline
+  std::map<std::string, int64_t> confirm_at_;           // room uuid that did not answer -> ms; an answer takes it away
+  int64_t last_offline_probe_ = 0;
+  bool answered_ = true;  // the last request got a reply
+  std::set<std::string> silent_ips_;  // speakers that did not answer their last request
+  std::set<std::string> fixed_open_;  // room uuids whose GetOutputFixed got no answer yet
+  std::string recovering_;            // room uuid in run_recovery_()
   std::map<std::string, std::string> favorites_update_;  // household -> last FavoritesUpdateID event value
   std::set<std::string> room_subscribed_;               // room uuids with RenderingControl events
   struct Recovery {
@@ -204,6 +233,8 @@ class Controller {
   int64_t last_poll_ = 0;
   int64_t last_resubscribe_ = 0;
   int64_t last_liveness_ = 0;
+  bool paused_ = false;       // no_network() since the last step
+  int64_t silence_from_ = 0;  // offline_after_ms counts from here at the earliest
   bool started_ = false;
   bool discovered_ = false;
 };
