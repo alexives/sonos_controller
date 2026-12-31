@@ -268,6 +268,14 @@ bool decode_jpeg(const ReadFn &read, Target &t, std::string &error) {
   jpeg->setUserPointer(&job);
   jpeg->setPixelType(RGB565_LITTLE_ENDIAN);
   const int w = jpeg->getWidth(), h = jpeg->getHeight();
+  if (w <= 0 || h <= 0) {
+    error = "JPEG: no size";
+    return false;
+  }
+  if (w > INT16_MAX || h > INT16_MAX) {  // sx and sy
+    error = "JPEG: too large";
+    return false;
+  }
   // The decoder can give 1/2, 1/4 or 1/8 of the size for much less work.
   int scale = 1, option = 0;
   while (scale < 8 && std::min(w, h) / (scale * 2) >= t.size)

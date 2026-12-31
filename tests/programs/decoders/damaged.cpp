@@ -1,6 +1,7 @@
 // Files that are cut off, wrong or not pictures. asan and ubsan look on: a
 // damaged file can show damaged, but it must not read or write too far.
 #include <cstdint>
+#include <utility>
 
 #include "decode.h"
 #include "make_jpeg.h"
@@ -94,8 +95,8 @@ TEST(png_cut_off) {
     CHECK(whole.ok);
     // The compressed data ends before its checksum (4), the chunk's checksum
     // (4) and IEND (12). The last bytes of it can be done without: zeros stand
-    // in for them, and can read as a copy of many bytes (see the quarantined
-    // test below).
+    // in for them, but only where the decoder looks ahead (see the test
+    // below).
     const size_t data_end = file.size() - 20;
     int accepted_short = 0, wrong_error = 0, lost = 0;
     for (size_t n = 0; n <= file.size(); n++) {
@@ -119,23 +120,29 @@ TEST(png_cut_off) {
   }
 }
 
-// Zeros stand in for the end of the file, and they can complete a copy that
-// fills the rest of the picture.
-TEST_QUARANTINED(png_cut_off_near_the_end, "a PNG cut off shortly before its end can be taken as whole") {
-  png::Spec s;
-  s.w = 40;
-  s.h = 30;
-  s.idat = 100;
-  s.pack = png::FIXED;
-  s.at = png::noisy;
-  const std::string file = png::make(s);
-  const auto whole = decode(file);
-  int wrong = 0;
-  for (size_t n = 0; n < file.size(); n++) {
-    const auto d = decode(file.substr(0, n));
-    wrong += d.ok && d.px != whole.px;
+// Zeros stand in for the end of the file while the decoder looks ahead. They
+// are no part of the picture: they could complete a copy that fills the rest.
+TEST(png_cut_off_near_the_end) {
+  for (png::Pack pack : {png::STORED, png::FIXED, png::DYNAMIC}) {
+    png::Spec s;
+    s.w = 40;
+    s.h = 30;
+    s.idat = 100;
+    s.pack = pack;
+    s.at = png::noisy;
+    const std::string file = png::make(s);
+    const auto whole = decode(file);
+    int wrong = 0, wrong_error = 0;
+    for (size_t n = 60; n < file.size(); n++) {
+      for (const bool cut : {false, true}) {
+        const auto d = decode(file.substr(0, n), 700, cut);
+        wrong += d.ok && d.px != whole.px;
+        if (!d.ok && n + 30 > file.size())
+          wrong_error += d.error != (cut ? "the download stopped" : "PNG: the file ends early");
+      }
+    }
+    CHECK(whole.ok && wrong == 0 && wrong_error == 0);
   }
-  CHECK(whole.ok && wrong == 0);
 }
 
 TEST(jpeg_cut_off) {
@@ -233,9 +240,21 @@ TEST(png_very_wide_and_very_tall) {
   d = decode(png::make(s));
   CHECK(d.ok && d.at(48, 48) == rgb565(255, 0, 0));
   // A very large picture of which there is only the start.
-  s.w = 4096;
-  const std::string file = png::header(4096, 65535, 16, 6) + png::chunk("IDAT", png::zlib("\0\0\0", png::STORED));
-  CHECK(refused(file, "PNG: the file ends early"));
+  const std::string start = png::chunk("IDAT", png::zlib("\0\0\0", png::STORED));
+  CHECK(refused(png::header(4096, 4096, 16, 6) + start, "PNG: the file ends early"));
+}
+
+// More pixels than any album art has. Refused by its header, before anything
+// is allocated.
+TEST(png_too_many_pixels) {
+  const std::string start = png::chunk("IDAT", png::zlib("\0\0\0", png::STORED));
+  const std::pair<uint32_t, uint32_t> sizes[] = {{4096, 4097}, {4096, 65535}, {300, 65535}};
+  for (const auto &[w, h] : sizes) {
+    g_allocs.reset();
+    const auto d = decode(png::header(w, h, 8, 6) + start);
+    CHECK(!d.ok && d.error == "PNG: too large" && d.asked == 0 && g_allocs.sizes.empty());
+  }
+  CHECK(refused(png::header(256, 65535, 8, 6) + start, "PNG: the file ends early"));
 }
 
 TEST(png_bad_chunks) {
@@ -516,20 +535,32 @@ TEST(jpeg_wrong_sizes) {
   }
 }
 
-TEST_QUARANTINED(jpeg_very_wide, "the right part of a JPEG wider than about 33000 pixels per 96 of height is empty") {
+// Columns and rows are 16-bit numbers with a sign: 32767 is the most.
+TEST(jpeg_very_wide_and_very_tall) {
   jpg::Spec s;
-  s.w = 65535;
   s.h = 96;
   s.at = [](int, int) { return 0xFF0000; };
+  s.w = 32767;
   const auto d = decode(jpg::make(s));
-  CHECK(d.ok && near(d.at(90, 48), rgb565(255, 0, 0)));
+  CHECK(d.ok && near(d.at(5, 48), rgb565(255, 0, 0)) && near(d.at(90, 48), rgb565(255, 0, 0)));
+  s.w = 32768;
+  CHECK(refused(jpg::make(s), "JPEG: too large"));
+  s.w = 65535;
+  CHECK(refused(jpg::make(s), "JPEG: too large"));
+  s.w = 96;
+  s.h = 32768;
+  CHECK(refused(jpg::make(s), "JPEG: too large"));
 }
 
-TEST_QUARANTINED(jpeg_of_no_size, "a JPEG of width or height 0 gives an empty picture and no error") {
-  std::string file = jpg::make({});
+TEST(jpeg_of_no_size) {
+  const std::string file = jpg::make({});
   const size_t frame = file.find("\xFF\xC0");
-  file[frame + 7] = file[frame + 8] = 0;
-  CHECK(!decode(file).ok);
+  for (const int at : {5, 7}) {  // the height, the width
+    std::string none = file;
+    none[frame + at] = none[frame + at + 1] = 0;
+    const auto d = decode(none);
+    CHECK(!d.ok && !d.error.empty());
+  }
 }
 
 // A frame header whose length does not fit its components is refused.
