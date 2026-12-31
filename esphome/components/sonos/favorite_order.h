@@ -29,7 +29,7 @@ class FavoriteOrder {
   void load(const std::vector<Place> &saved);
   // `wanted`: each key once. `known`: what the speakers have now. A key that
   // has a place and is not in `wanted` stays behind the one that it follows
-  // now. Above MAX, the unknown ones that were away longest go first. False
+  // now, but a known one goes when `wanted` is full. Above MAX, the unknown ones that were away longest go first. False
   // when the order was the same before.
   bool set(const std::vector<uint32_t> &wanted, const std::vector<uint32_t> &known);
   void clear() { std::vector<Place>().swap(this->places_); }

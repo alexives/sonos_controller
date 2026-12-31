@@ -310,6 +310,12 @@ void PanelSettings::loop() {
   for (const auto &c : changes)
     this->apply_(c.first, c.second);
   const bool order_ok = new_order && this->set_favorite_order(order);
+  if (order_ok) {
+    // With no RAM for the new data the page must not get the old order: no
+    // data, and it keeps what it shows.
+    LockGuard guard(this->io_lock_);
+    std::string().swap(this->state_cache_);
+  }
 #ifdef USE_UPDATE
   if (millis() - this->last_update_check_ > 60000) {
     this->last_update_check_ = millis();
@@ -521,7 +527,11 @@ bool PanelSettings::save_favorite_order_() {
     so->keys[so->count] = p.key;
     so->missed[so->count++] = p.missed;
   }
-  return this->order_pref_.save(so.get()) && global_preferences->sync();
+  if (this->order_pref_.save(so.get()) && global_preferences->sync())
+    return true;
+  // sync() also fails when it cannot write a setting of another component.
+  auto now = std::make_unique<StoredOrder>();
+  return this->order_pref_.load(now.get()) && memcmp(now.get(), so.get(), sizeof(StoredOrder)) == 0;
 }
 
 void PanelSettings::save_() {

@@ -51,6 +51,7 @@ struct Nvs {
   std::mutex lock;
   std::map<uint32_t, std::vector<uint8_t>> blobs;
   bool full = false;  // save() fails
+  std::atomic<bool> fail_sync{false};  // sync() says no, as when another component's setting is not written
 };
 inline Nvs nvs;
 

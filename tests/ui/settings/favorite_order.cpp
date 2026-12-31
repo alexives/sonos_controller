@@ -3,7 +3,9 @@
 
 #include <algorithm>
 
+#include "esphome/components/sonos/memory.h"
 #include "esphome/components/sonos/model.h"
+#include "esphome/core/preferences.h"
 
 using namespace settings;
 using esphome::panel_settings::PanelSettings;
@@ -322,6 +324,38 @@ UI_TEST(order_not_saved) {
   }
   chip::nvs.full = false;
   CHECK(send(d, keys({NEWS, RADIO, MIX})).status == 200);
+}
+
+// Another component's setting is not written, but the order is: a restart
+// gives the new one, so the page and the screens have it too.
+UI_TEST(order_saved_but_not_another_setting) {
+  Device d;
+  d.start();
+  favorites({RADIO, MIX, NEWS});
+  chip::nvs.fail_sync = true;
+  CHECK(!esphome::global_preferences->sync());
+  CHECK(send(d, keys({NEWS, RADIO, MIX})).status == 200);
+  CHECK(on_screen(d) == Uris({NEWS, RADIO, MIX}));
+  Device again(KEEP);
+  again.start();
+  CHECK(on_screen(again) == Uris({NEWS, RADIO, MIX}));
+  // Not written at all: the old one stays.
+  chip::nvs.full = true;
+  CHECK(send(d, "sonos").status == 500);
+  CHECK(on_screen(d) == Uris({NEWS, RADIO, MIX}));
+}
+
+// Saved, but no RAM for the new data: the page gets none, not the old order.
+UI_TEST(order_saved_short_of_ram) {
+  Device d;
+  d.start();
+  favorites({RADIO, MIX});
+  CHECK(on_page(d.state()) == Uris({RADIO, MIX}));
+  sonos_core::memory_for_test = [](size_t, size_t) { return false; };
+  CHECK(send(d, keys({MIX, RADIO})).status == 200);
+  CHECK(d.get("/api/state").body.empty());
+  sonos_core::memory_for_test = nullptr;
+  CHECK(on_page(d.state()) == Uris({MIX, RADIO}));
 }
 
 // The main loop does not run: the reply says so, and the order does not come later.

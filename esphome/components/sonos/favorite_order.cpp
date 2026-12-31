@@ -25,8 +25,12 @@ bool FavoriteOrder::set(const std::vector<uint32_t> &wanted, const std::vector<u
   size_t at = 0;  // behind the key that came before in the old order
   for (const Place &p : this->places_) {
     auto same = std::find_if(next.begin(), next.end(), [&p](const Place &n) { return n.key == p.key; });
-    if (same == next.end())
+    if (same == next.end()) {
+      // A full list has no room to name one that the user moved out of it.
+      if (wanted.size() >= MAX && std::find(known.begin(), known.end(), p.key) != known.end())
+        continue;
       same = next.insert(next.begin() + at, p);
+    }
     same->missed = p.missed;
     at = same - next.begin() + 1;
   }

@@ -1242,6 +1242,10 @@ static void test_favorite_order() {
   CHECK(keys_of(order) == Keys({4, 5, 1, 2, 3}));
   // The first one has none before it.
   CHECK(order.set({3, 5, 2}, {2, 3, 5}) && keys_of(order) == Keys({4, 3, 5, 1, 2}));
+  // The same for one that is there, but that an old page does not know.
+  order.clear();
+  CHECK(order.set({1, 2, 3, 4}, {1, 2, 3, 4}) && order.set({4, 1, 3}, {1, 2, 3, 4}));
+  CHECK(keys_of(order) == Keys({4, 1, 2, 3}));
   order.clear();
   CHECK(order.empty() && order.set({1}, {}));
 
@@ -1276,6 +1280,23 @@ static void test_favorite_order() {
   CHECK(wanted.size() == max && order.set(wanted, known));
   now = keys_of(order);
   CHECK(now.size() == max && now[0] == 2000 && has(1000) && !has(1001));
+  // In a longer list one can leave the places. It must not come back to its old one.
+  order.clear();
+  known = numbers(0, 300);
+  CHECK(order.set(numbers(0, max), known));
+  wanted = numbers(0, max + 1);
+  wanted.erase(wanted.begin() + 10);  // moved down to 280
+  CHECK(order.set(wanted, known) && keys_of(order) == wanted);
+  CHECK(sorted(known)[max] == 10 && sorted(known)[10] == 11);
+  // Two that went away at the same time: the last one goes.
+  order.clear();
+  CHECK(order.set(numbers(0, max), numbers(0, max)));
+  known = numbers(2, max);
+  known.push_back(3000);
+  wanted = known;
+  CHECK(wanted.size() == max - 1 && order.set(wanted, known));
+  now = keys_of(order);
+  CHECK(now.size() == max && has(0) && !has(1) && has(3000));
   // One that came back is as new as the others.
   order.clear();
   CHECK(order.set({1, 2, 3}, {2, 3}) && order.set({1, 3, 2}, {3}));

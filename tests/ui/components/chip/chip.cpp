@@ -57,6 +57,11 @@ extern "C" bool __wrap__ZNK7esphome4host21HostPreferenceBackend4loadEPhm(const H
   return true;
 }
 
+extern "C" bool __real__ZN7esphome4host15HostPreferences4syncEv(void *);
+extern "C" bool __wrap__ZN7esphome4host15HostPreferences4syncEv(void *self) {
+  return !chip::nvs.fail_sync && __real__ZN7esphome4host15HostPreferences4syncEv(self);
+}
+
 // ---------------------------------------------------------------- flash
 
 static bool in_range(size_t offset, size_t size) {
