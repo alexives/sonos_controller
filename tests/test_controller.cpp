@@ -22,10 +22,16 @@
 namespace sonos_core {
 struct ControllerTest {
   static void ssdp(Controller &c, const SsdpNotify &n) { c.handle_ssdp_(n); }
+  static void http(Controller &c, const std::string &ip, HttpOutcome o) { c.on_http(ip, o); }
+  static ControllerConfig &config(Controller &c) { return c.cfg_; }
   static void discover(Controller &c) { c.discover_(); }
   static size_t last_seen(Controller &c) { return c.last_seen_.size(); }
   static int64_t last_seen(Controller &c, const std::string &uuid) { return c.last_seen_.at(uuid); }
   static std::string household_of(Controller &c, const std::string &uuid) { return c.household_of_(uuid); }
+  static size_t kept(Controller &c) {
+    return c.last_probe_.size() + c.confirm_at_.size() + c.fixed_open_.size() + c.silent_ips_.size();
+  }
+  static void ask_fixed_again(Controller &c, const std::string &uuid) { c.fixed_open_.insert(uuid); }
   static size_t known_players(Controller &c) { return c.household_of_uuid_.size(); }
 };
 }  // namespace sonos_core
@@ -58,6 +64,8 @@ struct Rig {
   Controller ctl;
   std::vector<ChangeEvent> changes;
   std::vector<std::string> log;
+  std::map<std::string, int> asked;  // address -> requests, also to a dead speaker
+  std::string not_sent;              // requests to this address fail on this side
 
   static ControllerConfig config() {
     ControllerConfig c;
@@ -85,6 +93,11 @@ struct Rig {
     net.set_alarms(H1, {{"11", "07:00:00", B}});
     net.start();
     set_http_route_for_test([this](std::string &host, uint16_t &port) {
+      this->asked[host]++;
+      if (host == this->not_sent) {
+        host = "none";
+        return true;
+      }
       port = this->net.port_of(host);
       host = "127.0.0.1";
       return port != 0;
@@ -131,6 +144,17 @@ struct Rig {
     changes.clear();
   }
   void advance(int64_t ms) { g_now += ms; }
+  // Moves the clock in small steps until `ok` is true. Returns the seconds, or
+  // -1 after `max_s`.
+  template<typename F> int wait(int max_s, F ok, int step_s = 2) {
+    for (int t = step_s; t <= max_s; t += step_s) {
+      advance(step_s * 1000);
+      step();
+      if (ok(ctl.snapshot()))
+        return t;
+    }
+    return -1;
+  }
   // A byebye, then an alive.
   void leave_and_return(const std::string &uuid, const std::string &ip) {
     SsdpNotify n;
@@ -491,26 +515,424 @@ void test_unknown_event() {
 
 // ---- Offline ----
 
+// No byebye: the room does not answer, and does not answer again.
 void test_offline_by_silence() {
   Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  // All rooms are due at the same moment, one for each step, so the steps are
+  // short here. A real step is 200 ms or less when nothing blocks.
+  r.advance(28000);
+  int ms = 28000;
+  for (; r.room(D).online && ms < 60000; ms += 500) {
+    r.advance(500);
+    r.step();
+  }
+  printf("  offline after %.1f s\n", ms / 1000.0);
+  CHECK(!r.room(D).online && ms <= 40000);
+  CHECK(!r.room(D).volume_available && r.changed(Change::TOPOLOGY, "") && r.logged("Den does not answer; offline"));
+  CHECK(r.room(K).online && r.room(B).online && r.room(L).online && r.room(O).online);
+  State s = r.ctl.snapshot();
+  CHECK(s.eligibility(D, K).listed && s.eligibility(D, K).reason == JoinReason::OFFLINE);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  int t = r.wait(90, [](const State &s) { return s.room(D)->online; }, 5);
+  printf("  online after %d s\n", t);
+  CHECK(t > 0 && t <= 65);
+}
+
+// With no request that could fail, 270 s with no activity is the limit.
+void test_offline_last_limit() {
+  Rig r;
+  ControllerTest::config(r.ctl).probe_after_ms = 100000000;
   r.boot();
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
   for (int t = 30; t <= 240; t += 30) {
     r.advance(30000);
     r.step();
   }
-  CHECK(r.room(D).online && !r.room(D).volume_available);
+  CHECK(r.room(D).online);
+  for (const char *ip : {"10.0.0.1", "10.0.0.2", "10.0.0.5", "10.0.0.7"}) {
+    SsdpNotify n;
+    n.ip = ip;
+    n.alive = true;
+    ControllerTest::ssdp(r.ctl, n);
+  }
   r.changes.clear();
   r.advance(30000);
   r.step();
-  CHECK(!r.room(D).online && r.changed(Change::TOPOLOGY, ""));
-  CHECK(r.room(K).online && r.room(B).online && r.room(O).online);
-  State s = r.ctl.snapshot();
-  CHECK(s.eligibility(D, K).listed && s.eligibility(D, K).reason == JoinReason::OFFLINE);
+  CHECK(!r.room(D).online && r.changed(Change::TOPOLOGY, "") && r.logged("no activity for 270 s"));
+  CHECK(r.room(K).online && r.room(B).online && r.room(L).online && r.room(O).online);
+}
+
+void test_one_failure() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  auto one = [&](const State &) { return r.asked["10.0.0.3"] == 1; };
+  r.asked.clear();
+  CHECK(r.wait(40, one) > 0);
+  // The screen shows no change.
+  CHECK(r.room(D).online && r.room(D).volume_available && r.room(D).volume == 20);
   r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
-  r.advance(30000);
-  r.step();
+  r.asked.clear();
+  int t = r.wait(10, [&](const State &) { return r.asked["10.0.0.3"] > 0; });
+  CHECK(t > 0 && t <= 6);
+  // The count starts again: one more failure, much later, is the first one.
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  r.asked.clear();
+  CHECK(r.wait(40, one) > 0);
+  CHECK(r.room(D).online && !r.logged("offline"));
+}
+
+// Failures of one moment are one silence: a retry of the same command, or a
+// short gap in the WiFi. No network on this side says nothing about a room.
+void test_failures_together() {
+  Rig r;
+  r.boot();
+  for (int i = 0; i < 5; i++)
+    ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NO_ANSWER);
+  r.advance(4900);
+  ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NO_ANSWER);
   CHECK(r.room(D).online);
+  r.advance(100);
+  ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NOT_SENT);
+  CHECK(r.room(D).online);
+  ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NO_ANSWER);
+  CHECK(!r.room(D).online && r.room(K).online);
+}
+
+// A failed command counts too, so the room is offline sooner.
+void test_offline_after_command() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  r.ctl.play(D);
+  r.step();
+  CHECK(!r.failure(D).empty() && r.room(D).online);
+  int t = r.wait(20, [](const State &s) { return !s.room(D)->online; }, 1);
+  CHECK(t > 0 && t <= 6);
+}
+
+// A UPnP error is an answer.
+void test_errors_stay_online() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::UPNP; });
+  int asked = r.count(D, "GetVolume");
+  CHECK(r.wait(290, [](const State &s) { return !s.room(D)->online; }, 10) == -1);
+  CHECK(r.count(D, "GetVolume") > asked + 1);
+}
+
+int64_t real_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// The full read asks a speaker that hangs once, not 9 times (36 s).
+void test_full_read_hanging() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::HANG; });
+  size_t calls = r.net.get(D).calls.size();
+  int reads = r.count(D, "GetTransportInfo");
+  r.advance(300000);
+  r.ctl.pause(K);
+  int64_t t0 = real_ms();
+  r.step();
+  int64_t ms = real_ms() - t0;
+  printf("  the step took %lld ms\n", static_cast<long long>(ms));
+  CHECK(ms < 10000);  // the read, and at most one probe
+  CHECK(r.count(D, "GetTransportInfo") == reads + 1 && r.count(D, "GetPositionInfo") == reads);
+  CHECK(r.net.get(D).calls.size() <= calls + 2);
+  CHECK(r.count(K, "Pause") == 1);
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+}
+
+// Two rooms hang: no step waits for both.
+void test_two_dead_rooms() {
+  Rig r;
+  r.boot();
+  for (const auto &u : {D, L})
+    r.net.with(u, [](fake::Speaker &s) { s.fault = fake::Fault::HANG; });
+  r.asked.clear();
+  r.advance(120000);
+  int64_t longest = 0;
+  for (int i = 1; i <= 6; i++) {
+    r.ctl.set_room_volume(K, i);
+    int64_t t0 = real_ms();
+    r.step();
+    longest = std::max(longest, real_ms() - t0);
+    CHECK(r.count(K, "SetVolume") == i);
+  }
+  printf("  the longest step took %lld ms\n", static_cast<long long>(longest));
+  CHECK(r.asked["10.0.0.3"] > 0 && r.asked["10.0.0.5"] > 0);
+  CHECK(longest < 6000);
+  for (const auto &u : {D, L})
+    r.net.with(u, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+}
+
+// The renewals, the 60 s check and the 10 s poll call a dead speaker once
+// each, and not at all when its room is offline.
+void test_dead_subscriptions() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  r.asked.clear();
+  r.advance(1141 * 1000);  // everything is due
+  r.step();
+  printf("  %d requests in the step\n", r.asked["10.0.0.3"]);
+  CHECK(r.asked["10.0.0.3"] >= 3 && r.asked["10.0.0.3"] <= 5);
+  CHECK(!r.group(D).subscribed && r.group(K).subscribed);
+  CHECK(r.wait(20, [](const State &s) { return !s.room(D)->online; }) > 0);
+  r.asked.clear();
+  r.wait(120, [](const State &) { return false; }, 10);
+  printf("  %d requests in 2 minutes offline\n", r.asked["10.0.0.3"]);
+  CHECK(r.asked["10.0.0.3"] >= 1 && r.asked["10.0.0.3"] <= 2);  // only the probes
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  CHECK(r.wait(90, [](const State &s) { return s.room(D)->online && s.group(D)->subscribed; }, 5) > 0);
+}
+
+// Den joins another group and dies: it gets one UNSUBSCRIBE, not two.
+void test_dead_leaves_group() {
+  Rig r;
+  r.boot();
+  size_t subs = r.ctl.subscription_count();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.coordinator = K;
+    s.dead = true;
+  });
+  r.asked.clear();
+  r.net.send_topology(H1);
+  CHECK(r.until([](const State &s) { return s.group(D) == nullptr; }));
+  r.settle();
+  CHECK(r.asked["10.0.0.3"] == 1 && r.ctl.subscription_count() == subs - 2);
+}
+
+// This device had no network for a while, and the worker did not run: the
+// rooms are asked before one of them can be offline.
+void test_gap_in_steps() {
+  Rig r;
+  r.boot();
+  r.advance(275000);
+  r.ctl.no_network();
+  for (int i = 0; i < 8; i++)
+    r.step();
+  for (const auto &room : r.ctl.snapshot().rooms)
+    CHECK(room.online);
+  CHECK(!r.logged("offline"));
+  // One that is gone is still found.
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+}
+
+// A failure from before the gap and one after it are not two in a row.
+void test_gap_forgets_failure() {
+  Rig r;
+  r.boot();
+  ControllerTest::http(r.ctl, "10.0.0.3", HttpOutcome::NO_ANSWER);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });  // the network is not ready yet
+  r.advance(31000);
+  r.ctl.no_network();
+  r.asked.clear();
+  for (int i = 0; i < 6; i++)
+    r.step();
+  CHECK(r.asked["10.0.0.3"] == 1 && r.room(D).online);
+}
+
+// Four rooms are gone: each one gets its turn.
+void test_offline_turns() {
+  Rig r;
+  r.boot();
+  const std::vector<std::string> gone = {B, D, L, O};
+  for (const auto &u : gone)
+    r.net.with(u, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(80, [&](const State &s) {
+    return std::none_of(gone.begin(), gone.end(), [&](const std::string &u) { return s.room(u)->online; });
+  }) > 0);
+  r.asked.clear();
+  r.wait(150, [](const State &) { return false; }, 5);
+  for (const char *ip : {"10.0.0.2", "10.0.0.3", "10.0.0.5", "10.0.0.7"})
+    CHECK(r.asked[ip] >= 1 && r.asked[ip] <= 3);
+}
+
+// It says alive 14 s before it answers: the recovery goes on until then.
+void test_slow_start() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  r.net.reboot(D);
+  r.leave_and_return(D, "10.0.0.3");
+  CHECK(r.wait(14, [](const State &s) { return !s.room(D)->online; }, 1) == -1);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  CHECK(r.wait(20, [](const State &s) { return s.group(D)->subscribed; }, 1) > 0);
+  CHECK(r.logged("Den: subscribed and read again") && !r.logged("does not answer"));
+}
+
+// Its alive is lost, but the room list shows the restart: no wait of 60 s.
+void test_offline_restart_in_list() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+  r.net.reboot(D);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  r.net.send_topology(H1);
+  CHECK(r.wait(5, [](const State &s) { return s.room(D)->online; }, 1) > 0);
+}
+
+// One renewal gets no answer, and the speaker is well again: the events of
+// the household come back in seconds.
+void test_renewal_lost_once() {
+  Rig r;
+  r.boot();
+  const size_t before = r.ctl.subscription_count();
+  r.advance(1139 * 1000);
+  r.step();
+  r.settle();
+  r.net.with(B, [](fake::Speaker &s) { s.dead = true; });  // the household is read from it
+  r.advance(2000);
+  r.step();
+  CHECK(r.ctl.subscription_count() == before - 4 && r.room(B).online);
+  r.net.with(B, [](fake::Speaker &s) { s.dead = false; });
+  CHECK(r.wait(8, [&](const State &) { return r.ctl.subscription_count() == before; }, 1) > 0);
+}
+
+// It says alive and never answers.
+void test_false_alive() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  r.leave_and_return(D, "10.0.0.3");
+  CHECK(r.room(D).online);
+  int t = r.wait(120, [](const State &s) { return !s.room(D)->online; });
+  printf("  offline after %d s\n", t);
+  CHECK(t > 0 && !r.room(D).volume_available);
+}
+
+// No RAM for one renewal: the other subscriptions on that speaker stay.
+void test_renewal_not_sent() {
+  Rig r;
+  r.boot();
+  r.settle();
+  size_t before = r.ctl.subscription_count();
+  // Only the renewals are due in this step: a full read a moment ago.
+  r.advance(1139 * 1000);
+  r.step();
+  r.settle();
+  CHECK(r.ctl.subscription_count() == before);
+  r.not_sent = "10.0.0.3";
+  r.advance(2000);
+  r.asked.clear();
+  r.step();
+  CHECK(r.asked["10.0.0.3"] >= 3);  // each one is tried
+  CHECK(r.room(D).online && !r.logged("does not answer"));
+}
+
+// GetTransportSettings times out: the source and the title are still shown.
+void test_group_read_in_part() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.uri = RADIO;
+    s.state = "PLAYING";
+    s.fault = fake::Fault::HANG;
+    s.fault_action = "GetTransportSettings";
+  });
+  r.advance(300000);
+  r.step();
+  CHECK(r.group(D).source == Source::STREAM && r.group(D).play_state == PlayState::PLAYING);
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+}
+
+// GetOutputFixed is asked again after a lost request, and gets lost again:
+// what is known about the room does not change.
+void test_fixed_volume_stays() {
+  Rig r;
+  r.boot();
+  CHECK(r.room(L).fixed_volume);
+  ControllerTest::ask_fixed_again(r.ctl, L);
+  r.net.with(L, [](fake::Speaker &s) {
+    s.fault = fake::Fault::HANG;
+    s.fault_action = "GetOutputFixed";
+  });
+  const int asked = r.count(L, "GetOutputFixed");
+  CHECK(r.wait(40, [&](const State &) { return r.count(L, "GetOutputFixed") > asked; }) > 0);
+  CHECK(r.room(L).fixed_volume);
+  r.net.with(L, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+}
+
+// The first read of a room with fixed volume gets no answer, and no event says it.
+void test_fixed_volume_later() {
+  Rig r;
+  r.net.with(L, [](fake::Speaker &s) {
+    s.refuse_subscribe = true;
+    s.fault = fake::Fault::HANG;
+    s.fault_action = "GetVolume";
+  });
+  r.step();
+  CHECK(!r.room(L).fixed_volume);
+  r.net.with(L, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  CHECK(r.wait(20, [](const State &s) { return s.room(L)->fixed_volume && s.room(L)->volume_available; }) > 0);
+}
+
+// An access point starts again: the rooms on it return together, without the
+// wait that is for rooms that are still gone.
+void test_many_return() {
+  Rig r;
+  r.boot();
+  const std::vector<std::string> gone = {B, D, L, O};
+  for (const auto &u : gone)
+    r.net.with(u, [](fake::Speaker &s) { s.dead = true; });
+  auto count = [&](const State &s) {
+    return std::count_if(gone.begin(), gone.end(), [&](const std::string &u) { return s.room(u)->online; });
+  };
+  CHECK(r.wait(80, [&](const State &s) { return count(s) == 0; }) > 0);
+  for (const auto &u : gone)
+    r.net.with(u, [](fake::Speaker &s) { s.dead = false; });
+  int t = r.wait(150, [&](const State &s) { return count(s) == 4; });
+  printf("  all online after %d s\n", t);
+  CHECK(t > 0 && t <= 80);
+}
+
+// Back with other state, and with no byebye, alive or topology event.
+void test_return_after_silence() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+  r.net.reboot(D);
+  r.net.with(D, [](fake::Speaker &s) {
+    s.dead = false;
+    s.volume = 33;
+    s.queue = {{"New", "Ann", "LP", "x-sonos-http:9"}, {"Newer", "Ann", "LP", "x-sonos-http:8"}};
+    s.uri = "x-rincon-queue:" + D + "#0";
+    s.state = "PLAYING";
+  });
+  CHECK(r.wait(90, [](const State &s) { return s.room(D)->online; }, 5) > 0);
+  CHECK(r.until([&](const State &) { return r.logged("Den: subscribed and read again"); }));
+  CHECK(r.room(D).volume_available && r.room(D).volume == 33);
+  CHECK(r.group(D).play_state == PlayState::PLAYING && r.group(D).title == "New" && r.group(D).subscribed);
+  r.settle();
+  r.net.play_track(D, 1);
+  r.settle();
+  CHECK(r.group(D).title == "Newer");
+}
+
+// What the checks cost when all is well: 2 calls for each room in 30 s.
+void test_quiet_requests() {
+  Rig r;
+  r.boot();
+  const std::vector<std::string> rooms = {K, B, D, L, O};
+  size_t before = 0, after = 0;
+  for (const auto &u : rooms)
+    before += r.net.get(u).calls.size();
+  r.wait(120, [](const State &) { return false; }, 5);
+  for (const auto &u : rooms) {
+    after += r.net.get(u).calls.size();
+    CHECK(r.room(u).online);
+  }
+  printf("  %u requests in 2 minutes\n", (unsigned) (after - before));
+  CHECK(after - before >= rooms.size() * 2 && after - before <= rooms.size() * 2 * 4);
 }
 
 // A room that returns shows its volume at once.
@@ -573,6 +995,35 @@ void test_unknown_players() {
   CHECK(run == 5 && ControllerTest::known_players(r.ctl) <= known + 10);
   // The Office did not answer these, but it is still a room.
   CHECK(r.ctl.snapshot().rooms.size() == 5 && ControllerTest::household_of(r.ctl, O) == H2);
+}
+
+// The same for players that are found and do not answer.
+void test_unknown_silent_players() {
+  Rig r;
+  r.boot();
+  const size_t kept = ControllerTest::kept(r.ctl);
+  SsdpNotify n;
+  n.alive = false;
+  for (int i = 0; i < 50; i++) {
+    n.uuid = "RINCON_X" + std::to_string(i);
+    ControllerTest::ssdp(r.ctl, n);
+  }
+  CHECK(ControllerTest::kept(r.ctl) == kept);
+  int next = 0;
+  r.ctl.set_discover_for_test([&] {
+    std::vector<DiscoveredPlayer> out{{"10.0.0.1", K, ""}};
+    for (int i = 0; i < 10; i++, next++)
+      out.push_back({"10.9.9." + std::to_string(next), "RINCON_X" + std::to_string(next), ""});
+    return out;
+  });
+  r.advance(300000);
+  r.step();
+  CHECK(r.asked["10.9.9.0"] == 1);
+  for (int i = 0; i < 4; i++) {
+    r.advance(300000);
+    r.step();
+  }
+  CHECK(next == 50 && ControllerTest::kept(r.ctl) <= kept + 10);
 }
 
 // A speaker that restarts says byebye and alive, and forgets who subscribed.
@@ -949,8 +1400,32 @@ const Test TESTS[] = {
     {"unreadable_event", test_unreadable_event},
     {"unknown_event", test_unknown_event},
     {"offline_by_silence", test_offline_by_silence},
+    {"offline_last_limit", test_offline_last_limit},
+    {"one_failure", test_one_failure},
+    {"failures_together", test_failures_together},
+    {"offline_after_command", test_offline_after_command},
+    {"errors_stay_online", test_errors_stay_online},
+    {"full_read_hanging", test_full_read_hanging},
+    {"two_dead_rooms", test_two_dead_rooms},
+    {"dead_subscriptions", test_dead_subscriptions},
+    {"dead_leaves_group", test_dead_leaves_group},
+    {"gap_in_steps", test_gap_in_steps},
+    {"gap_forgets_failure", test_gap_forgets_failure},
+    {"offline_turns", test_offline_turns},
+    {"slow_start", test_slow_start},
+    {"offline_restart_in_list", test_offline_restart_in_list},
+    {"renewal_lost_once", test_renewal_lost_once},
+    {"fixed_volume_stays", test_fixed_volume_stays},
+    {"false_alive", test_false_alive},
+    {"renewal_not_sent", test_renewal_not_sent},
+    {"group_read_in_part", test_group_read_in_part},
+    {"fixed_volume_later", test_fixed_volume_later},
+    {"many_return", test_many_return},
+    {"return_after_silence", test_return_after_silence},
+    {"quiet_requests", test_quiet_requests},
     {"byebye", test_byebye},
     {"unknown_players", test_unknown_players},
+    {"unknown_silent_players", test_unknown_silent_players},
     {"volume_after_return", test_volume_after_return},
     {"events_after_restart", test_events_after_restart},
     {"restart_without_byebye", test_restart_without_byebye},
