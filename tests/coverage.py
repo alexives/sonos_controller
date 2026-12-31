@@ -17,7 +17,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "build/coverage"
 FLOOR = HERE / "coverage_floor.json"
 COMPONENTS = HERE.parent / "esphome/components"
-PROGRAMS = ["test_core", "test_http", "test_controller", "test_fake_network"]
+PROGRAMS = ["test_core", "test_discovery", "test_http", "test_controller", "test_fake_network"]
 
 
 def main():

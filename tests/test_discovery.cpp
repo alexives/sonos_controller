@@ -36,11 +36,24 @@ static std::string addr(const std::string &host, int last) {
   return record(host, 1, std::string("\x0a\0\0", 3) + static_cast<char>(last));
 }
 
-static void parse(std::list<MdnsInstance> &found, int count, const std::string &records, const std::string &from = "10.0.0.9") {
+// The start of an answer: the number of questions, answers, authority records
+// and additional records.
+static std::string header(int qd, int an, int ns, int ar) {
+  return be16(0) + be16(0x8400) + be16(qd) + be16(an) + be16(ns) + be16(ar);
+}
+
+static void parse_packet(std::list<MdnsInstance> &found, const std::string &s, const std::string &from = "10.0.0.9") {
   // A copy of the exact size, so that ASan sees a read past the end.
-  const std::string s = be16(0) + be16(0x8400) + be16(0) + be16(count) + be16(0) + be16(0) + records;
   std::vector<uint8_t> pkt(s.begin(), s.end());
   parse_mdns(pkt.data(), pkt.size(), from, found);
+}
+static std::list<MdnsInstance> parsed(const std::string &packet) {
+  std::list<MdnsInstance> f;
+  parse_packet(f, packet);
+  return f;
+}
+static void parse(std::list<MdnsInstance> &found, int count, const std::string &records, const std::string &from = "10.0.0.9") {
+  parse_packet(found, header(0, count, 0, 0) + records, from);
 }
 
 static std::string ip_of(int i) { return "10.1." + std::to_string(i / 250) + "." + std::to_string(i % 250); }
@@ -297,6 +310,173 @@ static void test_ssdp_limits() {
   CHECK(added > 0);
 }
 
+// ---- Broken packets ----
+
+// What a list with one player at most knows: the number of its fields, in the
+// order of the records in FULL. -1: more than one player, or a wrong value.
+static int known(const std::list<MdnsInstance> &f) {
+  if (f.empty())
+    return 0;
+  const MdnsInstance &i = f.front();
+  if (f.size() > 1 || i.name != KITCHEN)
+    return -1;
+  if (i.host.empty())
+    return i.ip.empty() ? 1 : -1;
+  if (i.host != "sonos-1.local")
+    return -1;
+  return i.ip.empty() ? 2 : i.ip == "10.0.0.7" ? 3 : -1;
+}
+static const std::string PTR = ptr(KITCHEN), SRV = srv(KITCHEN, "sonos-1.local"), ADDR = addr("sonos-1.local", 7);
+static const std::string FULL = PTR + SRV + ADDR;
+
+// The records before the cut count, and nothing of the one that is cut.
+static void test_mdns_cut_off() {
+  const std::string pkt = header(0, 3, 0, 0) + FULL;
+  const size_t end1 = 12 + PTR.size(), end2 = end1 + SRV.size();
+  for (size_t n = 0; n <= pkt.size(); n++)
+    CHECK(known(parsed(pkt.substr(0, n))) == (n < end1 ? 0 : n < end2 ? 1 : n < pkt.size() ? 2 : 3));
+}
+
+static void test_mdns_counts() {
+  CHECK(known(parsed(header(0, 0, 0, 0) + FULL)) == 0);
+  CHECK(known(parsed(header(0, 1, 0, 0) + FULL)) == 1);
+  CHECK(known(parsed(header(0, 2, 0, 0) + FULL)) == 2);
+  // More than there are: the ones that are there count.
+  CHECK(known(parsed(header(0, 65535, 65535, 65535) + FULL)) == 3);
+  // Authority and additional records count too.
+  CHECK(known(parsed(header(0, 1, 1, 1) + FULL)) == 3);
+  CHECK(known(parsed(header(0, 1, 0, 1) + FULL)) == 2);
+  // A repeated question comes before the records.
+  const std::string question = wire_name(SERVICE) + be16(12) + be16(1);
+  CHECK(known(parsed(header(1, 3, 0, 0) + question + FULL)) == 3);
+  CHECK(known(parsed(header(2, 3, 0, 0) + question + question + FULL)) == 3);
+  // A question that is not there, or that nobody counted.
+  CHECK(known(parsed(header(1, 3, 0, 0) + FULL)) == 0);
+  CHECK(known(parsed(header(65535, 3, 0, 0) + FULL)) == 0);
+  CHECK(known(parsed(header(0, 3, 0, 0) + question + FULL)) == 0);
+  // No records at all.
+  CHECK(parsed("").empty() && parsed(header(0, 1, 0, 0)).empty() && parsed(header(1, 0, 0, 0)).empty());
+}
+
+static void test_mdns_lengths() {
+  // Data that is one byte longer than the packet.
+  std::string last = ADDR;
+  last[last.size() - 5]++;
+  CHECK(known(parsed(header(0, 3, 0, 0) + PTR + SRV + last)) == 2);
+  // An address has 4 bytes, and a host comes after 6 others.
+  CHECK(known(parsed(header(0, 3, 0, 0) + PTR + SRV + record("sonos-1.local", 1, std::string("\x0a\0\0", 3)))) == 2);
+  CHECK(known(parsed(header(0, 3, 0, 0) + PTR + SRV + record("sonos-1.local", 1, std::string(16, '\x0a')))) == 2);
+  CHECK(known(parsed(header(0, 3, 0, 0) + PTR + record(KITCHEN, 33, std::string(6, '\0')) + ADDR)) == 1);
+  CHECK(known(parsed(header(0, 1, 0, 0) + record(SERVICE, 12, ""))) == 0);
+  // A label that goes on after the end, by one byte and by many.
+  for (int more : {1, 57}) {
+    std::string label = record(SERVICE, 12, std::string(1, static_cast<char>(3 + more)) + "abc");
+    CHECK(parsed(header(0, 1, 0, 0) + label).empty());
+  }
+  CHECK(parsed(header(0, 1, 0, 0) + record(SERVICE, 12, std::string("\3abc", 4))).empty());  // no end
+}
+
+static std::string pointer(size_t to) { return be16(0xC000 | to); }
+
+// Names that go on at another place in the packet, as every player sends them.
+static void test_mdns_pointers() {
+  const std::string head = header(0, 3, 0, 0), id = "RINCON_347E5CAAAAAA01400@Kitchen";
+  const std::string rest = be16(1) + be16(0) + be16(120);  // class and TTL
+  const std::string label = static_cast<char>(id.size()) + id;
+  const size_t name = 12 + wire_name(SERVICE).size() + 10;
+  std::string pkt = head + wire_name(SERVICE) + be16(12) + rest + be16(label.size() + 2) + label + pointer(12);
+  const size_t host = pkt.size() + 2 + 10 + 6;
+  pkt += pointer(name) + be16(33) + rest + be16(6 + 15) + std::string(6, '\0') + wire_name("sonos-1.local");
+  pkt += pointer(host) + be16(1) + rest + be16(4) + std::string("\x0a\0\0\x07", 4);
+  CHECK(known(parsed(pkt)) == 3);
+  for (size_t n = 0; n < pkt.size(); n++)
+    CHECK(known(parsed(pkt.substr(0, n))) == (n < name + label.size() + 2 ? 0 : n < host + 15 ? 1 : 2));
+
+  // A pointer to itself, two that point to each other, a label that comes
+  // again and again, one past the end, and one that is cut in two.
+  const size_t data = name;
+  auto target = [&](const std::string &bytes) {
+    return parsed(header(0, 1, 0, 0) + record(SERVICE, 12, bytes));
+  };
+  CHECK(target(pointer(data)).empty());
+  CHECK(target(pointer(data + 2) + pointer(data)).empty());
+  CHECK(target("\1a" + pointer(data)).empty());
+  CHECK(target(pointer(data + 2)).empty());
+  CHECK(target(pointer(0x3FFF)).empty());
+  CHECK(target("\xC0").empty());
+  // The same as the name of a record: the records after it do not count.
+  CHECK(known(parsed(header(0, 4, 0, 0) + pointer(12) + be16(12) + rest + be16(0) + FULL)) == 0);
+  CHECK(known(parsed(header(0, 4, 0, 0) + PTR + pointer(12 + PTR.size()) + be16(12) + rest + be16(0) + SRV + ADDR)) == 1);
+
+  // 16 pointers in a row are the limit.
+  for (int count : {16, 17}) {
+    std::string chain;
+    for (int i = 1; i < count; i++)
+      chain += pointer(data + 2 * i);
+    const auto f = target(chain + pointer(data + 2 * count) + wire_name("end"));
+    CHECK(count == 16 ? f.size() == 1 && f.front().name == "end" : f.empty());
+  }
+}
+
+// Each byte with each value: never more than the packet can hold.
+static void test_mdns_any_byte() {
+  const std::string pkt = header(0, 3, 0, 0) + FULL;
+  int players = 0;
+  bool ok = true;
+  for (size_t at = 0; at < pkt.size(); at++) {
+    for (int v = 0; v < 256; v++) {
+      std::string bad = pkt;
+      bad[at] = static_cast<char>(v);
+      const auto f = parsed(bad);
+      players += f.size();
+      ok = ok && f.size() <= 1;
+      for (const auto &i : f)
+        ok = ok && i.name.size() <= 253 && i.host.size() <= 253 && i.ip.size() <= 15 && i.from == "10.0.0.9";
+    }
+  }
+  CHECK(ok);
+  // Most bytes are in a name or in a field that does not count.
+  CHECK(players > static_cast<int>(pkt.size()) * 128);
+}
+
+static void test_ssdp_cut_off() {
+  const std::string uuid = "RINCON_347E5CAAAAAA01400", hh = "Sonos_H1";
+  const std::string msg = ssdp_reply("10.0.0.7", uuid, hh);
+  const size_t type = msg.find("ZonePlayer") + 10, id = msg.find("RINCON_");
+  const size_t household = msg.rfind(hh);
+  // What is there of a value that starts at `at`, if the packet has `n` bytes.
+  // Half of the line end stays in the value.
+  auto part = [&](size_t at, size_t size, size_t n) {
+    return n <= at ? std::string() : msg.substr(at, n - at == size + 1 ? size + 1 : std::min(n - at, size));
+  };
+  for (size_t n = 0; n <= msg.size(); n++) {
+    std::list<SsdpPlayer> f;
+    parse_ssdp_reply(msg.substr(0, n), "10.0.0.9", f);
+    CHECK(f.size() == (n < type ? 0 : 1));
+    if (f.empty())
+      continue;
+    const DiscoveredPlayer &p = f.front().player;
+    CHECK(p.ip == "10.0.0.7");
+    CHECK(p.household == part(household, hh.size(), n));
+    // The ID ends at "::", so the first ":" alone stays in it.
+    CHECK(p.uuid == part(id, uuid.size(), n));
+  }
+  // The address counts only when it is complete.
+  const std::string where = "ZonePlayer\r\nLOCATION: http://10.0.0.7";
+  for (size_t n = 10; n <= where.size(); n++) {
+    std::list<SsdpPlayer> f;
+    parse_ssdp_reply(where.substr(0, n), "10.0.0.9", f);
+    CHECK(f.size() == 1 && f.front().player.ip == (n < where.size() ? "10.0.0.9" : "10.0.0.7"));
+  }
+  // Lines with no value, no colon, or the parts of the ID in the wrong order.
+  std::list<SsdpPlayer> f;
+  parse_ssdp_reply("ZonePlayer\r\n:\r\nUSN:\r\nLOCATION:\r\nx-rincon-household:   \r\n\r\n", "10.0.0.9", f);
+  CHECK(f.size() == 1 && f.front().player.ip == "10.0.0.9" && f.front().player.uuid.empty() && f.front().player.household.empty());
+  f.clear();
+  parse_ssdp_reply("ZonePlayer\r\nusn: ::uuid:A\r\nhousehold\r\nx-rincon-household:   H 1\r\n", "10.0.0.9", f);
+  CHECK(f.size() == 1 && f.front().player.uuid == "A" && f.front().player.household == "H 1");
+}
+
 int main(int argc, char **argv) {
   const Test tests[] = {
       {"mdns_answer", test_answer},
@@ -311,6 +491,12 @@ int main(int argc, char **argv) {
       {"mdns_full", test_mdns_full},
       {"ssdp_reply", test_ssdp_reply},
       {"ssdp_limits", test_ssdp_limits},
+      {"mdns_cut_off", test_mdns_cut_off},
+      {"mdns_counts", test_mdns_counts},
+      {"mdns_lengths", test_mdns_lengths},
+      {"mdns_pointers", test_mdns_pointers},
+      {"mdns_any_byte", test_mdns_any_byte},
+      {"ssdp_cut_off", test_ssdp_cut_off},
   };
   return run_tests(tests, argc > 1 ? argv[1] : nullptr);
 }
