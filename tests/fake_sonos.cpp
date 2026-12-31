@@ -305,6 +305,17 @@ void Network::start_alarm(const std::string &coordinator, const std::string &id)
   this->notify_transport_(s);
 }
 
+void Network::snooze(const std::string &coordinator) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(coordinator);
+  if (!s.alarm)
+    return;
+  s.snooze = true;
+  s.state = "STOPPED";
+  this->notify_change_(s, "AVTransport", "<r:SnoozeRunning val=\"1\"/>");
+  this->notify_transport_(s);
+}
+
 void Network::end_alarm(const std::string &coordinator) {
   std::lock_guard<std::mutex> g(this->lock_);
   Speaker &s = this->speakers_.at(coordinator);

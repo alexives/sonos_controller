@@ -168,7 +168,10 @@ class Controller : private HttpObserver {
 
   void discover_();
   void read_household_(const std::string &household, const std::string &ip);
-  bool refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed = nullptr);  // takes `parsed`
+  // Whether the layout changed. `refused`: the list is of another household.
+  // Takes `parsed`.
+  bool refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed = nullptr,
+                         bool *refused = nullptr);
   // Whether the RAM has room for the rooms and groups of this list.
   bool layout_fits_(const std::string &household, const Topology &list) const;
   void wait_for_layout_(const std::string &household, const char *why);
@@ -202,6 +205,7 @@ class Controller : private HttpObserver {
   // The speakers of offline rooms. Only probe_() and commands call them: the
   // return of a room subscribes and reads again.
   std::set<std::string> offline_ips_();
+  AlarmInfo alarm_info_(const GroupState &g, const std::string &id) const;  // lock held
   void set_alarm_running_(const std::string &coordinator, const std::string &ip, bool running, bool snooze);
   void derive_group_(GroupState &g, const GroupRaw &raw);  // lock held
 

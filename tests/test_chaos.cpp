@@ -112,7 +112,8 @@ chaos::Lines shown(Controller &ctl) {
     out[id + "album"] = g.album;
     out[id + "shuffle"] = make_play_mode(g.shuffle, g.repeat);
     out[id + "crossfade"] = g.crossfade ? "1" : "0";
-    out[id + "alarm"] = g.alarm_running ? g.alarm.id : "";
+    out[id + "alarm"] = !g.alarm_running ? "" : g.alarm.id.empty() ? "not known" : g.alarm.id;
+    out[id + "snooze"] = g.snooze_running ? "1" : "0";
     favorites[g.household_id];
   }
   out["all rooms"] = join(rooms, true);
@@ -332,15 +333,23 @@ class Home {
     if (!before.empty())
       printf("    wrong before the full read: %s\n", chaos::count_kinds(before).c_str());
 
+    const chaos::Lines seen = shown(this->ctl);
     const int unreadable = this->unreadable_;
     this->full_read_();
-    this->compare("after the full read");
+    this->compare("after the full read", &seen);
     // Every speaker must have its subscriptions again: these changes come
     // with events only.
     const int reads = this->full_reads_;
     this->actions->touch();
     CHECK(this->settle_());
     this->compare("after a change on each speaker");
+    // The same with new addresses, which only the room lists tell.
+    this->actions->move();
+    CHECK(this->settle_());
+    this->compare("after new addresses");
+    this->actions->touch();
+    CHECK(this->settle_());
+    this->compare("after a change on each speaker with a new address");
     // A large event can be cut off when the controller is busy for too long;
     // then it reads everything again.
     if (this->unreadable_ != unreadable)
@@ -350,8 +359,20 @@ class Home {
     this->explain_(failed);
   }
 
-  void compare(const char *when) {
-    const auto wrong = chaos::differences(chaos::truth(this->net, this->uuids), shown(this->ctl));
+  // `before`: what was shown before a full read. That does not read the snooze,
+  // so one that was wrong, or of another alarm, stays out of the comparison.
+  // One that was right must stay right.
+  void compare(const char *when, const chaos::Lines *before = nullptr) {
+    chaos::Lines want = chaos::truth(this->net, this->uuids);
+    if (before != nullptr) {
+      for (const auto &u : this->uuids) {
+        const std::string snooze = u + " group snooze", alarm = u + " group alarm";
+        const auto s = before->find(snooze), a = before->find(alarm);
+        if (s == before->end() || s->second != want[snooze] || (a->second != want[alarm] && a->second != "not known"))
+          want.erase(snooze);
+      }
+    }
+    const auto wrong = chaos::differences(want, shown(this->ctl));
     CHECK(wrong.empty());
     if (wrong.empty())
       return;

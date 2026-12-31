@@ -64,6 +64,8 @@ class Actions {
   // One change of each kind on every speaker with power, with no fault. A
   // device that is subscribed to all of them shows each one with no full read.
   void touch();
+  // About half of the speakers with power get another address, and say so.
+  void move();
 
   // For the fixed stories.
   void power_cut();       // every speaker loses its power at once

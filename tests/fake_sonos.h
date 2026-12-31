@@ -157,6 +157,7 @@ class Network {
   void set_alarms(const std::string &household, std::vector<Alarm> alarms);  // sends an event
   void start_alarm(const std::string &coordinator, const std::string &id);
   void end_alarm(const std::string &coordinator);
+  void snooze(const std::string &coordinator);  // as the button on the speaker; only while an alarm runs
   void play_track(const std::string &coordinator, size_t index);  // as if the song changed
   void set_volume(const std::string &uuid, int volume);  // as the buttons on the speaker
   void rename(const std::string &uuid, const std::string &name);

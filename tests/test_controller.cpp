@@ -637,6 +637,33 @@ void test_next_alarm() {
   CHECK(r.group(D).alarm.id == "12" && !r.changed(Change::ALARM_ENDED, D) && !r.changed(Change::ALARM_STARTED, D));
 }
 
+// The speaker did not say which alarm it is when it started. The full read
+// finds that out, and it is still the same alarm.
+void test_alarm_id_later() {
+  Rig r;
+  r.net.set_alarms(H1, {{"11", "07:00:00", B}});
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetRunningAlarmProperties";
+  });
+  r.net.start_alarm(D, "11");
+  CHECK(r.until([](const State &s) { return s.group(D)->alarm_running; }));
+  r.settle();
+  CHECK(r.group(D).alarm.id.empty());
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  r.net.snooze(D);
+  CHECK(r.until([](const State &s) { return s.group(D)->snooze_running; }));
+  r.settle();
+  r.changes.clear();
+  r.advance(300000);
+  r.step();
+  GroupState g = r.group(D);
+  CHECK(g.alarm_running && g.snooze_running && g.alarm.id == "11" && g.alarm.start_time == "07:00:00" &&
+        g.alarm.room_label == "Bath");
+  CHECK(!r.changed(Change::ALARM_ENDED, D) && !r.changed(Change::ALARM_STARTED, D) && r.changed(Change::GROUP, D));
+}
+
 // ---- Addresses ----
 
 // The router gives a speaker another address. It keeps its subscriptions.
@@ -644,18 +671,50 @@ void test_events_after_move() {
   Rig r;
   r.boot();
   const size_t subscriptions = r.ctl.subscription_count();
+  r.asked.clear();
   r.net.set_ip(D, "10.0.0.33");
   r.net.send_topology(H1);
   r.settle();
   CHECK(r.room(D).ip == "10.0.0.33" && r.room(D).online);
-  r.asked.clear();
   r.net.set_volume(D, 61);
   r.net.play_queue(D, {{"New", "Ann", "LP", "x-sonos-http:9"}}, 0);
   r.ctl.set_crossfade(D, true);
   r.settle();
   CHECK(r.room(D).volume == 61 && r.group(D).title == "New" && r.group(D).crossfade);
-  CHECK(r.asked["10.0.0.3"] == 0);
+  CHECK(r.asked["10.0.0.3"] == 0);  // nobody is there, and each request can wait for seconds
   CHECK(r.ctl.subscription_count() == subscriptions);
+}
+
+// The same for the speaker that the household is read from. Its events must
+// come from the new address, with no full read.
+void test_new_household_address() {
+  Rig r;
+  r.boot();
+  const size_t subscriptions = r.ctl.subscription_count();
+  r.net.set_ip(B, "10.0.0.22");
+  r.net.send_topology(H1);
+  r.settle();
+  CHECK(r.ctl.subscription_count() == subscriptions);
+  r.net.rename(D, "Study");
+  r.net.set_favorites(H1, {{"FV:2/1", "New radio", RADIO}});
+  r.settle();
+  State s = r.ctl.snapshot();
+  CHECK(r.room(D).label == "Study");
+  CHECK(s.favorites_for(K).size() == 1 && s.favorites_for(K)[0]->title == "New radio");
+}
+
+// It takes no subscriptions right after it moved: the next try is soon.
+void test_new_address_retry() {
+  Rig r;
+  r.boot();
+  const size_t subscriptions = r.ctl.subscription_count();
+  r.net.set_ip(D, "10.0.0.33");
+  r.net.with(D, [](fake::Speaker &s) { s.refuse_subscribe = true; });
+  r.net.send_topology(H1);
+  r.settle();
+  CHECK(r.ctl.subscription_count() < subscriptions);
+  r.net.with(D, [](fake::Speaker &s) { s.refuse_subscribe = false; });
+  CHECK(r.wait(10, [&](const State &) { return r.ctl.subscription_count() == subscriptions; }) > 0);
 }
 
 // Two rooms swap their addresses: each one keeps its own state and events.
@@ -702,6 +761,35 @@ void test_address_swap_households() {
   r.net.rename(O, "Study");
   r.settle();
   CHECK(apart() && r.room(B).volume == 61 && r.room(O).volume == 72 && r.room(O).label == "Study");
+}
+
+// Discovery still has the old addresses: the full read asks the wrong household.
+void test_read_of_other_household() {
+  Rig r;
+  r.boot();
+  r.net.swap_ips(B, O);
+  r.ctl.set_discover_for_test([] {
+    return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}, {"10.0.0.7", O, ""}};
+  });
+  ControllerTest::discover(r.ctl);
+  CHECK(r.logged("is of another household"));
+  State s = r.ctl.snapshot();
+  CHECK(s.rooms.size() == 5 && r.room(K).household_id == H1 && r.room(O).household_id == H2);
+  CHECK(s.favorites_for(K).size() == 6 && s.favorites_for(O).size() == 1);
+}
+
+// Only one household is read from the wrong speaker, so its rooms are in no
+// other list: a command still finds them.
+void test_refused_list_changes_nothing() {
+  Rig r;
+  r.boot();
+  r.net.swap_ips(B, O);
+  r.ctl.set_discover_for_test([] { return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}}; });
+  ControllerTest::discover(r.ctl);
+  CHECK(r.logged("is of another household"));
+  r.ctl.set_room_volume(K, 33);
+  r.settle();
+  CHECK(r.net.get(K).volume == 33 && r.room(K).volume == 33 && r.failure(K).empty());
 }
 
 // Two rooms have swapped their addresses, and no room list has said so yet.
@@ -3107,7 +3195,12 @@ const Test TESTS[] = {
     {"favorites_change_in_read", test_favorites_change_in_read},
     {"alarm", test_alarm},
     {"next_alarm", test_next_alarm},
+    {"alarm_id_later", test_alarm_id_later},
     {"events_after_move", test_events_after_move},
+    {"new_household_address", test_new_household_address},
+    {"new_address_retry", test_new_address_retry},
+    {"read_of_other_household", test_read_of_other_household},
+    {"refused_list_changes_nothing", test_refused_list_changes_nothing},
     {"address_swap", test_address_swap},
     {"address_swap_households", test_address_swap_households},
     {"command_after_swap", test_command_after_swap,

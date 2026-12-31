@@ -143,7 +143,10 @@ std::string Actions::next() {
 
 std::string Actions::normal_() {
   const std::string u = this->room_(), who = this->name_(u);
-  switch (this->pick_(16)) {
+  switch (this->pick_(17)) {
+    case 16:
+      this->net_.snooze(this->net_.get(u).coordinator);
+      return "snooze: group of " + who;
     case 0: {
       const std::string to = this->room_();
       if (this->home_(to) != this->home_(u))
@@ -223,9 +226,10 @@ std::string Actions::speaker_fault_() {
   if (what < 11) {
     static const fake::Fault FAULTS[] = {fake::Fault::UPNP, fake::Fault::CUT, fake::Fault::HANG};
     static const char *const NAMES[] = {"UPnP errors", "half replies", "no replies"};
-    static const char *const ONLY[] = {"", "", "GetVolume", "GetMediaInfo", "GetZoneGroupState", "Browse", "Pause", "Play"};
+    static const char *const ONLY[] = {"", "", "GetVolume", "GetMediaInfo", "GetZoneGroupState", "Browse", "Pause", "Play",
+                                       "GetRunningAlarmProperties"};
     const size_t f = this->pick_(3);
-    const std::string only = ONLY[this->pick_(8)];
+    const std::string only = ONLY[this->pick_(9)];
     this->net_.with(u, [&](fake::Speaker &s) {
       s.fault = FAULTS[f];
       s.fault_action = only;
@@ -380,11 +384,20 @@ void Actions::touch() {
     if (this->off_.count(u))
       continue;
     const fake::Speaker s = this->net_.get(u);
+    const std::string alarm = std::to_string(1 + this->pick_(4));
+    const bool rings = this->chance_(50), snoozed = this->chance_(50);
     auto songs = this->songs_();  // also when it is not used: the numbers of the next names must not differ
     this->net_.set_volume(u, (s.volume + 7) % 101);
     this->net_.set_mute(u, !s.mute);
-    if (s.coordinator == u)
-      this->net_.play_queue(u, std::move(songs), 1);
+    if (s.coordinator != u)
+      continue;
+    if (s.alarm)
+      this->net_.end_alarm(u);
+    if (rings)
+      this->net_.start_alarm(u, alarm);
+    if (snoozed)
+      this->net_.snooze(u);
+    this->net_.play_queue(u, std::move(songs), 1);
   }
   for (const auto &h : this->households_) {
     this->net_.set_favorites(h, this->favorites_());
@@ -395,6 +408,16 @@ void Actions::touch() {
         break;
       }
   }
+}
+
+void Actions::move() {
+  for (const auto &u : this->uuids_) {
+    const std::string ip = this->new_ip_(u);
+    if (this->addresses && this->chance_(50) && !this->off_.count(u))
+      this->net_.set_ip(u, ip);
+  }
+  for (const auto &h : this->households_)
+    this->net_.send_topology(h);
 }
 
 void Actions::power_cut() {
@@ -482,6 +505,7 @@ Lines truth(fake::Network &net, const std::vector<std::string> &uuids) {
     out[id + "shuffle"] = c.play_mode;
     out[id + "crossfade"] = c.crossfade ? "1" : "0";
     out[id + "alarm"] = c.alarm ? c.alarm_id : "";
+    out[id + "snooze"] = c.alarm && c.snooze ? "1" : "0";
   }
   out["all rooms"] = join(rooms);
   out["all groups"] = join(groups);

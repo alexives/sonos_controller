@@ -558,7 +558,10 @@ void Controller::discover_() {
 }
 
 void Controller::read_household_(const std::string &household, const std::string &ip) {
-  this->refresh_topology_(household, ip);
+  bool refused = false;
+  this->refresh_topology_(household, ip, nullptr, &refused);
+  if (refused)
+    return;  // the alarms and favorites there are of the other household too
   this->read_alarms_(household, ip);
   this->read_favorites_(household, ip);
   const std::set<std::string> offline = this->offline_ips_();
@@ -572,7 +575,8 @@ void Controller::read_household_(const std::string &household, const std::string
   }
 }
 
-bool Controller::refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed) {
+bool Controller::refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed,
+                                   bool *refused) {
   Topology list;
   if (parsed != nullptr) {
     list = std::move(*parsed);
@@ -595,6 +599,8 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
   }
   if (other && !own) {
     this->log_(LogLevel::WARN, "Topology from %s is of another household", ip.c_str());
+    if (refused != nullptr)
+      *refused = true;
     return false;
   }
   const bool same = this->topology_.count(household) != 0 && same_layout(this->topology_[household], list);
@@ -626,13 +632,19 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
       this->recover_[r.uuid] = Recovery{};
     }
     // The subscriptions are known by address: the ones on both addresses can
-    // belong to another speaker now. A speaker drops them when its next event
-    // is refused.
+    // belong to another speaker now. They go away at once and with no message:
+    // the old address may not answer, and an event that comes before the
+    // recovery would change the wrong room. A speaker drops them when its next
+    // event is refused. The recovery is for a speaker that does not take new
+    // ones yet: it tries again after seconds, not after a minute.
     if (was->ip != r.ip) {
       this->log_(LogLevel::INFO, "%s moved from %s to %s", r.name.c_str(), was->ip.c_str(), r.ip.c_str());
       for (const auto &sub : this->gena_.subscriptions())
         if (sub.first == was->ip || sub.first == r.ip)
           this->gena_.unsubscribe(sub.first, sub.second, false);
+      auto from = this->household_ip_.find(household);
+      if (from != this->household_ip_.end() && from->second == was->ip)
+        from->second = r.ip;  // the events of the household come from there
       this->recover_[r.uuid] = Recovery{};
     }
     // An offline room gets no recovery until it answers: ask it at once.
@@ -917,10 +929,18 @@ bool Controller::read_group_(const std::string &coord, const std::string &ip) {
     bool snooze = false, other = false;
     {
       std::lock_guard<std::mutex> g(this->lock_);
-      const GroupState *gs = this->state_.group(coord);
-      // The events between two alarms can get lost.
-      other = ra.running && gs != nullptr && gs->alarm_running && gs->alarm.id != ra.alarm_id;
-      snooze = ra.running && !other && gs != nullptr && gs->snooze_running;
+      for (auto &gs : this->state_.groups) {
+        if (gs.coordinator != coord || !ra.running || !gs.alarm_running)
+          continue;
+        if (gs.alarm.id.empty() && !ra.alarm_id.empty()) {
+          // The same alarm: the speaker did not say which one when it started.
+          gs.alarm = this->alarm_info_(gs, ra.alarm_id);
+        } else {
+          // The events between two alarms can get lost.
+          other = gs.alarm.id != ra.alarm_id;
+        }
+        snooze = !other && gs.snooze_running;
+      }
     }
     if (other)
       this->set_alarm_running_(coord, ip, false, false);
@@ -1008,6 +1028,25 @@ void Controller::read_alarms_(const std::string &household, const std::string &i
   this->alarms_[household] = std::move(alarms);
 }
 
+AlarmInfo Controller::alarm_info_(const GroupState &g, const std::string &id) const {
+  AlarmInfo info;
+  info.id = id;
+  auto al = this->alarms_.find(g.household_id);
+  if (al != this->alarms_.end()) {
+    for (const auto &a : al->second.items) {
+      if (a.id == id) {
+        info.start_time = a.start_time;
+        info.room_uuid = a.room_uuid;
+      }
+    }
+  }
+  if (info.room_uuid.empty())
+    info.room_uuid = g.coordinator;
+  const RoomState *r = this->state_.room(info.room_uuid);
+  info.room_label = r != nullptr ? r->label : g.display_name;
+  return info;
+}
+
 void Controller::set_alarm_running_(const std::string &coord, const std::string &ip, bool running, bool snooze) {
   bool was;
   {
@@ -1017,14 +1056,14 @@ void Controller::set_alarm_running_(const std::string &coord, const std::string 
       return;
     was = gs->alarm_running;
   }
-  AlarmInfo info;
+  std::string id;
   if (running && !was) {
     // Which alarm: GetRunningAlarmProperties gives its id, the alarm list
     // its time and room.
     RunningAlarm ra;
     std::string err;
     if (get_running_alarm(ip, ra, &err) && ra.running) {
-      info.id = ra.alarm_id;
+      id = ra.alarm_id;
     } else if (!err.empty()) {
       this->log_(LogLevel::WARN, "Running alarm on %s: %s", ip.c_str(), err.c_str());
     }
@@ -1046,20 +1085,7 @@ void Controller::set_alarm_running_(const std::string &coord, const std::string 
     }
     gs.alarm_running = running;
     if (running) {
-      auto al = this->alarms_.find(gs.household_id);
-      if (al != this->alarms_.end()) {
-        for (const auto &a : al->second.items) {
-          if (a.id == info.id) {
-            info.start_time = a.start_time;
-            info.room_uuid = a.room_uuid;
-          }
-        }
-      }
-      if (info.room_uuid.empty())
-        info.room_uuid = coord;
-      const RoomState *r = this->state_.room(info.room_uuid);
-      info.room_label = r != nullptr ? r->label : gs.display_name;
-      gs.alarm = info;
+      gs.alarm = this->alarm_info_(gs, id);
       this->note_(Change::ALARM_STARTED, coord);
     } else {
       gs.alarm = AlarmInfo{};
@@ -1068,7 +1094,7 @@ void Controller::set_alarm_running_(const std::string &coord, const std::string 
     this->note_(Change::GROUP, coord);
   }
   this->log_(LogLevel::INFO, "Alarm %s on %s (alarm %s)", running ? "started" : "ended", coord.c_str(),
-             info.id.c_str());
+             id.c_str());
 }
 
 bool Controller::sync_subscriptions_(const std::string &only_ip) {
