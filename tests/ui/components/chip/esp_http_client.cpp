@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 
+#include <fcntl.h>
 #include <poll.h>
 #include <strings.h>
 #include <sys/socket.h>
@@ -72,6 +73,9 @@ struct TestHttpClient {
         this->in.append(buf, n);
       return n;
     }
+    // With TLS, a read from such a socket fails when only a part of a record is there.
+    if ((fcntl(this->fd, F_GETFL) & O_NONBLOCK) != 0)
+      return -1;
     pollfd p{this->fd, POLLIN, 0};
     if (poll(&p, 1, limit) == 0)
       return 0;
@@ -157,15 +161,20 @@ static uint16_t port_of(const std::string &host) {
 
 esp_err_t esp_http_client_open(esp_http_client_handle_t c, int write_len) {
   if (c->is_async && c->scheme == "https") {
-    if (c->fd < 0 && (port_of(c->host) == 0 || (c->fd = fake::connect_local(port_of(c->host))) < 0))
-      return ESP_ERR_HTTP_CONNECT;
+    if (c->fd < 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(chip::http_connect_ms));
+      if (port_of(c->host) == 0 || (c->fd = fake::connect_local(port_of(c->host))) < 0)
+        return ESP_ERR_HTTP_CONNECT;
+    }
     if (chip::tls_steps > 0) {
       if (chip::tls_steps != INT_MAX)
         chip::tls_steps--;
       return ESP_ERR_HTTP_EAGAIN;
     }
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(chip::http_connect_ms));
+  const bool async = c->is_async && c->scheme == "https";
+  if (!async)
+    std::this_thread::sleep_for(std::chrono::milliseconds(chip::http_connect_ms));
   c->close();
   c->in.clear();
   c->location.clear();
@@ -190,7 +199,12 @@ esp_err_t esp_http_client_open(esp_http_client_handle_t c, int write_len) {
     out += h.first + ": " + h.second + "\r\n";
   if (write_len > 0)
     out += "Content-Length: " + std::to_string(write_len) + "\r\n";
-  return c->send(out + "\r\n") ? ESP_OK : ESP_FAIL;
+  if (!c->send(out + "\r\n"))
+    return ESP_FAIL;
+  // esp-tls leaves it so after is_async.
+  if (async)
+    fcntl(c->fd, F_SETFL, fcntl(c->fd, F_GETFL) | O_NONBLOCK);
+  return ESP_OK;
 }
 
 int esp_http_client_write(esp_http_client_handle_t c, const char *data, int len) {

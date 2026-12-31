@@ -17,19 +17,31 @@ enum class PictureResult : uint8_t {
   STOPPED,    // by stop()
 };
 
+/// An image that keeps its picture until the next one is complete. Its size is the most that a picture takes: it fits
+/// into it.
+struct Picture : runtime_image::RuntimeImage {
+  Picture(int width, int height)
+      : RuntimeImage(runtime_image::AUTO, image::IMAGE_TYPE_RGB565, image::TRANSPARENCY_OPAQUE, nullptr, false, width,
+                     height),
+        width(width),
+        height(height) {
+    this->set_double_buffer(true);
+  }
+  const int width, height;
+};
+
 /// The host of an address, for the log: the rest can open a private photo.
 std::string picture_host(const std::string &url);
 
-/// Loads one picture (JPEG or PNG) at a time into a RuntimeImage. The download and the decoding of a JPEG run in a
+/// Loads one picture (JPEG or PNG) at a time into a Picture. The download and the decoding of a JPEG run in a
 /// task of their own, so the main loop never waits for a server.
 ///
-/// Every call here is for the main loop. The image must have two buffers (set_double_buffer): the picture that it had
-/// stays until the new one is complete. While busy(), only the loader uses the image.
+/// Every call here is for the main loop. While busy(), only the loader uses the image.
 class PictureLoader {
  public:
   bool busy() const { return this->image_ != nullptr; }
   /// False when there is no memory for the task.
-  bool start(runtime_image::RuntimeImage *image, const std::string &url, uint32_t limit_ms);
+  bool start(Picture *image, const std::string &url, uint32_t limit_ms);
   /// The picture is not wanted any more. It ends soon after, with STOPPED.
   void stop() {
     this->late_ = false;
@@ -51,12 +63,13 @@ class PictureLoader {
   PictureResult open_(esp_http_client_handle_t client, bool https);
   PictureResult read_body_(esp_http_client_handle_t client, int64_t length);
   PictureResult decode_jpeg_();
+  bool size_fits_(uint32_t width, uint32_t height) const;
   PictureResult fail_(const std::string &why);
   bool use_socket_(int fd);
   void forget_socket_();
   static esp_err_t on_event_(esp_http_client_event_t *event);
 
-  runtime_image::RuntimeImage *image_{nullptr};
+  Picture *image_{nullptr};
   std::string url_, error_;
   uint32_t started_{0}, limit_ms_{0};
   bool late_{false};          // it reached its time limit

@@ -71,14 +71,6 @@ class SonosUi : public Component {
     std::string coordinator;
   };
   enum class PictureJob : uint8_t { NONE, HOME_ART, PHOTO, FAVORITE };
-  // Its size is the most that a picture takes: it fits into it.
-  struct Picture : runtime_image::RuntimeImage {
-    Picture(int width, int height)
-        : RuntimeImage(runtime_image::AUTO, image::IMAGE_TYPE_RGB565, image::TRANSPARENCY_OPAQUE, nullptr, false, width,
-                       height) {
-      this->set_double_buffer(true);
-    }
-  };
 
   const lv_font_t *f_(const char *key);
   lv_obj_t *page_(Page p) { return this->pages_[p]->obj; }
@@ -110,7 +102,7 @@ class SonosUi : public Component {
   bool saver_ready_() const;
   void start_picture_(uint32_t now);
   int next_fav_art_() const;
-  bool start_(PictureJob job, runtime_image::RuntimeImage &image, const std::string &url, uint32_t limit_ms);
+  bool start_(PictureJob job, Picture &image, const std::string &url, uint32_t limit_ms);
   void picture_done_(PictureResult result);
   void art_done_(PictureResult result);
   void photo_done_(PictureResult result);

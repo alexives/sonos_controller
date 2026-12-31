@@ -156,6 +156,10 @@ bool photo_is(uint32_t rgb) {
 
 // ---- Steps ----
 
+// Use home() before a new list of favorites. The controller only notes the
+// first event of a speaker: a list that changes between its first read and
+// that event comes with the next full read, minutes later.
+
 // Says which one of a list failed.
 bool said(bool ok, const std::string &what) {
   if (!ok)
@@ -345,8 +349,9 @@ UI_TEST(pictures_home_art_before_a_favorite) {
   Gate gate;
   web.on("x-sonos-http:3", jpeg(256, 256, GREEN));
   web.on("fav.example.com", gate.before(png(RED)));
+  CHECK(home());
   t->net.set_favorites(HOUSE, favorites("fav", 1));
-  CHECK(home() && tap("Favorites") && t->until([&] { return web.count("fav.example.com") == 1; }));
+  CHECK(tap("Favorites") && t->until([&] { return web.count("fav.example.com") == 1; }));
   CHECK(tap("Home") && see("Second") && loads());
   t->net.play_track(K, 2);
   CHECK(t->until([&] { return web.count("fav.example.com") == 2; }));
@@ -362,10 +367,10 @@ UI_TEST(pictures_album_list_before_the_next_favorite) {
   web.on("fav.example.com/1.png", gate.before(png(RED)));
   web.on("fav.example.com/2.png", png(GREEN));
   icloud::serve(web, {});
+  CHECK(home());
   // Only one https connection at a time, so the order is sure.
   t->net.set_favorites(HOUSE, {favorite("fav1", "http://fav.example.com/1.png"),
                                favorite("fav2", "https://fav.example.com/2.png")});
-  CHECK(home());
   pass(21 * SECOND);
   CHECK(tap("Favorites") && t->until([&] { return web.count("/1.png") == 1; }));
   set_link();
@@ -463,8 +468,9 @@ UI_TEST(pictures_of_twenty_other_favorites) {
   web.on("new.example.com", png(GREEN));
   web.on("third.example.com", png(BLUE));
   auto favs = favorites("old", 20);
+  CHECK(home());
   t->net.set_favorites(HOUSE, favs);
-  CHECK(home() && tap("Favorites") && t->until([] { return all_are("old", 20, RED); }));
+  CHECK(tap("Favorites") && t->until([] { return all_are("old", 20, RED); }));
   // Half of them go. The others stay, and nobody asks for them again.
   const auto more = favorites("new", 20);
   std::copy(more.begin(), more.begin() + 10, favs.begin());
@@ -550,11 +556,26 @@ UI_TEST(pictures_by_other_ways) {
                                       "https://a.example.com/tls"};
   for (const auto &url : urls)
     favs.push_back(favorite("way" + std::to_string(favs.size() + 1), url));
+  CHECK(home());
   t->net.set_favorites(HOUSE, favs);
-  CHECK(home() && tap("Favorites") && see("way9"));
+  CHECK(tap("Favorites") && see("way9"));
   for (size_t i = 1; i <= urls.size(); i++)
     CHECK(said(t->until([&] { return favorite_is("way" + std::to_string(i), GREEN); }), urls[i - 1]));
   CHECK(chip::tls_steps == 0);
+}
+
+// The lookup of the name can take most of the time.
+UI_TEST(pictures_after_a_slow_name_lookup) {
+  chip::WebServer web;
+  web.on("https://slow.example.com", png(GREEN));
+  CHECK(home());
+  chip::http_connect_ms = 2000;
+  chip::tls_steps = 3;
+  t->net.set_favorites(HOUSE, {favorite("slow", "https://slow.example.com/1.png")});
+  CHECK(tap("Favorites") && see("slow") && t->until(loads));
+  pass(12 * SECOND);
+  CHECK(loads() && web.count("slow.example.com") == 0);
+  CHECK(t->until([] { return favorite_is("slow", GREEN); }));
 }
 
 // The second connection ends too, not only the first one.
@@ -579,8 +600,9 @@ UI_TEST(pictures_with_no_end_of_the_handshake) {
   web.on("https://b.example.com", png(GREEN));
   web.on("x-sonos-http:3", jpeg(256, 256, GREEN));
   chip::tls_steps = INT_MAX;
+  CHECK(home());
   t->net.set_favorites(HOUSE, {favorite("one", "https://a.example.com/1"), favorite("two", "https://b.example.com/2")});
-  CHECK(home() && tap("Favorites") && see("two") && t->until(loads));
+  CHECK(tap("Favorites") && see("two") && t->until(loads));
   CHECK(longest_stop_ms() < 500 && loads());
   // Home art ends it.
   CHECK(tap("Home") && see("Second") && loads());
@@ -654,8 +676,9 @@ UI_TEST(pictures_jpeg_with_metadata) {
 UI_TEST(pictures_small_jpeg) {
   chip::WebServer web;
   web.on("small.example.com", jpeg(8, 8, GREEN));
+  CHECK(home());
   t->net.set_favorites(HOUSE, favorites("small", 1));
-  CHECK(home() && tap("Favorites") && t->until([] { return favorite_is("small1", GREEN); }));
+  CHECK(tap("Favorites") && t->until([] { return favorite_is("small1", GREEN); }));
 }
 
 UI_TEST(pictures_jpeg_with_a_header_that_does_not_fit) {
@@ -675,8 +698,9 @@ UI_TEST(pictures_jpeg_with_a_header_that_does_not_fit) {
     web.on("file.example.com/" + std::to_string(i + 1) + ".png", {.type = "image/jpeg", .body = files[i]});
   web.on("good.example.com", {.type = "image/jpeg", .body = good});
   favs.push_back(favorites("good", 1)[0]);
+  CHECK(home());
   t->net.set_favorites(HOUSE, favs);
-  CHECK(home() && tap("Favorites") && t->until([] { return favorite_is("good1", RED); }));
+  CHECK(tap("Favorites") && t->until([] { return favorite_is("good1", RED); }));
   CHECK(log.count("bad JPEG header (file.example.com)") == int(files.size()));
 }
 
@@ -711,6 +735,12 @@ UI_TEST(pictures_addresses_stay_out_of_the_log) {
       {"http://a12.example.com/SECRET", "bad JPEG header (a12.example.com)",
        {.type = "image/jpeg", .body = "\xFF\xD8" + std::string(400, 'x')}},
       {"http://a13.example.com/SECRET", "bad PNG (a13.example.com)", broken_png},
+      // With their long side as the tile, the short one is 0.
+      {"http://a14.example.com/SECRET", "bad size (a14.example.com)",
+       {.type = "image/png", .body = pictures::png(600, 8, RED)}},
+      {"http://a15.example.com/SECRET", "bad size (a15.example.com)", jpeg(8, 600, RED)},
+      {"http://a16.example.com/SECRET", "bad size (a16.example.com)",
+       {.type = "image/png", .body = pictures::png(8, 0, RED)}},
   };
   std::vector<fake::Favorite> favs;
   for (const auto &c : cases) {
@@ -719,11 +749,11 @@ UI_TEST(pictures_addresses_stay_out_of_the_log) {
     web.on(host, c.reply);
   }
   web.on("x-sonos-http:3", {.status = 403});
-  t->net.set_favorites(HOUSE, favs);
   CHECK(home());
+  t->net.set_favorites(HOUSE, favs);
   t->net.play_track(K, 2);
   CHECK(t->until([&] { return log.count("Album art failed: HTTP 403 (10.0.0.1)") == 1; }));
-  CHECK(tap("Favorites") && see("case13"));
+  CHECK(tap("Favorites") && see("case16"));
   for (const auto &c : cases)
     CHECK(said(t->until([&] { return log.count("Favorite art failed: " + c.says) >= 1; }), c.says));
   CHECK(log.count("Favorite art failed") == int(cases.size()));
@@ -785,9 +815,36 @@ UI_TEST(pictures_again_when_there_is_memory) {
   chip::free_psram = 1 << 20;
   t->net.set_favorites(HOUSE, favorites("fav", 1));
   CHECK(tap("Favorites") && t->until([&] { return log.count("Favorite art failed: no memory") == 1; }));
+  settle();  // the wait starts just after the line in the log
   chip::free_psram = 32 << 20;
   pass(61 * SECOND);
   CHECK(see("Groups") && tap("Favorites") && t->until([] { return favorite_is("fav1", RED); }));
+}
+
+// More photos than a bad album may have in a row.
+UI_TEST(pictures_photos_stay_on_with_no_memory) {
+  chip::WebServer web;
+  auto &log = *new Log;
+  std::vector<std::string> urls;
+  for (int i = 0; i < 3; i++)
+    urls.push_back("http://photos.example.com/" + std::to_string(i) + ".jpg");
+  icloud::serve(web, urls);
+  web.on("photos.example.com", jpeg(48, 80, BLUE));
+  CHECK(home());
+  set_link();
+  CHECK(t->until([] {
+    pass(SECOND);
+    return photo_is(BLUE);
+  }));
+  pass(121 * SECOND);
+  CHECK(t->until([&] { return log.count("Photos on") == 1; }) && ended());
+  chip::free_psram = 1 << 20;
+  for (int i = 1; i <= 7; i++) {
+    pass(61 * SECOND);
+    CHECK(t->until([&] { return log.count("Photo: no memory") >= i; }) && ended());
+    settle();
+  }
+  CHECK(log.count("Photos off") == 0 && log.count("Photo download failed") == 0 && photo_is(BLUE));
 }
 
 // Good and bad pictures leave nothing behind.

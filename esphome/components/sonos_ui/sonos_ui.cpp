@@ -862,7 +862,7 @@ void SonosUi::load_art_(const std::string &url) {
 
 // ---------------------------------------------------------------- pictures
 
-bool SonosUi::start_(PictureJob job, runtime_image::RuntimeImage &image, const std::string &url, uint32_t limit_ms) {
+bool SonosUi::start_(PictureJob job, Picture &image, const std::string &url, uint32_t limit_ms) {
   if (!this->loader_.start(&image, url, limit_ms)) {
     this->no_task_at_ = millis() | 1;
     return false;

@@ -113,6 +113,10 @@ class JpegSource : public runtime_image::DecodeSource {
         return false;
       if (this->header_.size() > MAX_HEADER)
         return false;
+      if (frame) {
+        this->height_ = segment[3] << 8 | segment[4];
+        this->width_ = segment[5] << 8 | segment[6];
+      }
       this->header_.push_back(0xFF);
       this->header_.push_back(marker);
       this->header_.insert(this->header_.end(), segment, segment + size);
@@ -122,6 +126,8 @@ class JpegSource : public runtime_image::DecodeSource {
     this->scan_ = at;
     return true;
   }
+  int width() const { return this->width_; }
+  int height() const { return this->height_; }
   size_t size() const { return this->header_.size() + this->end_ - this->scan_; }
 
   int32_t read(uint8_t *buf, uint32_t len) override {
@@ -141,6 +147,7 @@ class JpegSource : public runtime_image::DecodeSource {
  protected:
   static constexpr size_t FILL = 256, MAX_SEGMENT = 1000, MAX_HEADER = 16 * 1024;
   std::vector<uint8_t> header_;
+  int width_{0}, height_{0};
   const uint8_t *data_;
   size_t end_, scan_{0}, at_{0};  // scan_: where the data of the first scan is in the file
 };
@@ -154,7 +161,7 @@ std::string picture_host(const std::string &url) {
 
 // ---------------------------------------------------------------- main loop
 
-bool PictureLoader::start(runtime_image::RuntimeImage *image, const std::string &url, uint32_t limit_ms) {
+bool PictureLoader::start(Picture *image, const std::string &url, uint32_t limit_ms) {
   if (this->busy())
     return false;
   this->url_ = url;
@@ -277,14 +284,28 @@ PictureResult PictureLoader::load_() {
   // The first bytes say what it is: servers send wrong content types.
   if (this->size_ > 2 && this->data_[0] == 0xFF && this->data_[1] == 0xD8)
     return this->decode_jpeg_();
-  // The size of the picture is always first in a PNG. The decoder takes 0 for "no memory".
-  static const uint8_t ZERO[4]{};
-  if (this->size_ > 33 && memcmp(this->data_, "\x89PNG\r\n\x1a\n", 8) == 0 && memcmp(this->data_ + 12, "IHDR", 4) == 0 &&
-      memcmp(this->data_ + 16, ZERO, 4) != 0 && memcmp(this->data_ + 20, ZERO, 4) != 0) {
+  // The size of the picture is always first in a PNG.
+  if (this->size_ > 33 && memcmp(this->data_, "\x89PNG\r\n\x1a\n", 8) == 0 && memcmp(this->data_ + 12, "IHDR", 4) == 0) {
+    const auto number = [this](int at) {
+      const uint8_t *b = this->data_ + at;
+      return uint32_t{b[0]} << 24 | uint32_t{b[1]} << 16 | uint32_t{b[2]} << 8 | b[3];
+    };
+    if (!this->size_fits_(number(16), number(20)))
+      return this->fail_("bad size");
     this->png_ = true;
     return PictureResult::LOADED;
   }
   return this->fail_("not a JPEG or PNG");
+}
+
+// Not so for a side of 0, also after the scaling of a very wide or a very narrow picture (as in RuntimeImage::resize()).
+// The decoders say "no memory" for those.
+bool PictureLoader::size_fits_(uint32_t width, uint32_t height) const {
+  if (width == 0 || height == 0 || width > INT32_MAX || height > INT32_MAX)
+    return false;
+  const float scale = std::min(static_cast<float>(this->image_->width) / width,
+                               static_cast<float>(this->image_->height) / height);
+  return static_cast<int>(width * scale) > 0 && static_cast<int>(height * scale) > 0;
 }
 
 // One request. LOADED: the file is in data_, or `location` has the next address.
@@ -337,9 +358,14 @@ PictureResult PictureLoader::open_(esp_http_client_handle_t client, bool https) 
   const uint32_t start = millis();
   esp_err_t err = esp_http_client_open(client, 0);
   uint32_t last_data = millis();
-  // After a full wait esp-tls has lost track of the connection: it would never complete.
-  if (err == ESP_ERR_HTTP_EAGAIN && last_data - start >= static_cast<uint32_t>(WAIT_MS))
-    return this->fail_("no connection");
+  // After a wait for the connection that was too long, esp-tls has lost track of it: it would never complete. A slow name
+  // lookup before it is no reason to give up.
+  if (err == ESP_ERR_HTTP_EAGAIN && last_data - start >= static_cast<uint32_t>(WAIT_MS)) {
+    sockaddr_storage peer;
+    socklen_t size = sizeof peer;
+    if (::getpeername(esp_http_client_get_socket(client), reinterpret_cast<sockaddr *>(&peer), &size) != 0)
+      return this->fail_("no connection");
+  }
   while (err == ESP_ERR_HTTP_EAGAIN) {
     // The TLS handshake goes on. The time limit and stop() count here too.
     if (this->stop_)
@@ -410,6 +436,8 @@ PictureResult PictureLoader::decode_jpeg_() {
   JpegSource source(this->data_, this->size_);
   if (!source.read_header())
     return this->fail_("bad JPEG header");
+  if (!this->size_fits_(source.width(), source.height()))
+    return this->fail_("bad size");
   if (!this->image_->begin_decode(source.size(), runtime_image::JPEG))
     return PictureResult::NO_MEMORY;
   int step = this->image_->begin_source(&source);
