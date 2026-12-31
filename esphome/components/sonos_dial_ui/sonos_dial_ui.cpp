@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "esphome/components/network/util.h"
@@ -140,11 +141,13 @@ static std::string fit(const std::string &name, const std::string &end, const lv
     return name + end;
   std::string cut = name;
   do {
-    cut.pop_back();
-    while (!cut.empty() && (cut.back() == ' ' || ((uint8_t) cut.back() & 0xC0) == 0x80))
+    // One character: the bytes that follow its first one, then that one.
+    while (!cut.empty() && ((uint8_t) cut.back() & 0xC0) == 0x80)
       cut.pop_back();
-    if (!cut.empty() && (uint8_t) cut.back() >= 0xC0)
-      cut.pop_back();  // the first byte of a character that lost its rest
+    if (!cut.empty())
+      cut.pop_back();
+    while (!cut.empty() && cut.back() == ' ')
+      cut.pop_back();
   } while (!cut.empty() && wide(cut + "\u2026" + end));
   return cut + "\u2026" + end;
 }
@@ -1072,13 +1075,15 @@ void SonosDialUi::run_debug_() {
       });
       this->stale_ = true;
     } else if (k == "max") {
-      this->settings_->set_max_volume(atoi(v.c_str()));  // saved
+      // Saved. It takes a byte: more than that must not wrap to a lower number.
+      this->settings_->set_max_volume(std::min(strtoul(v.c_str(), nullptr, 10), 255UL));
     } else if (k == "turn") {
       this->turn(atoi(v.c_str()));
     } else if (k == "press") {
       this->press();
     } else if (k == "swipe") {
-      this->swipe(v == "up" ? Swipe::UP : v == "down" ? Swipe::DOWN : v == "left" ? Swipe::LEFT : Swipe::RIGHT);
+      if (v == "up" || v == "down" || v == "left" || v == "right")
+        this->swipe(v == "up" ? Swipe::UP : v == "down" ? Swipe::DOWN : v == "left" ? Swipe::LEFT : Swipe::RIGHT);
     } else if (k == "tap" && sscanf(v.c_str(), "%d,%d", &x, &y) == 2) {
       this->tap(x, y);
     }
