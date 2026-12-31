@@ -308,8 +308,37 @@ TEST(group_with_another_speaker) {
   check_refused(r, [](auto &ip, auto *e) { return play_favorite(ip, O, favorite(RADIO), e); }, O_IP, "its group has");
   // Its own volume changes nothing for Den.
   CHECK(set_volume(O_IP, 1) && r.net.get(O).volume == 1 && r.net.get(D).volume == 20);
-  // It can leave: Den keeps the music.
-  CHECK(leave_group(O_IP) && r.net.get(D).coordinator == D);
+  // If it goes, Den gets its music and its queue.
+  check_refused(r, [](auto &ip, auto *e) { return leave_group(ip, e); }, O_IP, "its group has a speaker that is not");
+  check_refused(r, [](auto &ip, auto *e) { return join_group(ip, K, e); }, O_IP, "its group has a speaker that is not");
+  CHECK(r.net.get(D).coordinator == O && r.net.get(D).queue.size() == 2);
+  // As a member it changes nothing for Den.
+  r.group(D, D);
+  r.group(O, D);
+  CHECK(join_group(O_IP, K) && r.net.get(O).coordinator == K && r.net.get(D).coordinator == D);
+}
+
+// Bath is in the group of Kitchen, and would get the queue of Kitchen.
+TEST(queue_of_another_member_must_stay) {
+  Rig r;
+  r.group(O, O);
+  r.group(B, K);
+  r.net.with(K, [](fake::Speaker &s) { s.queue.resize(1); });
+  check_refused(r, [](auto &ip, auto *e) { return leave_group(ip, e); }, K_IP, "the queue of RINCON_B, in its group, must stay");
+  check_refused(r, [](auto &ip, auto *e) { return join_group(ip, O, e); }, K_IP, "the queue of RINCON_B, in its group, must stay");
+  CHECK(r.net.get(B).queue.size() == 2 && r.net.get(B).coordinator == K);
+  // With other rooms on the list in its group, it can go.
+  r.group(B, B);
+  r.group(O, K);
+  CHECK(leave_group(K_IP) && r.net.get(K).coordinator == K && r.net.get(O).coordinator == O);
+}
+
+// "No answer" would make the room offline after some seconds.
+TEST(refusal_says_nothing_about_the_speaker) {
+  Rig r;
+  HttpResponse resp;
+  resp.outcome = HttpOutcome::ANSWER;
+  CHECK(!http_request(K_IP, 1400, "GET", "/reboot", {}, "", resp) && resp.outcome == HttpOutcome::NOT_SENT);
 }
 
 TEST(queue_that_must_stay) {
@@ -330,7 +359,7 @@ TEST(queue_that_must_stay) {
   // With Kitchen in its group, Kitchen would take the queue.
   CHECK(join_group(K_IP, B));
   check_refused(r, [](auto &ip, auto *e) { return leave_group(ip, e); }, B_IP, "must stay");
-  CHECK(leave_group(K_IP));
+  CHECK(leave_group(K_IP));  // a member
   CHECK(queue() == 2);
 }
 
@@ -379,6 +408,15 @@ TEST(lists) {
            {K + "@kitchen.local", "none", 0, "not <ID>@<address>"},
            {K + "@10.0.0", "none", 0, "not <ID>@<address>"},
            {K + "@10.0.0.256", "none", 0, "not <ID>@<address>"},
+           {K1 + "," + B + "@10.0.0", "none", 0, "not <ID>@<address>"},
+           {K + "@10.0.0.1.2", "none", 0, "not <ID>@<address>"},
+           {K + "@10.0..1", "none", 0, "not <ID>@<address>"},
+           {K + "@10.0.0.", "none", 0, "not <ID>@<address>"},
+           {K + "@010.0.0.1", "none", 0, "not <ID>@<address>"},
+           {K + "@0xa.0.0.1", "none", 0, "not <ID>@<address>"},
+           {K + "@10.0.0.0001", "none", 0, "not <ID>@<address>"},
+           {K1 + " or more", "none", 0, "not <ID>@<address>"},
+           {K + "@255.0.10.249", "none", 1, ""},
            {K1 + ":1400", "none", 0, "not <ID>@<address>"},
            {"RINCON_@" + K_IP, "none", 0, "not <ID>@<address>"},
            {"rincon_k@" + K_IP, "none", 0, "not <ID>@<address>"},

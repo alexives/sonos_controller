@@ -1,10 +1,7 @@
 #include "guard.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <map>
-#include <netinet/in.h>
-#include <sys/socket.h>
 
 #include "esphome/components/sonos/http.h"
 #include "esphome/components/sonos/services.h"
@@ -116,13 +113,23 @@ bool valid_uuid(const std::string &s) {
                      [](char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z'); });
 }
 
-std::vector<std::string> split(const std::string &s) {
+std::vector<std::string> split(const std::string &s, char at) {
   std::vector<std::string> out;
   size_t from = 0;
-  for (size_t comma; (comma = s.find(',', from)) != std::string::npos; from = comma + 1)
-    out.push_back(s.substr(from, comma - from));
+  for (size_t end; (end = s.find(at, from)) != std::string::npos; from = end + 1)
+    out.push_back(s.substr(from, end - from));
   out.push_back(s.substr(from));
   return out;
+}
+
+// Not inet_pton(): the one of the chip also takes "10.0.0", octal and hex
+// parts, and any text after a space.
+bool valid_ip(const std::string &s) {
+  const auto parts = split(s, '.');
+  return parts.size() == 4 && std::all_of(parts.begin(), parts.end(), [](const std::string &p) {
+           return !p.empty() && p.size() <= 3 && (p.size() == 1 || p[0] != '0') &&
+                  std::all_of(p.begin(), p.end(), [](char c) { return c >= '0' && c <= '9'; }) && std::stoi(p) <= 255;
+         });
 }
 
 }  // namespace
@@ -139,11 +146,10 @@ bool SpeakerGuard::parse_(const std::string &speakers, const std::string &keep_q
     this->error_ = "the list of speakers is empty";
     return false;
   }
-  for (const auto &entry : split(speakers)) {
+  for (const auto &entry : split(speakers, ',')) {
     const size_t at = entry.find('@');
     Listed l{entry.substr(0, at), at == std::string::npos ? "" : entry.substr(at + 1)};
-    in_addr addr{};
-    if (!valid_uuid(l.uuid) || inet_pton(AF_INET, l.ip.c_str(), &addr) != 1) {
+    if (!valid_uuid(l.uuid) || !valid_ip(l.ip)) {
       this->error_ = "not <ID>@<address>: \"" + entry + "\"";
       return false;
     }
@@ -157,7 +163,7 @@ bool SpeakerGuard::parse_(const std::string &speakers, const std::string &keep_q
   }
   if (keep_queue == "none")
     return true;
-  for (const auto &uuid : split(keep_queue)) {
+  for (const auto &uuid : split(keep_queue, ',')) {
     if (!this->listed_(uuid)) {
       this->error_ = "keep_queue must be \"none\" or IDs from the list of speakers: \"" + uuid + "\"";
       return false;
@@ -234,16 +240,22 @@ std::string SpeakerGuard::check_command_(const std::string &host, uint16_t port,
   const Room *room = t.room(uuid);
   if (room == nullptr || room->ip != host)
     return host + " is not the address of " + uuid + " now";
-  if (!join.empty()) {
-    if (!this->group_listed_(t, join))
-      return "a join to a group with a speaker that is not on the list";
-  } else if (call.kind == Kind::PLAYBACK || call.kind == Kind::QUEUE || call.kind == Kind::SOURCE) {
-    if (!this->group_listed_(t, uuid))
-      return "its group has a speaker that is not on the list";
-  } else if (call.kind == Kind::LEAVE && keep_queue && room->is_coordinator() && t.group_of(uuid)->members.size() > 1) {
-    // The other rooms of the group take the queue with them.
-    return "the queue of " + host + " must stay";
+  if (!join.empty() && !this->group_listed_(t, join))
+    return "a join to a group with a speaker that is not on the list";
+  // A command to the group changes all of its rooms.
+  bool whole_group = call.kind == Kind::PLAYBACK || call.kind == Kind::QUEUE || call.kind == Kind::SOURCE;
+  // A join or a leave changes only this room, but the other rooms of a
+  // coordinator get another one, with its source and its queue.
+  if (!join.empty() || call.kind == Kind::LEAVE) {
+    const Group *g = t.group_of(uuid);
+    whole_group = g != nullptr && room->is_coordinator() && g->members.size() > 1;
+    if (whole_group)
+      for (const auto &m : g->members)
+        if (this->keep_queue_.count(m))
+          return "the queue of " + m + ", in its group, must stay";
   }
+  if (whole_group && !this->group_listed_(t, uuid))
+    return "its group has a speaker that is not on the list";
   return "";
 }
 
