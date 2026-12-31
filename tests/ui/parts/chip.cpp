@@ -51,6 +51,12 @@ UI_TEST(chip_clock) {
   CHECK(t->until([&] { return rang; }));
 }
 
+// Without the wrap, this ends the program.
+UI_TEST(chip_restart) {
+  t->on_main([] { esphome::App.safe_reboot(); });
+  CHECK(chip::restarts == 1);
+}
+
 UI_TEST(chip_preferences) {
   struct Large {
     char text[1000];

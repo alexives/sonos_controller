@@ -155,29 +155,39 @@ UI_TEST(settings_full_lists) {
   Device d;
   d.start();
   auto room = [](int i) { return "RINCON_" + std::to_string(100 + i); };
+  auto uri = [](int i) { return "x-test:" + std::to_string(i); };
+  auto hide = [&uri](Device &x, int i, bool hidden) {
+    char key[16];
+    snprintf(key, sizeof key, "fav:%08x", (unsigned) esphome::panel_settings::PanelSettings::uri_hash(uri(i)));
+    x.set(key, hidden ? "1" : "0");
+  };
   for (int i = 0; i < 25; i++)
     d.set("room:" + room(i), "1");
-  for (int i = 1; i <= 65; i++) {
-    char key[16];
-    snprintf(key, sizeof key, "fav:%x", i);
-    d.set(key, "1");
-  }
+  for (int i = 0; i < 65; i++)
+    hide(d, i, true);
   Device again(KEEP);
   again.start();
   for (int i = 0; i < 24; i++)
     CHECK(again.settings.room_hidden(room(i)));
   CHECK(!d.settings.room_hidden(room(24)) && !again.settings.room_hidden(room(24)));
-  // A favorite is read by its address: look at what the list takes.
-  again.set("fav:41", "0");  // the 65th: was never in it
-  again.set("fav:1", "0");
-  again.set("fav:41", "1");
-  chip::nvs.full = true;  // and a full store does not lose the value on the device
-  again.set("return_timeout", "77");
-  CHECK(again.settings.return_timeout_s() == 77);
-  chip::nvs.full = false;
+  for (int i = 0; i < 64; i++)
+    CHECK(d.settings.favorite_hidden(uri(i)) && again.settings.favorite_hidden(uri(i)));
+  CHECK(!d.settings.favorite_hidden(uri(64)) && !again.settings.favorite_hidden(uri(64)));
+
+  // One shown again makes room for another.
+  hide(again, 0, false);
+  hide(again, 64, true);
   Device third(KEEP);
   third.start();
-  CHECK(third.settings.return_timeout_s() == 60);
+  CHECK(!third.settings.favorite_hidden(uri(0)) && third.settings.favorite_hidden(uri(64)));
+
+  chip::nvs.full = true;  // a full store does not lose the value on the device
+  third.set("return_timeout", "77");
+  CHECK(third.settings.return_timeout_s() == 77);
+  chip::nvs.full = false;
+  Device fourth(KEEP);
+  fourth.start();
+  CHECK(fourth.settings.return_timeout_s() == 60);
 }
 
 UI_TEST(settings_album_link) {

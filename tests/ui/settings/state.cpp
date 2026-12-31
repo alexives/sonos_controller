@@ -2,6 +2,7 @@
 #include "device.h"
 
 #include "esphome/components/sonos/memory.h"
+#include "esphome/core/hal.h"
 
 using namespace settings;
 
@@ -191,6 +192,26 @@ UI_TEST(settings_state_dial) {
   d.loop();
   CHECK(d.get("/api/state").body.empty());
   CHECK(has(ask(), "\"max_volume\":60"));
+}
+
+// The web task can note a request just after the main loop read the clock, so
+// that its time is ahead. That is not an old request.
+UI_TEST(settings_dial_request_ahead_of_the_loop) {
+  struct Peek : esphome::panel_settings::PanelSettings {
+    static auto asked() { return &Peek::state_asked_; }
+  };
+  Device d;
+  d.settings.set_dial(true);
+  d.start();
+  const Device::Reply first = d.request({.url = "/api/state", .headers = {{"Cookie", d.cookie()}}});
+  CHECK(json_shape(first.body));
+  auto &asked = d.settings.*Peek::asked();
+  t->on_main([&] {
+    asked = esphome::millis() + 1000;  // far enough ahead for any computer
+    d.settings.loop();
+  });
+  CHECK(asked != 0);
+  CHECK(json_shape(d.get("/api/state").body));
 }
 
 // With the RAM short the page keeps the last data, and changes still apply.

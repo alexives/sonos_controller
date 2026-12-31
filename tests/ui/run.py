@@ -121,6 +121,10 @@ def main() -> int:
                     print(line)
             if this not in (0, 1):
                 print(f"FAIL {name}: the program ended with {this}")
+            elif not re.search(rf"^(ok  |FAIL|QUARANTINED) {name}\b", text, re.MULTILINE):
+                # exit(0) in the middle of a test would pass with no result.
+                print(f"FAIL {name}: the program ended with no result for it")
+                this = 1
             code = code or this
     ok = [same_picture(bmp, HERE / device) for bmp in sorted(out.glob("*.bmp"))]
     if code != 0 or not all(ok):
