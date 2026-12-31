@@ -97,8 +97,10 @@ esp_err_t esp_partition_erase_range(const esp_partition_t *part, size_t offset, 
 esp_err_t esp_partition_write(const esp_partition_t *, size_t offset, const void *data, size_t size) {
   if (!in_range(offset, size))
     return ESP_ERR_INVALID_SIZE;
-  if (chip::flash.fail_write)
+  if (chip::flash.fail_write || chip::flash.writes_left == 0)
     return ESP_FAIL;
+  if (chip::flash.writes_left > 0)
+    chip::flash.writes_left--;
   chip::flash.writes++;
   for (size_t i = 0; i < size; i++)
     chip::flash.bytes[offset + i] &= static_cast<const uint8_t *>(data)[i];
@@ -108,6 +110,8 @@ esp_err_t esp_partition_write(const esp_partition_t *, size_t offset, const void
 esp_err_t esp_partition_read(const esp_partition_t *, size_t offset, void *data, size_t size) {
   if (!in_range(offset, size))
     return ESP_ERR_INVALID_SIZE;
+  if (chip::flash.on_read)
+    chip::flash.on_read();
   if (chip::flash.fail_read)
     return ESP_FAIL;
   memcpy(data, chip::flash.bytes.data() + offset, size);

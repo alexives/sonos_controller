@@ -7,8 +7,6 @@ using namespace art;
 
 namespace {
 
-constexpr int GREEN = 0x07E0;
-
 UI_TEST(art_home) {
   chip::WebServer web;
   web.on("/green.png", {.type = "image/png", .body = pictures::png(120, 120, 0x00FF00), .part = 1000});

@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -56,6 +57,9 @@ struct Flash {
   bool missing = false;
   std::atomic<bool> fail_map{false}, fail_erase{false}, fail_write{false}, fail_read{false};
   std::atomic<int> erases{0}, writes{0};
+  std::atomic<int> writes_left{-1};  // the writes after this many fail; -1: none
+  // Before each read, on the thread that reads. Set it while nothing runs.
+  std::function<void()> on_read;
 };
 inline Flash flash;
 
