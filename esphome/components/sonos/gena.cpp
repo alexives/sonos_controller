@@ -148,10 +148,15 @@ bool GenaClient::poll(int timeout_ms, const Callback &on_event, const Lost &on_l
                       const std::set<std::string> &offline) {
   auto choose = [this](const std::map<std::string, std::string> &headers) -> BodyFilter {
     auto sid = headers.find("sid");
-    for (const auto &s : this->subs_)
-      if (sid != headers.end() && s.sid == sid->second && s.service == Service::ZONE_GROUP_TOPOLOGY)
+    for (const auto &s : this->subs_) {
+      if (sid == headers.end() || s.sid != sid->second)
+        continue;
+      if (s.service == Service::ZONE_GROUP_TOPOLOGY)
         return this->room_list_filter_ ? this->room_list_filter_() : zone_group_filter();
-    return nullptr;
+      return nullptr;
+    }
+    // Nobody uses this body, but its sender gets a reply: keep nothing of it.
+    return [](std::string &piece) { piece.clear(); };
   };
   // By its address, or by the SID when the network changes the address.
   auto is_known = [this](const std::string &ip, const std::map<std::string, std::string> &headers) {

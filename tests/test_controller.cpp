@@ -1285,6 +1285,38 @@ void test_unknown_event() {
   }
 }
 
+// An event for a subscription that is not known, from before a restart: its
+// sender gets the 412, also when the RAM has no room for the body.
+void test_unknown_event_keeps_nothing() {
+  Rig r;
+  r.boot();
+  static std::atomic<int> asked;
+  asked = 0;
+  memory_for_test = [](size_t, size_t) {
+    asked++;
+    return false;
+  };
+  const std::string body(60000, 'x');
+  for (const char *sid : {"SID: uuid:RINCON_D_sub99\r\n", ""}) {
+    int fd = fake::connect_local(r.ctl.event_port());
+    std::thread sender([&] {
+      fake::send_text(fd, "NOTIFY /notify/1 HTTP/1.1\r\n" + std::string(sid) + "Content-Length: 60000\r\n\r\n" + body);
+    });
+    std::string reply;
+    // real time: the long limit of a wait for a reply over a real connection
+    for (const int64_t end = real_ms() + 5000; reply.empty() && real_ms() < end;) {
+      r.one();
+      reply = fake::read_all(fd, 10);
+    }
+    sender.join();
+    ::close(fd);
+    CHECK(reply.find(" 412 ") != std::string::npos);
+  }
+  CHECK(asked == 0);
+  memory_for_test = nullptr;
+  CHECK(!r.logged("Could not read an event"));
+}
+
 // The same from a sender with no subscription: no new read of the state.
 void test_unreadable_unknown_event() {
   Rig r;
@@ -4475,6 +4507,7 @@ const Test TESTS[] = {
     {"lost_subscription", test_lost_subscription},
     {"unreadable_event", test_unreadable_event},
     {"unknown_event", test_unknown_event},
+    {"unknown_event_keeps_nothing", test_unknown_event_keeps_nothing},
     {"unreadable_unknown_event", test_unreadable_unknown_event},
     {"event_from_address", test_event_from_address},
     {"command_beside_broken_sender", test_command_beside_broken_sender},
