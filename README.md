@@ -33,9 +33,11 @@ make -C tests check
 
 This runs against fake speakers, so it won't start blasting music in your kitchen.
 
-If you change how we talk to the speakers, I'd like a test for it. If you're fixing a bug, write the test that fails first. We're at about 80% coverage on that code and CI will complain if it drops. `make -C tests coverage-all` (needs Docker) shows the coverage of everything, screens too. The Panel's main screens and the Dial's home screen have tests too (`make -C tests ui`, needs Docker), and a new one is just a file in `tests/ui/panel` or `tests/ui/dial`. The other screens don't have any yet, so for those just try it on a real one and tell me what you did.
+If you're fixing a bug, write the test that fails first. `make -C tests coverage-all` (needs Docker) shows the coverage of everything, screens too. The Panel's main screens and the Dial's home screen have tests too (`make -C tests ui`, needs Docker), and a new one is just a file in `tests/ui/panel` or `tests/ui/dial`.
 
 ## Contributing
+
+New code needs tests, and that includes the screens. CI checks the coverage of every file and fails if one drops below its floor. If you add tests, run `make -C tests floor-all` (needs Docker) and commit the new floors, so we don't lose the ground you gained. If something really can't be tested off the device, say so in the PR and tell me how you tried it.
 
 Go for it! If it's something big, open an issue first so we can talk about it before you spend a bunch of time on it. Otherwise, branch from `main`, run the tests, and open a PR.
 
