@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <csignal>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -106,6 +107,59 @@ void test_no_connection() {
   // No TCP to the broadcast address: the system refuses at once, and sends nothing.
   CHECK(!http_request("255.255.255.255", 1400, "GET", "/", {}, "", resp, 250, &error));
   CHECK(error == "connect to 255.255.255.255:1400 failed");
+}
+
+// An address on this computer where a connection gets no reply at all.
+struct Silent {
+#ifdef __APPLE__
+  std::string host = "127.0.0.2";  // on the loopback interface, but nobody has it
+  uint16_t port = 1400;
+#else
+  // Linux has that address, but ignores a connection when too many wait.
+  std::string host = "127.0.0.1";
+  uint16_t port = 0;
+  std::vector<int> fds;
+  Silent() {
+    this->fds.push_back(fake::listen_local(this->port));
+    ::listen(this->fds[0], 0);
+    for (int i = 0; i < 3; i++)
+      this->fds.push_back(fake::connect_to(this->host, this->port, 50));
+  }
+  ~Silent() {
+    for (int fd : this->fds)
+      if (fd >= 0)
+        ::close(fd);
+  }
+#endif
+};
+
+void test_connect_timeout() {
+  Silent silent;
+  HttpResponse resp;
+  std::string error;
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(!http_request(silent.host, silent.port, "GET", "/", {}, "", resp, 150, &error));
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(error == "connect to " + silent.host + ":" + std::to_string(silent.port) + " failed");
+  CHECK(resp.outcome == HttpOutcome::NO_ANSWER);
+  CHECK(ms >= 140 && ms < 3000);
+}
+
+// The other side takes the connection and never reads: the request does not
+// fit in the buffers of the system.
+void test_send_timeout() {
+  uint16_t port = 0;
+  int lfd = fake::listen_local(port);
+  HttpResponse resp;
+  std::string error;
+  CHECK(!http_request("127.0.0.1", port, "POST", "/", {}, std::string(32 << 20, 'x'), resp, 100, &error));
+  CHECK(error == "send failed" && resp.outcome == HttpOutcome::NO_ANSWER);
+  ::close(lfd);
+}
+
+void test_line_with_no_colon() {
+  Result r = get({"HTTP/1.1 200 OK\r\nno colon here\r\nX-A: b\r\nContent-Length: 2\r\n\r\nhi"});
+  CHECK(r.ok && r.resp.body == "hi" && r.resp.headers.size() == 2 && r.resp.header("x-a") == "b");
 }
 
 // What the controller learns about a speaker from each request.
@@ -217,6 +271,53 @@ std::string chunk_of(const std::string &data) {
   char size[20];
   snprintf(size, sizeof(size), "%zx\r\n", data.size());
   return size + data + "\r\n";
+}
+
+// A chunk with no line end after it is not complete, and one with a size that
+// is no number is not the end of the body.
+void test_bad_chunks() {
+  const std::string chunked = "Transfer-Encoding: chunked\r\n\r\n";
+  for (const char *end : {"", "\r"}) {
+    Result r = get({"HTTP/1.1 200 OK\r\n" + chunked + "4\r\nWiki" + end});
+    CHECK(!r.ok && r.error == "chunked body cut short");
+  }
+  HttpServer server;
+  CHECK(server.start(0));
+  uint32_t failed = 0;
+  for (const char *size : {"zz", "", ";x=y"}) {
+    const std::string body = "3\r\nabc\r\n" + std::string(size) + "\r\nabc\r\n0\r\n\r\n";
+    CHECK(get({"HTTP/1.1 200 OK\r\n" + chunked + body}).error == "bad chunk size");
+    CHECK(send_to(server, "NOTIFY / HTTP/1.1\r\n" + chunked + body).handled == 0 && server.failed() == ++failed);
+  }
+}
+
+// This process may open no more files: no request goes out, and no event
+// comes in, until it may again.
+void test_no_socket() {
+  HttpServer server, other;
+  CHECK(server.start(0));
+  int fd = fake::connect_local(server.port());
+  fake::send_text(fd, "NOTIFY / HTTP/1.1\r\n\r\n");
+  rlimit old{};
+  CHECK(getrlimit(RLIMIT_NOFILE, &old) == 0);
+  rlimit none = old;
+  none.rlim_cur = 0;
+  CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
+  HttpResponse resp;
+  std::string error;
+  const bool sent = http_request("127.0.0.1", server.port(), "GET", "/", {}, "", resp, 250, &error);
+  const std::string local = local_ip_for("127.0.0.1");
+  const bool started = other.start(0);
+  int calls = 0;
+  const int handled = server.poll(1000, [&](HttpRequest &) { return calls++, 200; });
+  CHECK(setrlimit(RLIMIT_NOFILE, &old) == 0);
+  ::close(fd);
+  CHECK(!sent && error == "socket failed" && resp.outcome == HttpOutcome::NOT_SENT);
+  CHECK(local.empty() && !started && !other.running());
+  CHECK(handled == 0 && calls == 0 && server.failed() == 0);
+  // Linux kept that connection, and a Mac did not.
+  server.poll(0, [](HttpRequest &) { return 200; });
+  CHECK(send_to(server, "NOTIFY / HTTP/1.1\r\n\r\n").handled == 1);
 }
 
 // The three ways to send a body: up to the limit is read, one byte more is
@@ -926,6 +1027,32 @@ void test_filter() {
   CHECK(!get({"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\ncut"}, false, "", 250, zone_group_filter()).ok);
 }
 
+// The limit also holds for what a filter makes of a body.
+void test_filter_makes_more() {
+  const std::string ok = "HTTP/1.1 200 OK\r\n";
+  const std::vector<std::vector<std::string>> replies = {
+      {ok + "Transfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n"},
+      {ok + "Content-Length: 4\r\n\r\nWiki"},
+      {ok + "Content-Length: 4\r\n\r\n", "Wiki"},
+      {ok + "\r\nWiki"},
+      {ok + "\r\n", "Wiki"},
+  };
+  for (const auto &reply : replies)
+    for (size_t size : {HTTP_MAX_BODY, HTTP_MAX_BODY + 1}) {
+      Result r = get(reply, false, "", 1000, [size, done = false](std::string &piece) mutable {
+        if (!piece.empty() && !done)
+          piece.assign(size, 'x');
+        else
+          piece.clear();
+        done |= !piece.empty();
+      });
+      if (size == HTTP_MAX_BODY)
+        CHECK(r.ok && r.resp.body.size() == size);
+      else
+        CHECK(!r.ok && r.error == "body too large");
+    }
+}
+
 // A body that does not fit in the RAM is an error, and one that fits after a
 // short wait is not. Small ones do not ask.
 std::atomic<int> g_no_memory{0};  // how many times the answer is no
@@ -962,10 +1089,15 @@ const Test TESTS[] = {
     {"replies", test_replies},
     {"broken_replies", test_broken_replies},
     {"no_connection", test_no_connection},
+    {"connect_timeout", test_connect_timeout},
+    {"send_timeout", test_send_timeout},
+    {"line_with_no_colon", test_line_with_no_colon},
     {"outcomes", test_outcomes},
     {"urls", test_urls},
     {"server", test_server},
     {"huge_length", test_huge_length},
+    {"bad_chunks", test_bad_chunks},
+    {"no_socket", test_no_socket},
     {"size_limit", test_size_limit},
     {"chunked_too_large", test_chunked_too_large},
     {"extra_bytes", test_extra_bytes},
@@ -989,6 +1121,7 @@ const Test TESTS[] = {
     {"slow_good_reply", test_slow_good_reply},
     {"event_size_limit", test_event_size_limit},
     {"filter", test_filter},
+    {"filter_makes_more", test_filter_makes_more},
 };
 
 }  // namespace

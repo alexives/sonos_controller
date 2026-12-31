@@ -324,7 +324,13 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
         if (!receive())
           return false;
       }
-      size_t left = strtoul(raw.substr(0, line_end).c_str(), nullptr, 16);
+      const std::string size = raw.substr(0, line_end);
+      char *size_end = nullptr;
+      size_t left = strtoul(size.c_str(), &size_end, 16);
+      if (size_end == size.c_str()) {  // no number: not the end of the body
+        set_error(error, "bad chunk size");
+        return false;
+      }
       raw.erase(0, line_end + 2);
       if (left == 0)
         break;
