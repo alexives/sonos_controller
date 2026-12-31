@@ -385,8 +385,10 @@ void Controller::step() {
     this->confirm_at_.clear();
     this->silent_ips_.clear();
   }
+  // The full read can take most of the minute that the renewals have: they come first.
   if (!this->discovered_ || this->household_ip_.empty() ||
-      now - this->last_discovery_ >= static_cast<int64_t>(this->cfg_.discovery_interval_ms)) {
+      (now - this->last_discovery_ >= static_cast<int64_t>(this->cfg_.discovery_interval_ms) &&
+       !this->gena_.renewal_due())) {
     this->discover_();
     this->sync_subscriptions_();
     this->log_state();

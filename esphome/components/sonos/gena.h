@@ -96,6 +96,9 @@ class GenaClient {
   bool poll(int timeout_ms, const Callback &on_event, const Lost &on_lost = nullptr,
             const std::set<std::string> &offline = {});
 
+  // A renewal waits for the next poll().
+  bool renewal_due() { return this->next_due_() != nullptr; }
+
   size_t count() const { return this->subs_.size(); }
   std::vector<std::pair<std::string, Service>> subscriptions() const {
     std::vector<std::pair<std::string, Service>> out;

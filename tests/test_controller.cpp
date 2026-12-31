@@ -273,10 +273,10 @@ struct Rig {
     net.take_calls();
     advance(2000);
   }
-  // Steps until this many renewals arrived, or 1000 times. Returns the steps.
+  // Steps until this many renewals arrived, or 200 times. Returns the steps.
   int renew(int renewals) {
     int steps = 0;
-    for (; renewals > 0 && steps < 1000; steps++) {
+    for (; renewals > 0 && steps < 200; steps++) {
       step();
       for (const auto &c : net.take_calls())
         renewals -= c == "RENEW";
@@ -601,7 +601,7 @@ void test_renewal() {
   Rig r;
   r.boot();
   size_t n = r.ctl.subscription_count();
-  r.advance(1141 * 1000);  // a minute before the 20 minutes end
+  r.to_renewals();  // a minute before the 20 minutes end
   r.renew(static_cast<int>(n));
   r.settle();
   CHECK(r.ctl.subscription_count() == n && r.net.subscriptions() == n && !r.logged("Lost the"));
@@ -660,22 +660,25 @@ void test_renewal_event() {
   CHECK(steps == (LARGE_SUBS - done + 3) / 4 && ms < steps * 200);
 }
 
-// Each reply takes 50 ms, and a full read comes just before the renewals: all
-// are still in time, again and again.
+// Each reply takes 50 ms, and a full read starts a second before the first
+// renewal is due: all are still in time, again and again.
 void test_renewal_in_time() {
   Rig r(TwoHouseholds{LARGE});
   r.answer_ms = 50;
   r.boot();
   CHECK(r.net.subscriptions() == LARGE_SUBS);
-  int64_t due = g_now + 1139 * 1000;
+  const int64_t pause = 1139 * 1000 - LARGE_SUBS * 50;  // the first one is that much older than the last one
+  int64_t due = g_now + pause;
   for (int round = 1; round <= 4; round++) {
     r.net.take_calls();
     g_now = due;
+    const int reads = r.count(r.uuids[0], "GetTransportInfo");
     const int steps = r.renew(LARGE_SUBS);
+    CHECK(r.count(r.uuids[0], "GetTransportInfo") == reads + 1);
     printf("  round %d: %d steps, %lld ms\n", round, steps, static_cast<long long>(g_now - due));
-    CHECK(steps < 1000);
+    CHECK(steps < 200);
     CHECK(r.ctl.subscription_count() == LARGE_SUBS && r.net.subscriptions() == LARGE_SUBS);
-    due = g_now + 1139 * 1000;
+    due = g_now + pause;
   }
   CHECK(!r.logged("Lost the") && r.count(r.uuids[0], "SUBSCRIBE") + r.count(r.uuids[1], "SUBSCRIBE") <= 9);
 }
@@ -712,7 +715,12 @@ void test_renewal_silent() {
   int64_t longest = 0;
   size_t renewed = 0;
   std::map<std::string, int> asked;
+  bool check_due = false;
   for (int i = 0; i < 200 && renewed < left; i++) {
+    if (!check_due && r.asked.count(r.net.get(r.uuids[59]).ip)) {  // the last silent one
+      check_due = true;
+      r.advance(6000);  // the check that subscribes again is due 5 s after a silence
+    }
     const int64_t t = g_now;
     r.step();
     for (const auto &c : r.net.take_calls())
@@ -724,13 +732,35 @@ void test_renewal_silent() {
   }
   printf("  %lld ms, the longest step %lld ms\n", static_cast<long long>(g_now - t0), static_cast<long long>(longest));
   CHECK(renewed == left && r.ctl.subscription_count() == left);
-  CHECK(longest < 4200);  // one of them in a step
+  CHECK(check_due && longest < 4200);  // one of them in a step
   for (const auto &ip : gone)
     CHECK(asked[ip] == 1);
   size_t lost = 0;
   for (const auto &l : r.log)
     lost += l.find("Lost the") != std::string::npos;
   CHECK(lost == 3 * gone.size());
+}
+
+// The full read is due in the middle of the renewals, and three speakers do
+// not answer: it waits, so that the others stay in time.
+void test_renewal_before_read() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.to_renewals();
+  r.answer_ms = 50;
+  r.silence_ms = 4000;
+  for (int i : {5, 25, 45})
+    r.net.with(r.uuids[i], [](fake::Speaker &s) { s.dead = true; });
+  ControllerTest::config(r.ctl).discovery_interval_ms = 5000;
+  const int reads = r.count(r.uuids[0], "GetTransportInfo");
+  const int64_t t0 = g_now;
+  CHECK(r.renew(LARGE_SUBS - 9) < 200);
+  CHECK(g_now - t0 > 5000 && r.count(r.uuids[0], "GetTransportInfo") == reads);
+  CHECK(r.ctl.subscription_count() == LARGE_SUBS - 9);
+  CHECK(std::count_if(r.log.begin(), r.log.end(),
+                      [](const std::string &l) { return l.find("Lost the") != std::string::npos; }) == 9);
+  r.step();
+  CHECK(r.count(r.uuids[0], "GetTransportInfo") == reads + 1);
 }
 
 // An offline room gets no renewal, and its subscriptions are gone here.
@@ -813,7 +843,7 @@ void test_renewal_stop() {
   CHECK(r.net.take_calls() == std::vector<std::string>(LARGE_SUBS, "UNSUBSCRIBE"));
 }
 
-// The speaker decides how long a subscription lasts. An answer that is no
+// The speaker decides how long a subscription lasts, again at each renewal. An answer that is no
 // number means the time that was asked for.
 void test_renewal_granted_time() {
   Rig r;
@@ -825,18 +855,19 @@ void test_renewal_granted_time() {
   r.advance(79000);
   r.step();
   CHECK(renewals(D) == 0);
+  r.net.with(D, [](fake::Speaker &s) { s.grant = "Second-50"; });
   r.advance(1000);  // 80 % of 100 s
   r.step();
   CHECK(renewals(D) == 3 && renewals(L) == 0);
-  r.advance(79000);
+  r.advance(39000);
   r.step();
   CHECK(renewals(D) == 3);
   r.advance(1000);
   r.step();
   CHECK(renewals(D) == 6);
-  // 160 s are over. Den is renewed on the way to the 1140 s of the others.
-  for (int t = 240; t < 1140; t += 80) {
-    r.advance(80000);
+  // 120 s are over. Den is renewed on the way to the 1140 s of the others.
+  for (int t = 160; t < 1140; t += 40) {
+    r.advance(40000);
     r.step();
   }
   CHECK(renewals(L) == 0);
@@ -850,14 +881,14 @@ void test_lost_subscription() {
   Rig r;
   r.boot();
   const size_t all = r.ctl.subscription_count();
+  r.to_renewals();
   r.net.with(K, [](fake::Speaker &s) { s.refuse_renew = s.refuse_subscribe = true; });
-  r.advance(1141 * 1000);
   r.renew(static_cast<int>(all));
   CHECK(r.logged("Lost the AVTransport subscription on 10.0.0.1") && !r.group(K).subscribed);
   CHECK(r.group(D).subscribed);
   r.settle();
   r.net.with(K, [](fake::Speaker &s) { s.track = 1; });
-  r.advance(9000);
+  r.advance(7000);  // the last poll was 2 s before the renewals
   r.step();
   CHECK(r.group(K).title == "First");
   r.advance(1000);
@@ -1165,14 +1196,15 @@ void test_dead_subscriptions() {
   Rig r;
   r.boot();
   const int others = static_cast<int>(r.ctl.subscription_count()) - 3;
+  r.to_renewals();
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
   r.asked.clear();
-  r.advance(1141 * 1000);  // everything is due
   r.renew(others);
-  printf("  %d requests during the renewals\n", r.asked["10.0.0.3"]);
-  CHECK(r.asked["10.0.0.3"] >= 3 && r.asked["10.0.0.3"] <= 5);
+  CHECK(r.asked["10.0.0.3"] == 1);
   CHECK(!r.group(D).subscribed && r.group(K).subscribed);
   CHECK(r.wait(20, [](const State &s) { return !s.room(D)->online; }) > 0);
+  printf("  %d requests until it was offline\n", r.asked["10.0.0.3"]);
+  CHECK(r.asked["10.0.0.3"] <= 5);
   r.asked.clear();
   r.wait(120, [](const State &) { return false; }, 10);
   printf("  %d requests in 2 minutes offline\n", r.asked["10.0.0.3"]);
@@ -1506,7 +1538,7 @@ void test_unknown_silent_players() {
   CHECK(r.asked["10.9.9.0"] == 1);
   for (int i = 0; i < 4; i++) {
     r.advance(300000);
-    r.step();
+    CHECK(r.until([&](const State &) { return next == 10 * (i + 2); }));  // the renewals come first
   }
   CHECK(next == 50 && ControllerTest::kept(r.ctl) <= kept + 10);
 }
@@ -2430,6 +2462,7 @@ const Test TESTS[] = {
     {"renewal_in_time", test_renewal_in_time},
     {"renewal_slow", test_renewal_slow},
     {"renewal_silent", test_renewal_silent},
+    {"renewal_before_read", test_renewal_before_read},
     {"renewal_offline", test_renewal_offline},
     {"renewal_refused", test_renewal_refused},
     {"renewal_hold", test_renewal_hold},
