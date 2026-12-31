@@ -35,14 +35,14 @@
   "sonos_dial_ui/sonos_dial_ui.h": 74,
   "sonos_fake/fake_network.cpp": 99,
   "sonos_fake/sonos_fake.h": 0,
-  "sonos_ui/album.cpp": 34,
+  "sonos_ui/album.cpp": 99,
   "sonos_ui/album.h": 0,
-  "sonos_ui/sonos_ui.cpp": 77,
+  "sonos_ui/sonos_ui.cpp": 85,
   "sonos_ui/sonos_ui.h": 65,
   "speaker_guard/guard.cpp": 99,
   "speaker_guard/guard.h": 99,
   "speaker_guard/speaker_guard.h": 0,
   "Core": 96,
-  "Screen": 64,
-  "Combined": 79
+  "Screen": 70,
+  "Combined": 82
 }
