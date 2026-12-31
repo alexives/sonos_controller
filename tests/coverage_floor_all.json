@@ -39,7 +39,10 @@
   "sonos_ui/album.h": 0,
   "sonos_ui/sonos_ui.cpp": 77,
   "sonos_ui/sonos_ui.h": 65,
+  "speaker_guard/guard.cpp": 99,
+  "speaker_guard/guard.h": 99,
+  "speaker_guard/speaker_guard.h": 0,
   "Core": 96,
-  "Screen": 63,
-  "Combined": 78
+  "Screen": 64,
+  "Combined": 79
 }
