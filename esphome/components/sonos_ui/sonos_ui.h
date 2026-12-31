@@ -186,6 +186,7 @@ class SonosUi : public Component {
   std::map<std::string, int> art_slot_of_;  // art URL -> pool slot
   int fav_art_busy_{-1};
   uint32_t fav_art_started_{0};
+  uint32_t fav_art_returned_{0};           // when the last request let go of the main loop
   uint32_t net_since_{0};  // millis() when WiFi came up, 0 = no WiFi
   bool fav_art_new_{false};                // an image loaded; put it in its tiles
   std::vector<lv_obj_t *> fav_tile_art_;   // tile index -> art box

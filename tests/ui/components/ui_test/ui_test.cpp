@@ -178,9 +178,9 @@ bool UiTest::quiet() {
   });
 }
 
-void UiTest::tap(int x, int y) {
+void UiTest::hold(int x, int y, int ms) {
   this->on_main([&] { this->touch_->finger(true, x, y); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   this->on_main([&] { this->touch_->finger(false, x, y); });
 }
 

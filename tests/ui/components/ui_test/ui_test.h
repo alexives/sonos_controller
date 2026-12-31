@@ -53,7 +53,8 @@ class UiTest : public Component {
   // Waits until the first events of the speakers are over: each one redraws
   // the screen, and would hide that a later one does not.
   bool quiet();
-  void tap(int x, int y);
+  void tap(int x, int y) { this->hold(x, y, 150); }
+  void hold(int x, int y, int ms);
   // Where the labels with this text are, of those on the screen now. Unlike
   // shown(), not the ones that a scroll would bring in.
   std::vector<Point> find(const std::string &text);

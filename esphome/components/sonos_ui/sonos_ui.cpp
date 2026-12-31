@@ -39,6 +39,7 @@ static const Grad TILE_GRADS[] = {WARM, BLUEV, MINT, CORAL};
 static const uint32_t DOTS[] = {0x7FB2FF, 0x6FE3B5, 0x5FE0E0, 0xFFB36B, 0xD6F07A, 0xFF8FA3, 0xC4A1FF, 0x9DB4FF};
 static const int SNOOZE_MINUTES = 9;
 static const uint32_t FAV_ART_RETRY_MS = 60 * 60 * 1000;
+static const uint32_t FAV_ART_PAUSE_MS = 200;
 
 enum Kind : int {
   K_SETTINGS,
@@ -906,21 +907,26 @@ void SonosUi::fail_fav_art_(int slot) {
 }
 
 // Only loop() calls this, for one download at a time: a request can hold up
-// the main loop for 10 s, and between two of them a touch must get through.
+// the main loop for 10 s. The pause after it lets a touch get through, and the
+// one after a touch lets the screen show what the touch did.
 void SonosUi::load_next_fav_art_() {
-  if (this->fav_art_busy_ >= 0)
+  if (this->fav_art_busy_ >= 0 || millis() - this->fav_art_returned_ < FAV_ART_PAUSE_MS ||
+      lv_display_get_inactive_time(nullptr) < FAV_ART_PAUSE_MS)
     return;
   for (size_t i = 0; i < this->fav_art_.size(); i++) {
     if (this->fav_art_url_[i].empty() || this->fav_art_ok_[i])
       continue;
-    // A second try only while somebody looks at the page.
+    // A second try only while somebody looks at the page, and only for a
+    // favorite that is still on it.
     if (this->fav_art_failed_[i] &&
-        (this->page_now_ != FAVORITES || millis() - this->fav_art_failed_at_[i] < FAV_ART_RETRY_MS))
+        (this->page_now_ != FAVORITES || millis() - this->fav_art_failed_at_[i] < FAV_ART_RETRY_MS ||
+         std::find(this->fav_tile_slot_.begin(), this->fav_tile_slot_.end(), (int) i) == this->fav_tile_slot_.end()))
       continue;
     this->fav_art_busy_ = i;
     this->fav_art_started_ = millis();
     this->fav_art_[i]->set_url(this->fav_art_url_[i]);
     this->fav_art_[i]->update();
+    this->fav_art_returned_ = millis();
     return;
   }
 }

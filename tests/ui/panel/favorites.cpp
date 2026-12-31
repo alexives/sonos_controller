@@ -2,6 +2,7 @@
 #include "speakers.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <thread>
 
@@ -86,6 +87,8 @@ class Pictures {
     std::lock_guard<std::mutex> guard(this->lock_);
     this->files_[path] = {type, body};
   }
+  // From now on each reply takes this long.
+  void delay(int ms) { this->delay_ms_ = ms; }
   int asked(const std::string &path) {
     std::lock_guard<std::mutex> guard(this->lock_);
     return std::count(this->paths_.begin(), this->paths_.end(), path);
@@ -93,6 +96,11 @@ class Pictures {
   size_t asked() {
     std::lock_guard<std::mutex> guard(this->lock_);
     return this->paths_.size();
+  }
+  // The shortest time from the last touch to a request.
+  uint32_t least_idle() {
+    std::lock_guard<std::mutex> guard(this->lock_);
+    return this->least_idle_;
   }
   // The main loop ran between any two requests.
   bool apart() {
@@ -122,12 +130,15 @@ class Pictures {
         std::lock_guard<std::mutex> guard(this->lock_);
         this->paths_.push_back(path);
         this->passes_.push_back(t->passes());
+        // Safe on this thread: the main loop stands until the reply.
+        this->least_idle_ = std::min(this->least_idle_, lv_display_get_inactive_time(nullptr));
         const auto file = this->files_.find(path);
         if (file != this->files_.end())
           reply = "HTTP/1.1 200 OK\r\nContent-Type: " + file->second.first +
                   "\r\nContent-Length: " + std::to_string(file->second.second.size()) +
                   "\r\nConnection: close\r\n\r\n" + file->second.second;
       }
+      std::this_thread::sleep_for(std::chrono::milliseconds(this->delay_ms_));
       fake::send_text(fd, reply);
       ::close(fd);
     }
@@ -135,10 +146,12 @@ class Pictures {
 
   uint16_t port_{0};
   int fd_;
+  std::atomic<int> delay_ms_{0};
   std::mutex lock_;
   std::map<std::string, std::pair<std::string, std::string>> files_;
   std::vector<std::string> paths_;
   std::vector<uint32_t> passes_;  // t->passes() at each request
+  uint32_t least_idle_{UINT32_MAX};
 };
 
 // Never deleted: its thread runs until the program ends.
@@ -189,6 +202,14 @@ bool shows(const std::string &title, int rgb) {
 // Time for requests that must not come.
 void wait_for_more() { std::this_thread::sleep_for(std::chrono::seconds(1)); }
 
+// Waits until so many requests came and the UI knows how the last one ended:
+// a failure counts from then, so the clock must not move before.
+bool answered(size_t requests) {
+  const bool ok = t->until([&] { return pictures().asked() == requests; });
+  t->on_main([] {});
+  return ok;
+}
+
 // Nothing answers at this address: the request fails at once.
 UI_TEST(favorites_art_fails) {
   t->net.set_favorites(HOUSE, {favorite(1, "Bad art", "http://10.0.0.1/a")});
@@ -223,6 +244,7 @@ UI_TEST(favorites_art_twenty_fail) {
     favs.push_back(favorite(i, "Fav " + std::to_string(i), p.url("/" + std::to_string(i))));
   t->net.set_favorites(HOUSE, favs);
   CHECK(home() && tap("Favorites") && see("Fav 20"));
+  CHECK(t->until([&] { return p.asked("/10") == 1; }));
   CHECK(t->until([&] { return p.asked("/20") == 1; }));
   wait_for_more();
   CHECK(p.asked() == 20 && p.apart());
@@ -271,7 +293,7 @@ UI_TEST(favorites_art_again_after_an_hour) {
   auto &p = pictures();
   t->net.set_favorites(HOUSE, {favorite(1, "Late", p.url("/late"))});
   CHECK(home() && tap("Favorites") && see("Late"));
-  CHECK(t->until([&] { return p.asked() == 1; }));
+  CHECK(answered(1));
   p.set("/late", "image/png", RED);
   t->advance(59 * 60 * 1000);
   // Nobody touched it, so it is home again.
@@ -291,14 +313,66 @@ UI_TEST(favorites_art_fails_again) {
   auto &p = pictures();
   t->net.set_favorites(HOUSE, {favorite(1, "Never", p.url("/never"))});
   CHECK(home() && tap("Favorites") && see("Never"));
-  CHECK(t->until([&] { return p.asked() == 1; }));
+  CHECK(answered(1));
   for (int tries = 2; tries <= 3; tries++) {
     t->advance(61 * 60 * 1000);
     CHECK(see("Groups") && tap("Favorites") && see("Never"));
-    CHECK(t->until([&] { return p.asked() == size_t(tries); }));
+    CHECK(answered(tries));
     wait_for_more();
     CHECK(p.asked() == size_t(tries) && t->shown(NOTE) == 1);
   }
+}
+
+// The picture of a favorite that is gone is not asked for again.
+UI_TEST(favorites_art_of_a_gone_favorite) {
+  auto &p = pictures();
+  const auto stays = favorite(2, "Stays", p.url("/stays"));
+  t->net.set_favorites(HOUSE, {favorite(1, "Leaves", p.url("/leaves")), stays});
+  CHECK(home() && tap("Favorites") && see("Leaves"));
+  CHECK(answered(2) && p.asked("/leaves") == 1 && p.asked("/stays") == 1);
+  t->net.set_favorites(HOUSE, {stays});
+  CHECK(gone("Leaves") && see("Stays"));
+  t->advance(61 * 60 * 1000);
+  CHECK(see("Groups") && tap("Favorites"));
+  CHECK(t->until([&] { return p.asked("/stays") == 2; }));
+  wait_for_more();
+  CHECK(p.asked("/leaves") == 1 && p.asked() == 3);
+}
+
+// Favorites with six pictures that fail after a second each, and where its
+// Home button is. The second request has just begun, so the main loop stands.
+Point slow_page() {
+  auto &p = pictures();
+  p.delay(1000);
+  std::vector<fake::Favorite> favs;
+  for (int i = 1; i <= 6; i++)
+    favs.push_back(favorite(i, "Slow " + std::to_string(i), p.url("/" + std::to_string(i))));
+  t->net.set_favorites(HOUSE, favs);
+  CHECK(home() && tap("Favorites") && see("Slow 6"));
+  const auto at = t->find("Home");
+  CHECK(at.size() == 1);
+  CHECK(t->until([&] { return p.asked() >= 2; }));
+  return at.empty() ? Point{0, 0} : at[0];
+}
+
+// A tap waits for the request that runs, not for the next ones too.
+UI_TEST(favorites_art_slow_tap) {
+  const Point at = slow_page();
+  const size_t asked = pictures().asked();
+  t->tap(at.x, at.y);
+  CHECK(see("Groups") && pictures().asked() == asked);
+  // The others still get their turn.
+  CHECK(t->until([] { return pictures().asked("/6") == 1; }));
+}
+
+// No request starts under a finger, or before the screen shows what it did.
+UI_TEST(favorites_art_slow_hold) {
+  const Point at = slow_page();
+  const size_t asked = pictures().asked();
+  t->hold(at.x, at.y, 1500);
+  CHECK(see("Groups") && pictures().asked() == asked);
+  CHECK(t->until([] { return pictures().asked("/6") == 1; }));
+  CHECK(pictures().least_idle() >= 200);
 }
 
 // A download that never ends holds up the others for 30 s, not longer.
