@@ -130,6 +130,18 @@ static uint32_t hsl(float h, float s, float l) {
   return (ch(r) << 16) | (ch(g) << 8) | ch(b);
 }
 
+// A name or password in a WiFi QR code: these signs end a field there unless
+// a backslash comes before them.
+static std::string qr_escape(const std::string &s) {
+  std::string out;
+  for (char c : s) {
+    if (strchr("\\;,:\"", c) != nullptr)
+      out += '\\';
+    out += c;
+  }
+  return out;
+}
+
 // "Upstairs Bedroom" + " + 2" -> "Upstairs… + 2": the end always shows.
 static std::string fit(const std::string &name, const std::string &end, const lv_font_t *f, int width) {
   auto wide = [&](const std::string &s) {
@@ -718,7 +730,8 @@ void SonosDialUi::render_qr_(Screen s) {
       return;
     const auto ap = wifi->get_ap();
     const std::string pass = ap.get_password().str();
-    code = std::string("WIFI:T:") + (pass.empty() ? "nopass" : "WPA") + ";S:" + ap.get_ssid().str() + ";P:" + pass + ";;";
+    code = std::string("WIFI:T:") + (pass.empty() ? "nopass" : "WPA") + ";S:" + qr_escape(ap.get_ssid().str()) +
+           ";P:" + qr_escape(pass) + ";;";
     set_text(this->q_text_, "Scan to set\nup the WiFi");
   } else {
     const std::string ip = ip_text();

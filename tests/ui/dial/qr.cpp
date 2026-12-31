@@ -107,6 +107,8 @@ UI_TEST(choose_room) {
   settle();
   CHECK(t->shown("Scan to choose\nthe room") == 1);
   change([](auto &v) { v.default_room = B; });
+  CHECK(gone("Scan to choose\nthe room"));
+  CHECK(t->shown("Favorites") == 0);
   CHECK(see("Bath + 1"));
   CHECK(see("40"));
 }
@@ -129,6 +131,14 @@ UI_TEST(setup_wifi) {
     wifi::global_wifi_component->set_ap(ap);
   });
   CHECK(code_is("WIFI:T:WPA;S:Sonos Setup;P:example-pass;;", WHITE, PAGE));
+  // The signs that would end a field get a backslash, in the name too.
+  t->on_main([] {
+    auto ap = wifi::global_wifi_component->get_ap();
+    ap.set_ssid("a\\b;c,d:e\"f");
+    ap.set_password("1\\2;3,4:5\"6");
+    wifi::global_wifi_component->set_ap(ap);
+  });
+  CHECK(code_is("WIFI:T:WPA;S:a\\\\b\\;c\\,d\\:e\\\"f;P:1\\\\2\\;3\\,4\\:5\\\"6;;", WHITE, PAGE));
   t->on_main([] {
     chip::online = true;
     wifi::global_wifi_component->ap_active = false;
