@@ -19,11 +19,11 @@
   "sonos/topology.h": 99,
   "sonos/xml.cpp": 99,
   "sonos/xml.h": 99,
-  "dial_art/art_decode.cpp": 76,
+  "dial_art/art_decode.cpp": 81,
   "dial_art/art_decode.h": 99,
-  "dial_art/dial_art.cpp": 73,
+  "dial_art/dial_art.cpp": 98,
   "dial_art/dial_art.h": 99,
-  "dial_art/png_small.cpp": 47,
+  "dial_art/png_small.cpp": 49,
   "lvgl_screenshot/lvgl_screenshot.cpp": 0,
   "lvgl_screenshot/lvgl_screenshot.h": 0,
   "panel_settings/panel_settings.cpp": 98,
@@ -43,6 +43,6 @@
   "speaker_guard/guard.h": 99,
   "speaker_guard/speaker_guard.h": 0,
   "Core": 96,
-  "Screen": 89,
-  "Combined": 92
+  "Screen": 91,
+  "Combined": 93
 }
