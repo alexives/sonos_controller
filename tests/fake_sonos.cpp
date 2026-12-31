@@ -583,6 +583,11 @@ std::string Network::topology_(const std::string &household) {
            " BootSeq=\"" + std::to_string(s.boot_seq) + "\" WirelessMode=\"1\" IdleState=\"1\"" + rest +
            (inner.empty() ? "/>" : ">" + inner + "</" + tag + ">");
   };
+  // Hidden, and the list does not say which room it belongs to.
+  std::string alone;
+  for (const auto &o : this->speakers_)
+    if (o.second.household == household && !o.second.pair_of.empty() && !this->speakers_.count(o.second.pair_of))
+      alone += member(o.second, "ZoneGroupMember", " Invisible=\"1\"", "");
   std::string out = "<ZoneGroupState><ZoneGroups>";
   for (const auto &kv : this->speakers_) {
     const Speaker &c = kv.second;
@@ -604,6 +609,8 @@ std::string Network::topology_(const std::string &household) {
         if (o.second.pair_of == m->uuid)
           out += member(o.second, "ZoneGroupMember", " Invisible=\"1\"" + more, "");
     }
+    out += alone;
+    alone.clear();
     out += "</ZoneGroup>";
   }
   return out + "</ZoneGroups><VanishedDevices></VanishedDevices></ZoneGroupState>";

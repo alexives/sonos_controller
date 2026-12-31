@@ -185,11 +185,8 @@ bool Controller::follow_list_(const std::string &household, const std::string &i
       this->lost_address_(household, own->uuid);
     return false;
   }
-  if (!this->is_on_(household)) {
-    if (!this->topology_.empty())
-      return false;
-    this->turn_on_(static_cast<size_t>(this->place_of_(household)));
-  }
+  if (!this->is_on_(household))
+    return false;
   this->room_absent_ = false;
   this->spares_ = this->seen_list_.spares;
   const Room *host = list.room(reader.host);

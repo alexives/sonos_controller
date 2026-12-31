@@ -389,6 +389,45 @@ void test_systems_new_id() {
   CHECK(shown(q) == (Labels{"Attic", "Bar", "Porch", "X"}));
 }
 
+// The same while the controller runs, and in two parts: each room shows
+// once, and in the end all of them do.
+void test_systems_new_id_while_on() {
+  std::vector<std::string> all;
+  Labels names;
+  for (int i = 0; i < 6; i++) {
+    all.push_back("RINCON_W" + std::to_string(i));
+    names.push_back("Room " + std::to_string(i));
+  }
+  Rig r([&](fake::Network &net) {
+    for (size_t i = 0; i < all.size(); i++)
+      net.add(all[i], "10.0.6." + std::to_string(i + 1), names[i], HA);
+    net.set_type(HA, 2);
+  });
+  find(r, all);
+  r.boot();
+  CHECK(shown(r) == names && r.ctl.systems()[0].speakers.size() == 4);
+  auto move = [&](size_t from, size_t to) {
+    for (size_t i = from; i < to; i++)
+      r.net.with(all[i], [](fake::Speaker &s) { s.household = "Sonos_NEW"; });
+    r.net.set_type("Sonos_NEW", 2);
+    for (int i = 0; i < 3; i++) {
+      r.advance(300000);
+      search(r);
+    }
+  };
+  // The system that is there keeps its place. Its lists come from a speaker of it.
+  move(0, 2);
+  CHECK(shown(r) == Labels(names.begin() + 2, names.end()) && place_of(r.ctl, HA) == 0);
+  CHECK(r.ctl.systems()[0].other_seen && ControllerTest::list_speaker(r.ctl, HA) != "10.0.6.1");
+  move(2, 6);
+  // The same rooms again. Which ID they are kept under does not show.
+  CHECK(shown(r) == names && ControllerTest::households(r.ctl) == 1 && r.ctl.systems()[0].here);
+  CHECK(r.net.subscriptions() == r.ctl.subscription_count());
+  r.ctl.set_room_volume(all[0], 33);
+  r.settle();
+  CHECK(r.net.get(all[0]).volume == 33 && r.room(all[0]).volume == 33);
+}
+
 // One speaker went to a neighbor, and another one still names the old system:
 // that keeps its place.
 void test_systems_new_id_seen_first() {
@@ -440,7 +479,7 @@ void test_systems_type() {
   });
   find(q, {A1, P1});
   q.boot();
-  CHECK(shown(q) == (Labels{"Attic", "Bar"}) && place_of(q.ctl, HP) == -1);
+  CHECK(shown(q) == (Labels{"Attic", "Bar"}) && place_of(q.ctl, HP) == -1 && q.count(P1, "description") > 0);
   q.net.with(P1, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
   search(q);
   CHECK(shown(q) == (Labels{"Attic", "Bar", "Porch"}) && q.ctl.systems()[1].type == 1);
@@ -615,4 +654,148 @@ void test_systems_lookup_order() {
     r.step();
     CHECK(asked() == want);
   }
+}
+
+// What the settings page asks for can be late: it changes nothing then.
+void test_systems_switch_late() {
+  Rig r(homes);
+  find(r, {A1, A2});
+  r.boot();
+  r.ctl.forget_system(2);
+  r.ctl.forget_system(1);
+  r.ctl.use_system_again(1);
+  r.ctl.set_system_on(1, true);
+  r.step();
+  CHECK(shown(r) == (Labels{"Attic", "Bar"}) && r.ctl.systems()[1].household.empty() && r.ctl.systems()[1].forgotten == 0);
+  // The second one was for the system that is forgotten by then.
+  r.ctl.forget_system(0);
+  r.ctl.forget_system(0);
+  r.ctl.set_system_on(0, true);
+  find(r, {N1});
+  r.step();
+  r.settle();
+  search(r);
+  CHECK(place_of(r.ctl, HN) == 1 && shown(r) == (Labels{"Nook", "Study"}));
+}
+
+// Both places have a system of the same type since one of them got an update.
+// One of the other type finds no place.
+void test_systems_no_place() {
+  Rig r([](fake::Network &net) {
+    homes(net);
+    net.add("RINCON_Q", "10.0.4.1", "Quiet", "Sonos_Q");
+    net.set_type("Sonos_Q", 1);
+  });
+  find(r, {A1, P1});
+  r.boot();
+  r.net.set_type(HP, 2);
+  search(r);
+  CHECK(r.ctl.systems()[1].type == 2);
+  // The search asks nobody while both are here.
+  kill(r, {P1});
+  find(r, {A1, "RINCON_Q"});
+  r.advance(300000);
+  for (int i = 0; i < 3; i++)
+    search(r);
+  CHECK(place_of(r.ctl, "Sonos_Q") == -1 && place_of(r.ctl, HP) == 1 && r.room("RINCON_Q").uuid.empty());
+}
+
+// The default room is found late, in a system that has no room beside the
+// other one: that goes off.
+void test_systems_room_limit_late() {
+  Rig r(homes, limited(2));
+  CHECK(r.ctl.max_rooms() == 2);
+  r.ctl.set_default_room(P1);
+  find(r, {A1});
+  r.boot();
+  CHECK(shown(r) == (Labels{"Attic", "Bar"}));
+  find(r, {A1, P1});
+  r.advance(30000);
+  search(r);
+  CHECK(shown(r) == (Labels{"Porch"}) && r.ctl.systems()[place_of(r.ctl, HP)].on && !r.ctl.systems()[place_of(r.ctl, HA)].on);
+  CHECK(r.net.subscriptions() == r.ctl.subscription_count() && r.net.subscriptions() == 6);
+}
+
+// The list looks like that of another system, but the speaker does not say
+// whose it is: nothing changes until it does.
+void test_systems_type_changes_silent() {
+  Rig r(homes);
+  find(r, {P1});
+  r.boot();
+  r.net.set_type(HP, 2);
+  r.net.with(P1, [](fake::Speaker &s) {
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetHouseholdID";
+  });
+  search(r);
+  CHECK(r.ctl.systems()[0].type == 1 && shown(r) == (Labels{"Porch"}));
+  r.net.with(P1, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  search(r);
+  CHECK(r.ctl.systems()[0].type == 2 && shown(r) == (Labels{"Porch"}));
+}
+
+// The only speaker of a system moves to the other one.
+void test_systems_last_player_moves() {
+  Rig r(homes);
+  find(r, {P1, A1, A2});
+  r.boot();
+  CHECK(place_of(r.ctl, HP) == 0 && r.room(P1).household_id == HP);
+  r.net.with(P1, [](fake::Speaker &s) { s.household = HA; });
+  r.advance(300000);
+  r.step();
+  for (int i = 0; i < 3; i++) {
+    r.advance(6000);
+    r.step();
+    r.settle();
+  }
+  CHECK(r.room(P1).household_id == HA && ControllerTest::household_of(r.ctl, P1) == HA);
+  CHECK(shown(r) == (Labels{"Attic", "Bar", "Porch"}) && r.net.subscriptions() == r.ctl.subscription_count());
+}
+
+// A system that is off does not answer: its line stays as it was.
+void test_systems_off_silent() {
+  Rig r(homes);
+  find(r, {A1, P1});
+  r.boot();
+  r.ctl.set_system_on(1, false);
+  r.step();
+  r.net.with(P1, [](fake::Speaker &s) {
+    s.name = "Deck";
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetZoneGroupState";
+  });
+  search(r);
+  CHECK(r.ctl.systems()[1].names == (Labels{"Porch"}) && r.ctl.systems()[1].rooms == 1 && !r.ctl.systems()[1].on);
+  r.net.with(P1, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  search(r);
+  CHECK(r.ctl.systems()[1].names == (Labels{"Deck"}));
+}
+
+// The first system: its type is not known because the speaker does not say it,
+// or it has no room that can show. Neither takes a place.
+void test_systems_first_is_bad() {
+  {
+    Rig r(homes);
+    r.net.set_type(HP, 0);
+    r.net.with(P1, [](fake::Speaker &s) {
+      s.fault = fake::Fault::UPNP;
+      s.fault_action = "description";
+    });
+    find(r, {P1});
+    r.boot();
+    CHECK(shown(r).empty() && place_of(r.ctl, HP) == -1 && r.count(P1, "description") > 0);
+    r.net.with(P1, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+    search(r);
+    CHECK(shown(r) == (Labels{"Porch"}) && r.ctl.systems()[0].type == 1);
+  }
+  Rig q([](fake::Network &net) {
+    homes(net);
+    net.add("RINCON_H", "10.0.4.1", "Hidden", "Sonos_Q").pair_of = "RINCON_NONE";
+  });
+  find(q, {"RINCON_H"});
+  q.boot();
+  CHECK(shown(q).empty() && place_of(q.ctl, "Sonos_Q") == -1);
+  find(q, {"RINCON_H", A1});
+  search(q);
+  CHECK(shown(q) == (Labels{"Attic", "Bar"}) && place_of(q.ctl, HA) == 0);
 }

@@ -287,6 +287,33 @@ void test_follow_room_returns() {
   CHECK(asked_since(r, before) == (std::set<std::string>{"10.0.0.3"}));
 }
 
+// One of its first requests after the return gets no connection, each time
+// another one: the room still gives its own lists and events some minutes later.
+void test_follow_room_returns_badly() {
+  for (int bad : {1, 4, 9}) {
+    Rig r;
+    r.ctl.follow_room(D);
+    r.boot();
+    kill(r, {D});
+    byebye(r, D);
+    minutes(r, 2);
+    kill(r, {D}, false);
+    r.net.reboot(D);
+    int n = 0, before = r.asked["10.0.0.3"];
+    r.on_request = [&] {
+      n += r.asked["10.0.0.3"] != before;
+      before = r.asked["10.0.0.3"];
+      r.not_sent = n == bad ? "10.0.0.3" : "";
+    };
+    minutes(r, 6);
+    r.settle();
+    r.on_request = nullptr;
+    CHECK(n > bad && r.ctl.view(D).room.online && r.ctl.view(D).group.subscribed);
+    CHECK(ControllerTest::list_speaker(r.ctl, H1) == "10.0.0.3");
+    CHECK(r.net.subscriptions() == 6 && r.ctl.subscription_count() == 6);
+  }
+}
+
 // The coordinator goes away, and the room is only a member.
 void test_follow_coordinator_offline() {
   Rig r;
@@ -421,6 +448,43 @@ void test_follow_room_moves() {
   CHECK(place_of(r.ctl, HA) == -1 && r.ctl.view(A1).room.household_id == HN && r.net.subscriptions() == 6);
 }
 
+// All speakers of its system get a new ID and keep their rooms: the room works
+// all the time, and after a restart the new system has the place.
+void test_follow_new_id() {
+  auto change = [](fake::Network &net) {
+    for (const auto &u : {A1, A2})
+      net.with(u, [](fake::Speaker &s) { s.household = "Sonos_NEW"; });
+    net.set_type("Sonos_NEW", 2);
+  };
+  SonosSystems saved;
+  {
+    Rig r(homes);
+    r.ctl.follow_room(A1);
+    find(r, {A1, A2, P1});
+    r.boot();
+    CHECK(shown(r) == (Labels{"Attic"}) && place_of(r.ctl, HA) == 0);
+    change(r.net);
+    for (int i = 0; i < 3; i++) {
+      r.advance(300000);
+      search(r);
+      CHECK(shown(r) == (Labels{"Attic"}) && r.room(A1).online);
+    }
+    r.ctl.set_room_volume(A1, 33);
+    r.settle();
+    CHECK(r.net.get(A1).volume == 33 && r.room(A1).volume == 33);
+    saved = r.ctl.systems();
+  }
+  Rig q([&](fake::Network &net) {
+    homes(net);
+    change(net);
+  });
+  q.ctl.set_systems(saved);
+  q.ctl.follow_room(A1);
+  find(q, {N1, A2, A1, P1});
+  q.boot();
+  CHECK(shown(q) == (Labels{"Attic"}) && place_of(q.ctl, "Sonos_NEW") == 0 && place_of(q.ctl, HA) == -1);
+}
+
 // The favorites are read in full only when they changed.
 void test_follow_favorites() {
   Rig r;
@@ -445,6 +509,64 @@ void test_follow_favorites() {
   r.step();
   r.settle();
   CHECK(pages() >= full + 5);
+}
+
+// A read that fails keeps the old list, and the next one gets the new one.
+void test_follow_favorites_fail() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "Browse";
+  });
+  auto more = favorites();
+  more.push_back({"FV:2/9", "Nine", "x-sonosapi-stream:s9"});
+  const int before = r.count(D, "Browse");
+  r.net.set_favorites(H1, more);
+  CHECK(r.until([&](const State &) { return r.count(D, "Browse") > before; }));
+  r.settle();
+  CHECK(r.ctl.view(D).favorites.size() == 6);
+  r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  ControllerTest::discover_soon(r.ctl);
+  r.step();
+  CHECK(r.ctl.view(D).favorites.size() == 7);
+}
+
+// The room is the hidden half of a pair, and its other half is not known: that
+// is no guess.
+void test_follow_no_partner() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.pair_of = "RINCON_NONE"; });
+  r.net.send_topology(H1);
+  CHECK(r.until([&](const State &) { return !r.ctl.view(D).found; }));
+  CHECK(r.wait(60, [&](const State &) { return r.ctl.view(D).not_found; }) > 0);
+  r.net.with(D, [](fake::Speaker &s) { s.pair_of = ""; });
+  CHECK(r.wait(60, [&](const State &) { return r.ctl.view(D).found; }) > 0);
+}
+
+// The room has no power and is in no list, and another speaker of its system
+// has its address.
+void test_follow_address_taken_by_own() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.net.with("RINCON_D2", [](fake::Speaker &s) { s.household = "Sonos_GONE"; s.dead = true; });
+  r.net.with(D, [](fake::Speaker &s) { s.household = "Sonos_GONE"; s.dead = true; s.ip = "10.0.0.9"; });
+  r.net.with(L, [](fake::Speaker &s) { s.ip = "10.0.0.3"; });
+  ControllerTest::discover_soon(r.ctl);
+  r.step();
+  r.settle();
+  CHECK(r.ctl.view(D).found && !r.ctl.view(D).room.online);
+  r.ctl.pause(D);
+  r.ctl.set_room_volume(D, 33);
+  r.step();
+  CHECK(r.count(L, "Pause") + r.count(L, "SetVolume") == 0);
+  r.net.with(D, [](fake::Speaker &s) { s.household = H1; s.dead = false; });
+  CHECK(r.wait(120, [&](const State &) { return r.ctl.view(D).found && r.ctl.view(D).room.online; }) > 0);
+  CHECK(r.ctl.view(D).room.ip == "10.0.0.9");
 }
 
 // ---- Short of RAM ----
@@ -611,4 +733,55 @@ void test_follow_title_short() {
   r.step();
   r.settle();
   CHECK(r.ctl.view(D).group.title.size() == 9000);
+}
+
+// More favorites than fit, while a picture loads: nothing is given up, and all
+// of them come after it.
+void test_follow_favorites_and_picture() {
+  Ram ram;
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.ctl.set_picture_loads(true);
+  std::vector<fake::Favorite> many;
+  for (int i = 0; i < 20; i++)
+    many.push_back({"FV:2/" + std::to_string(i), "Fav " + std::to_string(i), "x-sonosapi-stream:s" + std::to_string(i)});
+  Ram::set(8 * sizeof(Favorite) + 1, 1 << 20);
+  r.net.set_favorites(H1, many);
+  CHECK(r.until([&](const State &) { return r.ctl.view(D).favorites.size() == 8; }));
+  CHECK(r.ctl.view(D).favorites_more == 12 && r.ctl.given_up() == GiveUp::NOTHING);
+  Ram::all();
+  r.ctl.set_picture_loads(false);
+  r.advance(6000);
+  r.step();
+  r.step();
+  CHECK(r.ctl.view(D).favorites.size() == 20 && r.ctl.view(D).favorites_more == 0);
+}
+
+// Only a part of the RAM is there again: only the last steps come back.
+void test_follow_back_in_part() {
+  Ram ram;
+  Rig r;
+  r.ctl.follow_room(K);
+  r.boot();
+  Ram::set(6000, 14000);
+  for (int i = 0; i < 12; i++) {
+    ControllerTest::discover_soon(r.ctl);
+    r.step();
+    r.advance(1000);
+  }
+  CHECK(r.ctl.given_up() == GiveUp::GROUP_ROOMS);
+  // Not enough for one step.
+  Ram::set(1 << 20, 17 * 1024);
+  r.advance(61000);
+  r.step();
+  CHECK(r.ctl.given_up() == GiveUp::GROUP_ROOMS);
+  // Enough for the rooms and the favorites, not for the pictures.
+  Ram::set(1 << 20, 80 * 1024);
+  r.advance(61000);
+  r.step();
+  r.settle();
+  const GiveUp now = r.ctl.given_up();
+  CHECK(now == GiveUp::FAVORITE_ART || now == GiveUp::ALBUM_ART);
+  CHECK(r.ctl.view(K).favorites.size() == 6 && r.ctl.snapshot().rooms.size() == 2);
 }
