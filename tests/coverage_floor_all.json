@@ -36,9 +36,9 @@
   "sonos_fake/sonos_fake.h": 0,
   "sonos_ui/album.cpp": 1,
   "sonos_ui/album.h": 0,
-  "sonos_ui/sonos_ui.cpp": 66,
+  "sonos_ui/sonos_ui.cpp": 71,
   "sonos_ui/sonos_ui.h": 65,
   "Core": 92,
-  "Screen": 35,
-  "Combined": 60
+  "Screen": 36,
+  "Combined": 61
 }
