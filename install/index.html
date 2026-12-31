@@ -3,18 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Install the Sonos panel</title>
+<title>Install the Sonos Panel or Dial</title>
 <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#0E1433;color:#fff;font:17px/1.45 Fredoka,system-ui,-apple-system,sans-serif}
-main{max-width:620px;margin:0 auto;padding:32px 20px 48px;display:flex;flex-direction:column;gap:18px}
-h1{margin:0;font-size:32px;font-weight:600}h2{margin:0 0 4px;font-size:21px;font-weight:600}
-.sub{color:#AEB6D9}
+main{max-width:860px;margin:0 auto;padding:32px 20px 48px;display:flex;flex-direction:column;gap:18px}
+h1{margin:0;font-size:32px;line-height:1.2;font-weight:600}h2{margin:0 0 4px;font-size:21px;font-weight:600}
+h3{margin:0;font-size:18px;font-weight:600;color:#FFD36B}
+.sub{color:#AEB6D9;margin-top:4px}
 section{background:#1B2350;border-radius:24px;padding:18px 20px}
+p{margin:6px 0 0}
 ol{margin:6px 0 0;padding-left:22px}li{margin:6px 0}
 .note{color:#AEB6D9;font-size:15px}
 #version{color:#AEB6D9;font-size:15px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+.two>div{background:#26306A;border-radius:18px;padding:14px 16px}
+.device{display:flex;gap:16px;align-items:center}
+.device svg{flex:none;width:56px;height:72px}
+@media(max-width:680px){.two{grid-template-columns:1fr}}
+esp-web-install-button{display:block;margin-top:14px}
 esp-web-install-button button{height:56px;padding:0 28px;border-radius:28px;border:0;font:inherit;font-size:19px;font-weight:600;color:#2A1400;background:linear-gradient(135deg,#FFD36B,#FF9F6B);cursor:pointer}
 a{color:#7FB2FF}
 </style>
@@ -22,43 +30,99 @@ a{color:#7FB2FF}
 <body>
 <main>
   <div>
-    <h1>Install the Sonos panel</h1>
-    <div class="sub">For the Guition JC4880P443C 4.3" panel. No Home Assistant needed.</div>
+    <h1>Install the Sonos Panel or Dial</h1>
+    <div class="sub">It's the same page and the same button for both. The installer checks which one you plugged in.</div>
     <div id="version"></div>
   </div>
 
   <section>
-    <h2>1. Connect the panel</h2>
+    <h2>What it runs on</h2>
+    <div class="two">
+      <div class="device">
+        <svg viewBox="0 0 56 72" aria-hidden="true"><rect x="7" y="2" width="42" height="68" rx="7" fill="#0E1433" stroke="#AEB6D9" stroke-width="2"/><rect x="14" y="10" width="28" height="28" rx="5" fill="#FF9F6B"/><rect x="14" y="45" width="28" height="4" rx="2" fill="#fff"/><rect x="14" y="55" width="18" height="4" rx="2" fill="#7FB2FF"/></svg>
+        <div><h3>Panel</h3>The Guition JC4880P443C, a 4.3" touchscreen. It does the whole house.</div>
+      </div>
+      <div class="device">
+        <svg viewBox="0 0 56 72" aria-hidden="true"><circle cx="28" cy="36" r="26" fill="#0E1433" stroke="#AEB6D9" stroke-width="2"/><path d="M14.6 49.4A19 19 0 1 1 46.4 31" fill="none" stroke="#FFD36B" stroke-width="4" stroke-linecap="round"/><rect x="19" y="27" width="18" height="18" rx="5" fill="#FF9F6B"/></svg>
+        <div><h3>Dial</h3>The M5Stack Dial or Dial v1.1, a little round screen with a knob. It does one room.</div>
+      </div>
+    </div>
+    <p class="note">You don't need Home Assistant for either one.</p>
+  </section>
+
+  <section>
+    <h2>1. Connect it</h2>
     <ol>
-      <li>Use Chrome or Edge on a computer. Firefox and Safari cannot reach a USB port from a web page.</li>
-      <li>Connect the panel's USB-C port to the computer with a data cable.</li>
+      <li>Open this page in Chrome, Edge or Firefox (151 or newer) on a computer. Safari can't reach a USB port from a web page.</li>
+      <li>Connect the USB-C port to the computer. Use a data cable, because some cables only charge.</li>
     </ol>
   </section>
 
   <section>
     <h2>2. Install</h2>
-    <p style="margin:0 0 14px">Click the button and pick the panel's port. The install takes about two minutes.</p>
+    <p>Click the button and pick the port of your Panel or Dial. It takes about two minutes, so leave it plugged in until it's done.</p>
     <esp-web-install-button manifest="manifest.json">
       <button slot="activate">Install</button>
-      <span slot="unsupported">This browser cannot install. Use Chrome or Edge on a computer.</span>
+      <span slot="unsupported">This browser can't install. Use Chrome, Edge or Firefox (151 or newer) on a computer.</span>
       <span slot="not-allowed">This page must open over HTTPS.</span>
     </esp-web-install-button>
+    <p class="note">If it asks about erasing the device, say yes the first time. If you're installing a new version over an old one, say no and it keeps your settings.</p>
+    <div class="two">
+      <div>
+        <h3>If the Dial doesn't connect</h3>
+        <p>Most of the time you don't have to press anything. If there's no port, or the install can't start, put the Dial in download mode:</p>
+        <ol>
+          <li>Unplug the Dial.</li>
+          <li>Hold the G0 button. It's on the small Stamp board on the back.</li>
+          <li>Plug the cable back in, then let go. The screen stays dark, and that's normal.</li>
+          <li>Click Install again.</li>
+        </ol>
+      </div>
+      <div>
+        <h3>If the screen stays dark after</h3>
+        <p>Unplug it and plug it back in, without holding a button. A Dial that was in download mode can need this to start.</p>
+      </div>
+    </div>
   </section>
 
   <section>
     <h2>3. Set up</h2>
-    <ol>
-      <li>The panel restarts and shows "Set up this panel".</li>
-      <li>Scan the code on the panel with your phone to join the panel's WiFi.</li>
-      <li>Pick your home WiFi and type its password.</li>
-      <li>The panel finds your Sonos speakers by itself.</li>
-    </ol>
-    <p class="note">Write down the panel password from the setup screen, or put it on the back of the panel. You need it to change settings.</p>
+    <div class="two">
+      <div>
+        <h3>Panel</h3>
+        <ol>
+          <li>It restarts and shows "Set up this panel".</li>
+          <li>Scan the code with your phone to join the Panel's own WiFi.</li>
+          <li>Your phone opens a page. Pick your home WiFi and type its password.</li>
+          <li>It finds your Sonos speakers by itself.</li>
+        </ol>
+        <p class="note">Write down the password from the setup screen. You need it to change settings.</p>
+      </div>
+      <div>
+        <h3>Dial</h3>
+        <ol>
+          <li>It restarts and shows a code with "Scan to set up the WiFi".</li>
+          <li>Scan the code with your phone to join the Dial's own WiFi.</li>
+          <li>Your phone opens a page. Pick your home WiFi and type its password.</li>
+          <li>The Dial shows a second code, "Scan to choose the room". Put your phone back on your home WiFi, then scan it.</li>
+          <li>The settings page opens. Choose the room under "Room".</li>
+        </ol>
+      </div>
+    </div>
   </section>
 
   <section>
     <h2>Updates</h2>
-    <p class="note" style="margin:0">The panel checks for a new version every 6 hours and installs it at night. You can turn this off on the panel's settings page.</p>
+    <div class="two">
+      <div>
+        <h3>Panel</h3>
+        <p>It checks for a new version every 6 hours and installs it at night. You can turn this off on its settings page.</p>
+      </div>
+      <div>
+        <h3>Dial</h3>
+        <p>It doesn't update itself yet. Download <a href="sonos-dial.ota.bin" download>the newest Dial firmware</a>, then upload it under "Firmware" on the Dial's settings page.</p>
+      </div>
+    </div>
   </section>
 </main>
 <script>

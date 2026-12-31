@@ -1,6 +1,7 @@
-# Release: a tag v<version> builds esphome/release.yaml, attaches the
-# firmware to a GitHub release, and publishes the install page with
-# manifest.json on GitHub Pages. Panels in the field read that manifest for
+# Release: a tag v<version> builds esphome/release.yaml (the Panel) and
+# esphome/dial-release.yaml (the Dial), attaches the firmware of both to a
+# GitHub release, and publishes the install page with one manifest.json for
+# both on GitHub Pages. Panels in the field read that manifest for
 # updates, so the Pages deploy waits for approval in the "github-pages"
 # environment (set a required reviewer in the repository settings).
 name: Release
@@ -24,11 +25,21 @@ jobs:
   test:
     uses: ./.github/workflows/test.yml
 
+  # As in the Firmware workflow: each device on its own runner, with its caches.
   build:
+    name: ${{ matrix.name }}
     needs: test
     runs-on: ubuntu-latest
-    permissions:
-      contents: write   # the GitHub release
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - name: Panel Release
+            config: release
+            device: sonos-panel
+          - name: Dial Release
+            config: dial-release
+            device: sonos-dial
     steps:
       - uses: actions/checkout@v7
 
@@ -41,10 +52,6 @@ jobs:
           pip install "esphome==2026.12.3"
           sudo apt-get update -q && sudo apt-get install -yq ccache
 
-      - name: Version from the tag
-        id: v
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
       # Both caches come from the Firmware workflow on the main branch.
       - name: Cache the ESPHome tools
         uses: actions/cache@v6
@@ -56,22 +63,47 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-release-2026.12.3-${{ github.sha }}
-          restore-keys: ccache-release-2026.12.3-
+          key: ccache-${{ matrix.config }}-2026.12.3-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.config }}-2026.12.3-
 
+      # The Dial does not look for updates, so it does not use manifest_url.
       - name: Build
         working-directory: esphome
         run: >
           esphome
-          -s version "${{ steps.v.outputs.version }}"
+          -s version "${GITHUB_REF_NAME#v}"
           -s manifest_url "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/manifest.json"
-          compile release.yaml
+          compile ${{ matrix.config }}.yaml
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.device }}
+          path: |
+            esphome/.esphome/build/${{ matrix.device }}/build/firmware.factory.bin
+            esphome/.esphome/build/${{ matrix.device }}/build/firmware.ota.bin
+          if-no-files-found: error
+          include-hidden-files: true   # .esphome is a hidden folder
+          retention-days: 7
+
+  # Runs only when both builds are good, so a release always has both.
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # the GitHub release
+    steps:
+      - uses: actions/checkout@v7
+
+      # Each artifact goes to a folder with its name.
+      - uses: actions/download-artifact@v8
+        with:
+          path: firmware
 
       - name: Make the install site
         run: >
           python3 tools/release/make_site.py
-          esphome/.esphome/build/sonos-panel/build site
-          "${{ steps.v.outputs.version }}"
+          firmware/sonos-panel firmware/sonos-dial site
+          "${GITHUB_REF_NAME#v}"
           "https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
 
       - name: GitHub release
@@ -79,8 +111,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "${{ github.ref_name }}"
-          site/sonos-panel.factory.bin site/sonos-panel.ota.bin site/manifest.json
-          --title "Sonos Panel ${{ steps.v.outputs.version }}"
+          site/sonos-panel.factory.bin site/sonos-panel.ota.bin
+          site/sonos-dial.factory.bin site/sonos-dial.ota.bin
+          site/manifest.json
+          --title "Sonos Controller ${GITHUB_REF_NAME#v}"
           --generate-notes
 
       - uses: actions/upload-pages-artifact@v5
@@ -88,7 +122,7 @@ jobs:
           path: site
 
   deploy:
-    needs: build
+    needs: release
     runs-on: ubuntu-latest
     permissions:
       pages: write
