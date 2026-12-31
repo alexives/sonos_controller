@@ -62,6 +62,7 @@ void find_labels(lv_obj_t *o, const std::string &text, std::vector<Point> &out) 
 
 struct FileTest : Test {
   const char *file;
+  void (*before)();
   std::string id() const { return std::string(this->file) + ":" + this->name; }
 };
 
@@ -74,7 +75,9 @@ std::vector<FileTest> &all_tests() {
 
 UiTest *t;
 
-AddTest::AddTest(const char *file, const Test &test) { all_tests().push_back({test, file}); }
+AddTest::AddTest(const char *file, const Test &test, void (*before)()) {
+  all_tests().push_back({test, file, before});
+}
 
 void UiTest::setup() {
   t = this;
@@ -94,6 +97,9 @@ void UiTest::setup() {
   tests.erase(std::remove_if(tests.begin(), tests.end(), [&](const FileTest &f) { return f.id() != one; }),
               tests.end());
   add_speakers(this->net);
+  for (const auto &test : tests)
+    if (test.before != nullptr)
+      test.before();
   this->net.start();
   sonos_core::set_http_route_for_test([this](std::string &host, uint16_t &port) {
     port = this->net.port_of(host);

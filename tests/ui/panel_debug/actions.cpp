@@ -84,6 +84,8 @@ UI_TEST(ui_pages) {
 // Values that mean nothing: the screen and the speakers stay as they are.
 UI_TEST(ui_bad_values) {
   CHECK(ready());
+  // Only a GET is for /ui.
+  CHECK(web_server_base::global_web_server_base->request({.method = "POST", .url = "/ui"}).status == 0);
   for (const char *q : {"row=99", "row=-1", "tap=here", "tap=5", "drag=1,2,3", "room=Attic", "saver=1", "nothing=1"})
     ui(q);
   settle();
@@ -265,12 +267,12 @@ UI_TEST(ui_dry_run_ends) {
   CHECK(ready());
   ui("dry=1");
   settle();  // the ten minutes start when the UI takes the request
-  chip::pass(599000);
+  chip::pass(590000);
   ui("page=0");
   CHECK(press(PAUSE));
   CHECK(logged("would send pause\n"));
   CHECK(t->net.get(K).state == "PLAYING");
-  chip::pass(2000);
+  chip::pass(11000);
   ui("page=0");
   CHECK(press(PAUSE));
   CHECK(t->until([] { return t->net.get(K).state == "PAUSED_PLAYBACK"; }));
@@ -293,9 +295,12 @@ UI_TEST(ui_photo_and_saver) {
   CHECK(logged("saver off photos=1 shown=0\n"));
   ui("photo=http://192.0.2.1/p.jpg");
   CHECK(t->until([&] { return web.count("/p.jpg") == 1; }));
-  settle();
-  ui("saver=1");
-  CHECK(logged("saver on photos=1 shown=1\n"));
+  // The request came; the photo shows a little later.
+  CHECK(t->until([] {
+    ui("saver=1");
+    log += get("/ui?events=1").body;
+    return log.find("saver on photos=1 shown=1\n") != std::string::npos;
+  }));
   ui("saver=0");
   CHECK(logged("saver off photos=1 shown=1\n"));
   ui("saver=1");

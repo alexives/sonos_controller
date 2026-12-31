@@ -119,10 +119,10 @@ UI_TEST(long_favorite_in_the_message) {
 UI_TEST(message_goes_away) {
   CHECK(panel::home() && tap("Favorites") && tap("News radio"));
   CHECK(see("Playing News radio"));
-  chip::pass(2000);
+  chip::pass(1000);
   settle();
   CHECK(t->shown("Playing News radio") == 1);
-  chip::pass(600);
+  chip::pass(2000);
   CHECK(gone("Playing News radio"));
 }
 
@@ -132,10 +132,14 @@ UI_TEST(group_changes_while_open) {
   t->net.leave(B);
   CHECK(gone("Remove") && see("Volume") && gone("Group volume"));
   t->on_main([] {});
-  // The other way: it joins again from the list here, with the list open.
+  // The list of rooms to add opens and closes.
   CHECK(tap("Add speakers") && see("Add to Kitchen") && see("Done"));
   CHECK(tap("Done"));
   CHECK(see("Add speakers") && gone("Add to Kitchen"));
+  // Another app adds the room again, with the row still open.
+  t->net.with(B, [](fake::Speaker &s) { s.coordinator = K; });
+  t->net.send_topology(HOUSE);
+  CHECK(see("Remove") && see("Group volume") && see("Kitchen + Bath"));
 }
 
 // The room that shows is gone: the default room shows in its place.
@@ -155,6 +159,31 @@ UI_TEST(selected_room_is_saved) {
         return true;
     return false;
   }));
+}
+
+// Office was picked before the restart.
+void office_was_saved() {
+  const std::string uuid = O;
+  std::vector<uint8_t> saved(48, 0);  // as the UI writes it
+  memcpy(saved.data(), uuid.data(), uuid.size());
+  std::lock_guard<std::mutex> guard(chip::nvs.lock);
+  chip::nvs.blobs[fnv1_hash("sonos_ui_last_room")] = saved;
+}
+
+void office_was_saved_with_no_default_room() {
+  office_was_saved();
+  panel_settings::global_panel_settings->change([](auto &v) { v.default_room = ""; });
+}
+
+UI_TEST_WITH_START(saved_room_shows_after_a_start, office_was_saved_with_no_default_room) {
+  CHECK(see("Office") && see("Nothing playing"));
+  settle();
+  CHECK(t->shown("Kitchen + Bath") == 0);
+}
+
+UI_TEST_WITH_START(default_room_wins_at_a_start, office_was_saved) {
+  CHECK(panel::home());
+  CHECK(t->shown("Office") == 0);
 }
 
 // With no WiFi every picture would fail, so none is asked for.

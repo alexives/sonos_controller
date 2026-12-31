@@ -96,11 +96,18 @@ extern UiTest *t;
 void add_speakers(fake::Network &net);
 
 struct AddTest {
-  AddTest(const char *file, const Test &test);
+  // `before` runs before the components set up, but for the first ones: for
+  // what a component reads only then.
+  AddTest(const char *file, const Test &test, void (*before)() = nullptr);
 };
 
 // A test in a folder of one of the builds (../../*-test.yaml): UI_TEST(name) { ... }. No list to add it to.
 #define UI_TEST(name) UI_TEST_QUARANTINED(name, "")
+// The same, with a function that prepares the start of the device.
+#define UI_TEST_WITH_START(name, before) \
+  void test_##name(); \
+  const esphome::ui_test::AddTest add_##name{__FILE__, {#name, test_##name, ""}, before}; \
+  void test_##name()
 // It fails because of a fault that is not fixed yet: only TEST=<name> runs it.
 #define UI_TEST_QUARANTINED(name, fault) \
   void test_##name(); \
