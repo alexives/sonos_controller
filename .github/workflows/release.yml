@@ -38,7 +38,7 @@ jobs:
 
       - name: Install ESPHome (the version in mise.toml) and ccache
         run: |
-          pip install "esphome==2026.12.1"
+          pip install "esphome==2026.12.3"
           sudo apt-get update -q && sudo apt-get install -yq ccache
 
       - name: Version from the tag
@@ -50,14 +50,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/esphome
-          key: esphome-tools-2026.12.1-${{ runner.os }}
+          key: esphome-tools-2026.12.3-${{ runner.os }}
 
       - name: Cache the compiled files
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-release-2026.12.1-${{ github.sha }}
-          restore-keys: ccache-release-2026.12.1-
+          key: ccache-release-2026.12.3-${{ github.sha }}
+          restore-keys: ccache-release-2026.12.3-
 
       - name: Build
         working-directory: esphome
