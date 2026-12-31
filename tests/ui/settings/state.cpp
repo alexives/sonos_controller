@@ -55,6 +55,9 @@ fake::Favorite favorite(const std::string &id, const std::string &title, const s
 
 // Sets the favorites and waits until the device has them.
 void favorites(const std::vector<fake::Favorite> &list) {
+  // A change before the first event of the favorites would not be noticed: that
+  // event only tells the device which list it starts from.
+  CHECK(t->quiet());
   t->net.set_favorites("Sonos_H1", list);
   CHECK(t->until([&list] {
     size_t n = 0;
