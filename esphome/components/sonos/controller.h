@@ -13,6 +13,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -22,6 +23,7 @@
 #include "gena.h"
 #include "model.h"
 #include "services.h"
+#include "systems.h"
 #include "topology.h"
 
 namespace sonos_core {
@@ -34,6 +36,7 @@ enum class Change : uint8_t {
   ALARM_STARTED,   // id = coordinator
   ALARM_ENDED,     // id = coordinator
   COMMAND_FAILED,  // id = target uuid; text = what failed
+  SYSTEMS,         // a Sonos system was found, changed or is gone; id ""
 };
 const char *change_name(Change c);
 
@@ -61,6 +64,9 @@ struct ControllerConfig {
   // worker for 4 s, so this keeps it to 20% of the time.
   uint32_t offline_gap_ms = 20000;
   bool listen_ssdp = true;           // ssdp:byebye marks a room offline at once
+  // The visible rooms of all systems that are on. 0: no limit. A system that
+  // is known stays on, also when it grows.
+  size_t max_rooms = 0;
 };
 
 class Controller : private HttpObserver {
@@ -126,6 +132,32 @@ class Controller : private HttpObserver {
   void set_hidden_rooms(const std::set<std::string> &room_uuids);  // these, and no others
   void set_default_room(const std::string &room_uuid);
 
+  // Sonos systems. set_systems() gives back what systems() said before a
+  // restart, before start(). Save them when Change::SYSTEMS comes and
+  // systems_settled() is true.
+  void set_systems(const SonosSystems &saved);
+  SonosSystems systems();
+  // False until it is sure that the system of the default room has its place:
+  // a device with an older version saved only the room.
+  bool systems_settled() const { return this->settled_; }
+  // The last one that is on stays on, and one over max_rooms stays off. With
+  // follow_room(), one is on: the other goes off.
+  void set_system_on(size_t place, bool on);
+  void forget_system(size_t place);     // the next one of its type can take the place
+  void use_system_again(size_t place);  // the one that was forgotten can take it
+
+  // For a device with one room on its screen and little RAM: from the first
+  // call on, only this room and its group are read and followed, and the state
+  // has no other room. Empty: no room is chosen yet. view() of this room gives the
+  // visible room that it belongs to while it is bonded to another one.
+  void follow_room(const std::string &room_uuid);
+  // The rooms of the system that is on, for the choice. They are kept for 20 s
+  // after a call, and while no room is chosen.
+  RoomChoices room_choices();
+  // A picture loads: the RAM is short for a moment, and that is no reason to give something up.
+  void set_picture_loads(bool on) { this->picture_loads_ = on; }
+  GiveUp given_up() const { return this->given_up_; }
+
   // Commands. Each one is queued and sent by the worker; a failure gives a
   // COMMAND_FAILED change. Group commands take the coordinator uuid.
   void play(const std::string &coordinator);
@@ -168,6 +200,28 @@ class Controller : private HttpObserver {
     bool due = false;  // read_part_() reads it
   };
   enum class Read : uint8_t { OK, FAILED, NO_RAM };
+  struct LookedUp {
+    std::string household, ip;
+  };
+  struct Waiting {
+    std::string ip;
+    size_t place;
+  };
+  // What a room list says besides the group of the followed room.
+  struct ListSeen {
+    int rooms = 0, more = 0;
+    std::vector<std::string> names, speakers, spares;
+    std::vector<RoomChoice> choices;
+    std::set<std::string> saved;  // speakers that are saved for a system
+    bool proven = false;       // it has a room of looked_up_ at its address
+    bool room_hidden = false;  // the followed room is in it, but is no visible room
+  };
+  // What the settings page asked for, until the worker does it.
+  struct SystemOp {
+    enum Kind : uint8_t { ON, OFF, FORGET, USE_AGAIN } kind;
+    size_t place;
+    uint32_t hash;  // of the system that was in the place
+  };
   // What read_part_() still has to read of a household.
   struct Household {
     bool rooms_due = false, alarms_due = false, favorites_due = false;
@@ -205,9 +259,60 @@ class Controller : private HttpObserver {
   void mark_groups_(const std::string &household, bool only_new);
   bool read_marked_group_(const std::string &coordinator, const std::string &ip);  // false: no call
   // Whether the layout changed. `refused`: the list is of another household.
-  // Takes `parsed`.
+  // Takes `parsed`; with `reader`, what it kept of an event.
   bool refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed = nullptr,
-                         bool *refused = nullptr);
+                         bool *refused = nullptr, RoomListReader *reader = nullptr);
+
+  // The systems (systems.cpp).
+  int place_of_(const std::string &household) const;  // -1: none
+  bool is_on_(const std::string &household) const;
+  bool all_places_here_() const;
+  void queue_op_(SystemOp::Kind kind, size_t place);
+  bool apply_op_(SonosSystems &all, const SystemOp &op) const;  // false: not permitted, or nothing to do
+  void apply_systems_();     // what the settings page changed
+  void mark_household_(const std::string &household, Household &h);
+  bool speaks_for_(const DiscoveredPlayer &p) const;  // its address is in the room list of that household
+  bool special_(const std::string &uuid) const;       // the chosen room, or a saved speaker of a system that is not here
+  void add_lookups_(std::vector<DiscoveredPlayer> players);
+  void looked_up_household_(const DiscoveredPlayer &p, const std::string &household);
+  bool late_lookup_();  // one that waits since an earlier read
+  bool decide_waiting_();
+  bool may_replace_(size_t place, const std::string &household, bool proven);
+  void ignore_(const std::string &household, int place);
+  bool accept_(const std::string &household, const std::string &ip, Topology &list, const RoomListReader *reader);
+  bool use_list_(const std::string &household, const std::string &ip, Topology &list, const RoomListReader *reader,
+                 bool *refused);
+  bool is_of_another_(const std::string &household, const Topology &list) const;
+  void wrong_speaker_(const std::string &household, const std::string &ip, const Topology &list);
+  void see_list_(const std::string &household, const Topology &list, const RoomListReader *reader);
+  ListSeen look_at_(const Topology &list) const;
+  void limit_list_(Topology &list, const std::string &chosen) const;
+  // The speaker that gave this list belongs to another system now.
+  bool moved_(const std::string &household, const std::string &ip, const Topology &list, bool *refused);
+  Read read_line_(const std::string &household, const std::string &ip);
+  void drop_state_(const std::string &household);  // its rooms, favorites, alarms and subscriptions
+  void drop_household_(const std::string &household);
+  void forget_gone_();  // what is kept for rooms and systems that are gone
+  void replace_speakers_();
+  void turn_on_(size_t place);  // and the other one off: for one room
+  std::string chosen_room_();   // the followed room, or the default room
+  void settle_();
+
+  // One room (follow.cpp).
+  void apply_follow_();
+  bool room_here_() const;  // it is online and its speaker gives the lists
+  std::shared_ptr<RoomListReader> new_reader_(bool with_room = true);
+  bool follow_list_(const std::string &household, const std::string &ip, const Topology &list,
+                    const RoomListReader &reader);
+  void lost_address_(const std::string &household, const std::string &uuid);
+  void add_choice_(const Room &r);
+  void take_choices_();
+  void tend_lists_();     // the room lists for the settings page
+  bool room_online_(const std::string &uuid);  // true for one that is not known
+  void check_missing_();  // the room is in no list for a while
+  bool wait_for_ram_();  // before a full read; false: go on
+  bool give_up_(const char *why);  // false: nothing is left
+  void take_back_();
   // Whether the RAM has room for the rooms and groups of this list.
   bool layout_fits_(const std::string &household, const Topology &list) const;
   void wait_for_layout_(const std::string &household, const char *why);
@@ -218,6 +323,8 @@ class Controller : private HttpObserver {
   bool read_room_(const std::string &uuid, const std::string &ip, bool first);  // false: no volume
   bool read_group_(const std::string &coordinator, const std::string &ip);
   Read read_favorites_(const std::string &household, const std::string &ip);
+  Read read_followed_favorites_(const std::string &household, const std::string &ip);
+  void take_favorites_(const std::string &household, std::vector<Favorite> &&all);  // lock held
   Read read_alarms_(const std::string &household, const std::string &ip);
   std::deque<std::pair<std::string, Service>> wanted_subscriptions_() const;
   // Makes the subscriptions what they must be, a few calls at a time, until
@@ -269,7 +376,16 @@ class Controller : private HttpObserver {
   std::set<std::string> hidden_;
   std::map<std::string, GroupRaw> raw_;                         // by coordinator
   std::map<std::string, Alarms> alarms_;                        // by household
+  SonosSystems systems_;  // only the worker changes them
+  std::vector<SystemOp> system_ops_;
+  std::string follow_next_;
+  RoomChoices choices_;
 
+  std::atomic<bool> settled_{false};
+  std::atomic<bool> following_{false}, follow_changed_{false};
+  std::atomic<int64_t> choices_until_{0};
+  std::atomic<bool> picture_loads_{false};
+  std::atomic<GiveUp> given_up_{GiveUp::NOTHING};
   std::atomic<bool> hold_{false}, held_{false}, busy_{false};
   std::atomic<bool> short_of_memory_{false};
   std::atomic<size_t> subscriptions_{0};
@@ -314,6 +430,42 @@ class Controller : private HttpObserver {
   std::set<std::string> found_;           // households, in this read
   std::deque<DiscoveredPlayer> lookups_;  // players whose household is not known yet
   bool silent_lookup_ = false;            // one got no answer: the others wait until new groups are read
+  // Lookups: one read spends LOOKUP_MS on players that do not answer. The
+  // others wait, and are asked one at a time with LATE_LOOKUP_MS in between.
+  static constexpr int LOOKUP_MS = 10000;
+  static constexpr int LATE_LOOKUP_MS = 20000;
+  static constexpr size_t MAX_IGNORED = 8, MAX_IGNORED_PLAYERS = 128;
+  std::deque<DiscoveredPlayer> late_lookups_;
+  int64_t next_late_lookup_ = 0, lookup_silence_ms_ = 0;
+  std::map<std::string, int64_t> silent_lookups_;  // address -> when it did not answer
+  std::map<std::string, LookedUp> looked_up_;      // special_() players: what they said in this search
+  std::map<std::string, Waiting> waiting_;         // by household: takes a place only if nobody names the old one
+  std::vector<std::pair<uint32_t, int>> ignored_;  // system_hash(), type
+  std::vector<uint32_t> ignored_players_;          // hashes of their uuids
+  int unsettled_reads_ = 0;
+  bool systems_changed_ = false;  // apply_systems_() makes the rest fit to them
+  bool list_read_ = false;       // the last room list was good
+  bool speaker_offline_ = false;  // a room went offline or came back: replace_speakers_()
+  int sync_untold_ = 0;           // speakers that did not answer an UNSUBSCRIBE in this pass
+
+  // The room that is followed.
+  std::string room_;   // as chosen
+  std::string host_;   // the visible room that it belongs to
+  ListSeen seen_list_;
+  std::vector<std::string> spares_;  // addresses of other rooms, for the lists while the room is silent
+  std::shared_ptr<RoomListReader> event_reader_;
+  bool look_only_ = false;         // this read only searches, for the settings page
+  bool page_open_ = false, choices_wanted_ = false, room_absent_ = false;
+  int64_t last_choices_ = 0, missing_since_ = 0;
+  int64_t ram_wait_ = 0, picture_since_ = 0, back_at_ = 0, back_wait_ = RamLimits::BACK_MS;
+  int64_t came_back_ = 0, group_again_ = 0, favorites_again_ = 0;  // 0: none
+  struct {
+    std::string ip, id;
+    int total = -1;
+    int64_t at = 0;
+    bool changed = false;  // an event said so, or more of them can fit now
+  } favorites_read_;
+
   std::set<std::string> new_rooms_;       // volume and fixed volume not read yet
   // The subscriptions.
   static constexpr int SUBSCRIBE_CALLS = 4;  // in one part

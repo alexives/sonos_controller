@@ -212,8 +212,9 @@ Speaker &Network::add(const std::string &uuid, const std::string &ip, const std:
   s.ip = ip;
   s.name = name;
   s.household = household;
+  const bool second = this->houses_.size() == 1;
   if (this->houses_.count(household) == 0)
-    this->houses_[household].type = this->houses_.size() == 2 ? 1 : 2;
+    this->houses_[household].type = second ? 1 : 2;
   return s;
 }
 
@@ -958,6 +959,10 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   if (rq.method == "GET") {
     if (rq.path == "/xml/device_description.xml") {
       this->called_(s, "description");
+      if (s.fault == Fault::UPNP && s.fault_action == "description") {
+        rp.status = 500;
+        return rp;
+      }
       const int type = this->houses_.at(s.household).type;
       const std::string gen = type != 0 ? "<swGen>" + std::to_string(type) + "</swGen>" : "";
       rp.body = "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><modelNumber>S14"

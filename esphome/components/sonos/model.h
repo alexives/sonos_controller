@@ -153,6 +153,7 @@ struct GroupInfo {
   AlarmInfo alarm;  // valid while alarm_running
 
   bool subscribed = false;  // false: polled every poll interval
+  int more = 0;  // rooms of the group that are in no list, for lack of RAM
 };
 
 struct GroupState : GroupInfo {
@@ -211,6 +212,8 @@ struct RoomView {
   int members = 0;                 // rooms in the group that are not hidden
   bool coordinator_online = true;
   FavoriteList favorites;          // every household
+  int favorites_more = 0;          // these did not fit in the RAM
+  bool not_found = false;          // it is in no room list for some time
 };
 
 struct State {
@@ -218,6 +221,11 @@ struct State {
   std::vector<GroupState> groups;  // by display name
   FavoriteList favorites;          // playable favorites, every household
   std::string default_room;        // uuid, "" if not set
+  // Only with Controller::follow_room(): the room that was chosen, and the
+  // visible room that it belongs to.
+  std::string followed, shown_as;
+  bool room_not_found = false;
+  int favorites_more = 0;
   uint32_t version = 0;            // goes up on every change
 
   const RoomState *room(const std::string &uuid) const;

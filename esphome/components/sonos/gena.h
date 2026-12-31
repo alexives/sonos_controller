@@ -70,6 +70,9 @@ class GenaClient {
   // speaker with local_ip_for().
   void set_callback_host(const std::string &ip) { this->callback_host_ = ip; }
 
+  // The filter for a room list, asked for each message. None: zone_group_filter().
+  void set_room_list_filter(std::function<BodyFilter()> choose) { this->room_list_filter_ = std::move(choose); }
+
   // Subscribes; returns false and fills `error` on failure.
   bool subscribe(const std::string &ip, Service service, std::string *error = nullptr,
                  int timeout_s = 1200);
@@ -127,6 +130,7 @@ class GenaClient {
 
   HttpServer server_;
   std::string callback_host_;
+  std::function<BodyFilter()> room_list_filter_;
   std::deque<Sub> subs_;  // 200 of them in one block are too large for a chip with no PSRAM
   uint32_t next_path_ = 1;
 };

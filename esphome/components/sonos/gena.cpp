@@ -150,7 +150,7 @@ bool GenaClient::poll(int timeout_ms, const Callback &on_event, const Lost &on_l
     auto sid = headers.find("sid");
     for (const auto &s : this->subs_)
       if (sid != headers.end() && s.sid == sid->second && s.service == Service::ZONE_GROUP_TOPOLOGY)
-        return zone_group_filter();
+        return this->room_list_filter_ ? this->room_list_filter_() : zone_group_filter();
     return nullptr;
   };
   // By its address, or by the SID when the network changes the address.

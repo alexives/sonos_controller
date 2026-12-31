@@ -1,0 +1,588 @@
+// One room and its group, for a device with little RAM: Controller::follow_room().
+// Part of test_controller.cpp.
+
+std::set<std::string> asked_since(Rig &r, const std::map<std::string, int> &before) {
+  std::set<std::string> out;
+  for (const auto &x : r.asked) {
+    auto it = before.find(x.first);
+    if (x.second != (it == before.end() ? 0 : it->second))
+      out.insert(x.first);
+  }
+  return out;
+}
+
+int requests(Rig &r) {
+  int n = 0;
+  for (const auto &x : r.asked)
+    n += x.second;
+  return n;
+}
+
+void minutes(Rig &r, int count, const std::function<void()> &each = nullptr) {
+  for (int s = 0; s < count * 60; s += 10) {
+    r.advance(10000);
+    r.step();
+    if (each)
+      each();
+  }
+}
+
+Labels choices(Rig &r) {
+  Labels out;
+  for (const auto &x : r.ctl.room_choices().rooms)
+    out.push_back(x.label);
+  return out;
+}
+
+void byebye(Rig &r, const std::string &uuid) {
+  SsdpNotify n;
+  n.uuid = uuid;
+  n.alive = false;
+  ControllerTest::ssdp(r.ctl, n);
+}
+
+// 6 subscriptions for a room that plays alone, and 1 more for each other member.
+void test_follow_subscriptions() {
+  for (const std::string &room : {D, K, B, O}) {
+    Rig r;
+    r.ctl.follow_room(room);
+    r.boot();
+    const bool grouped = room == K || room == B;
+    const State s = r.ctl.snapshot();
+    CHECK(s.rooms.size() == (grouped ? 2 : 1) && s.groups.size() == 1 && s.room(room) != nullptr);
+    CHECK(r.ctl.subscription_count() == (grouped ? 7 : 6) && r.net.subscriptions() == r.ctl.subscription_count());
+    // All on the speakers of the group, the lists on the room itself.
+    CHECK(r.count(room, "SUBSCRIBE") == (grouped ? (room == K ? 6 : 4) : 6));
+    CHECK(ControllerTest::list_speaker(r.ctl, room == O ? H2 : H1) == r.net.get(room).ip);
+    const RoomView v = r.ctl.view(room);
+    CHECK(v.found && !v.not_found && v.members == (grouped ? 2 : 1) && v.group.subscribed && v.favorites_more == 0);
+  }
+}
+
+// The room says the same as when all rooms are followed.
+void test_follow_same_state() {
+  RoomView all[2];
+  for (bool follow : {false, true}) {
+    Rig r;
+    r.net.start_alarm(K, "11");
+    if (follow)
+      r.ctl.follow_room(B);
+    r.boot();
+    r.ctl.set_room_volume(B, 44);
+    CHECK(r.until([](const State &s) { return s.room(B)->volume == 44; }));
+    r.settle();
+    r.net.play_track(K, 1);
+    CHECK(r.until([](const State &s) { return s.group(K)->title == "Second & last"; }));
+    all[follow] = r.ctl.view(B);
+  }
+  const RoomView &a = all[0], &b = all[1];
+  CHECK(a.room.label == "Bath" && a.room.label == b.room.label && a.room.volume == b.room.volume && a.room.ip == b.room.ip);
+  CHECK(a.group.display_name == b.group.display_name && a.group.artist == b.group.artist && a.members == b.members);
+  CHECK(a.group.play_state == b.group.play_state && a.group.actions.next == b.group.actions.next);
+  CHECK(a.group.alarm_running && b.group.alarm_running && b.group.alarm.start_time == "07:00:00");
+  CHECK(a.group.alarm.room_label == "Bath" && b.group.alarm.room_label == "Bath");
+  size_t own = 0;
+  for (const auto &f : a.favorites)
+    own += f.household_id == H1;
+  CHECK(own == 6 && b.favorites.size() == 6 && b.favorites[0].title == "Radio One");
+}
+
+// Ten minutes: no request to a speaker outside the group.
+void test_follow_requests() {
+  int total[2];
+  for (bool follow : {false, true}) {
+    Rig r(TwoHouseholds{16});
+    if (follow)
+      r.ctl.follow_room(r.uuids[0]);
+    r.boot();
+    const int start = requests(r);
+    const auto before = r.asked;
+    minutes(r, 10);
+    total[follow] = requests(r) - start;
+    printf("  %s: %d requests to start, %d in 10 minutes, %d subscriptions\n", follow ? "one room" : "all rooms", start,
+           total[follow], static_cast<int>(r.ctl.subscription_count()));
+    if (follow)
+      CHECK(asked_since(r, before) == (std::set<std::string>{r.net.get(r.uuids[0]).ip}) && r.ctl.subscription_count() == 6);
+  }
+  CHECK(total[1] * 10 < total[0]);
+}
+
+// No room is chosen: the rooms of the system that is on, and nothing else.
+void test_follow_no_room() {
+  Rig r;
+  r.ctl.follow_room("");
+  r.boot();
+  CHECK(choices(r) == (Labels{"Bath", "Den", "Kitchen", "Living & Dining"}) && r.ctl.room_choices().known);
+  CHECK(r.ctl.room_choices().more == 0 && r.ctl.room_choices().rooms[2].uuid == K);
+  CHECK(r.ctl.snapshot().rooms.empty() && r.ctl.snapshot().favorites.empty() && r.ctl.subscription_count() == 0);
+  const SonosSystems s = r.ctl.systems();
+  CHECK(s[0].on && !s[1].on && s[1].household == H2 && s[1].rooms == 1 && s[1].names == (Labels{"Office"}));
+  CHECK(!s[1].too_many);  // off for another reason
+  const auto calls = r.net.take_calls();
+  CHECK(count_of(calls, "GetTransportInfo") + count_of(calls, "Browse") + count_of(calls, "ListAlarms") == 0);
+  // The other system.
+  r.ctl.set_system_on(1, true);
+  CHECK(!r.ctl.systems()[0].on && r.ctl.systems()[1].on);
+  r.step();
+  r.settle();
+  CHECK(choices(r) == (Labels{"Office"}));
+}
+
+// The page is open: the list comes and stays current. Later it is gone.
+void test_follow_choices() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  auto kept = [&] {
+    std::lock_guard<std::mutex> g(ControllerTest::lock(r.ctl));
+    return ControllerTest::choices(r.ctl).rooms.size();
+  };
+  CHECK(kept() == 0);
+  CHECK(!r.ctl.room_choices().known);
+  r.step();
+  CHECK(choices(r).size() == 4);
+  // A new name comes with an event.
+  r.net.rename(B, "Attic");
+  CHECK(r.until([&](const State &) { return choices(r)[0] == "Attic"; }));
+  CHECK(r.ctl.snapshot().rooms.size() == 1);
+  // The line about the other system is not older than a minute.
+  r.net.rename(O, "Lab");
+  for (int i = 0; i < 7; i++) {
+    r.advance(10000);
+    r.ctl.room_choices();
+    r.step();
+  }
+  CHECK(r.ctl.systems()[1].names == (Labels{"Lab"}));
+  // Nobody reads the page.
+  const auto before = r.asked;
+  minutes(r, 1);
+  CHECK(kept() == 0 && asked_since(r, before) == (std::set<std::string>{"10.0.0.3"}));
+}
+
+// The page finds a system that came later.
+void test_follow_page_searches() {
+  Rig r(homes);
+  find(r, {A1, A2});
+  r.ctl.follow_room(A1);
+  r.boot();
+  find(r, {A1, A2, P1});
+  minutes(r, 6);
+  CHECK(place_of(r.ctl, HP) == -1);  // no search while the room answers
+  r.ctl.room_choices();
+  r.step();
+  CHECK(place_of(r.ctl, HP) == 1 && !r.ctl.systems()[1].on && r.ctl.systems()[1].names == (Labels{"Porch"}));
+  CHECK(r.ctl.view(A1).found && r.count(P1, "SUBSCRIBE") == 0);
+}
+
+// The group of the room changes: new ones are followed, old ones dropped.
+void test_follow_group_changes() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.ctl.join(D, K);
+  CHECK(r.until([](const State &s) { return s.room(D) != nullptr && s.room(D)->coordinator == K; }));
+  r.settle();
+  RoomView v = r.ctl.view(D);
+  CHECK(v.members == 3 && v.group.coordinator == K && v.group.title == "First" && v.group.subscribed);
+  CHECK(r.ctl.subscription_count() == 8 && r.net.subscriptions() == 8 && r.ctl.view(D).room.volume_available);
+  CHECK(r.ctl.snapshot().room(B)->volume == 40);
+  // The coordinator leaves: another room has the music.
+  r.net.leave(K);
+  CHECK(r.until([](const State &s) { return s.rooms.size() == 2; }));
+  r.settle();
+  v = r.ctl.view(D);
+  CHECK(v.members == 2 && v.group.coordinator != K && v.group.title == "First" && r.net.subscriptions() == 7);
+  const auto before = r.asked;
+  minutes(r, 2);
+  CHECK(asked_since(r, before).count("10.0.0.1") == 0);
+  // A command for the group that the room is not in any more.
+  r.changes.clear();
+  r.ctl.pause(K);
+  r.step();
+  CHECK(!r.failure(K).empty() && r.count(K, "Pause") == 0);
+}
+
+// Another room is chosen, also one of the other system.
+void test_follow_room_changes() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.ctl.follow_room(K);
+  CHECK(!r.ctl.view(K).found);
+  r.step();
+  CHECK(r.ctl.view(K).found && r.ctl.view(K).group.title == "First" && !r.ctl.view(D).found);
+  r.settle();
+  CHECK(r.net.subscriptions() == 7 && r.ctl.subscription_count() == 7 && r.ctl.view(K).favorites.size() == 6);
+  // The other system: first that one, with no room.
+  r.ctl.follow_room("");
+  r.ctl.set_system_on(1, true);
+  r.step();
+  r.settle();
+  CHECK(r.ctl.snapshot().rooms.empty() && r.net.subscriptions() == 0 && choices(r) == (Labels{"Office"}));
+  r.ctl.follow_room(O);
+  r.step();
+  r.settle();
+  CHECK(r.ctl.view(O).found && r.net.subscriptions() == 6 && r.ctl.view(O).favorites.size() == 1);
+  // At once, with no step in between.
+  r.ctl.follow_room(D);
+  r.step();
+  r.settle();
+  CHECK(r.ctl.view(D).found && r.ctl.systems()[0].on && !r.ctl.systems()[1].on && r.net.subscriptions() == 6);
+}
+
+// The room goes away and comes back, or restarts.
+void test_follow_room_returns() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  kill(r, {D});
+  byebye(r, D);
+  CHECK(!r.ctl.view(D).room.online && r.ctl.view(D).found);
+  minutes(r, 2);
+  // Another speaker gives the lists in that time.
+  const std::string spare = ControllerTest::list_speaker(r.ctl, H1);
+  CHECK(!spare.empty() && spare != "10.0.0.3" && r.ctl.view(D).found && !r.ctl.view(D).not_found);
+  r.net.with(D, [](fake::Speaker &s) {
+    s.dead = false;
+    s.uri = RADIO;
+    s.state = "PLAYING";
+  });
+  r.net.reboot(D);
+  CHECK(r.wait(120, [](const State &s) { return s.room(D)->online && s.group(D)->play_state == PlayState::PLAYING; }) > 0);
+  r.settle();
+  CHECK(ControllerTest::list_speaker(r.ctl, H1) == "10.0.0.3" && r.net.subscriptions() == 6 && r.ctl.subscription_count() == 6);
+  // A restart with no byebye: only the room list says it.
+  r.net.reboot(D);
+  CHECK(r.net.subscriptions() == 0);
+  minutes(r, 6);
+  CHECK(r.net.subscriptions() == 6 && r.ctl.view(D).group.subscribed);
+  const auto before = r.asked;
+  minutes(r, 3);
+  CHECK(asked_since(r, before) == (std::set<std::string>{"10.0.0.3"}));
+}
+
+// The coordinator goes away, and the room is only a member.
+void test_follow_coordinator_offline() {
+  Rig r;
+  r.ctl.follow_room(B);
+  r.boot();
+  kill(r, {K});
+  byebye(r, K);
+  r.step();
+  const RoomView v = r.ctl.view(B);
+  CHECK(v.found && v.room.online && !v.coordinator_online && v.members == 2 && v.group.title == "First");
+  CHECK(ControllerTest::list_speaker(r.ctl, H1) == "10.0.0.2");
+  r.ctl.set_room_volume(B, 12);
+  CHECK(r.until([](const State &s) { return s.room(B)->volume == 12; }));
+}
+
+// The room is in no list: after 30 s that is said. It comes back by itself.
+void test_follow_not_found() {
+  Rig r(homes);
+  find(r, {A1, P1});
+  r.ctl.follow_room("RINCON_X9");
+  r.boot();
+  CHECK(!r.ctl.view("RINCON_X9").found && !r.ctl.view("RINCON_X9").not_found);
+  r.changes.clear();
+  CHECK(r.wait(60, [](const State &s) { return s.room_not_found; }, 1) >= 29);
+  CHECK(r.ctl.view("RINCON_X9").not_found && r.changed(Change::TOPOLOGY, "") && r.ctl.subscription_count() == 0);
+  // Another room is chosen.
+  r.ctl.follow_room(A2);
+  CHECK(!r.ctl.view(A2).not_found);
+  r.step();
+  CHECK(r.ctl.view(A2).found && !r.ctl.view(A2).not_found);
+}
+
+// It was off when the device started, and is found when it is there.
+void test_follow_found_later() {
+  Rig r(homes);
+  find(r, {A1});
+  r.net.with(A2, [](fake::Speaker &s) { s.household = "Sonos_GONE"; });
+  r.ctl.follow_room(A2);
+  r.boot();
+  CHECK(!r.ctl.view(A2).found);
+  r.net.with(A2, [](fake::Speaker &s) { s.household = HA; });
+  CHECK(r.wait(60, [&](const State &) { return r.ctl.view(A2).found; }) > 0);
+}
+
+// The saved system does not answer, and another one of its type is there: the
+// room cannot be found, and the other system does not take the place.
+void test_follow_other_system_seen() {
+  const SonosSystems saved = first_start(homes, {A1, A2});
+  Rig r(homes);
+  r.ctl.set_systems(saved);
+  r.ctl.follow_room(A1);
+  find(r, {});
+  r.boot();
+  minutes(r, 2);
+  CHECK(!r.ctl.view(A1).not_found);  // nobody is there: the network can be down
+  find(r, {N1});
+  minutes(r, 2);
+  CHECK(r.ctl.view(A1).not_found && place_of(r.ctl, HA) == 0 && r.ctl.systems()[0].other_seen);
+  find(r, {N1, A1});
+  minutes(r, 1);
+  CHECK(r.ctl.view(A1).found && !r.ctl.view(A1).not_found);
+}
+
+// A new name does not lose the room.
+void test_follow_renamed() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.net.rename(D, "Library");
+  CHECK(r.until([&](const State &) { return r.ctl.view(D).room.label == "Library"; }));
+  CHECK(r.net.subscriptions() == 6);
+}
+
+// The room becomes the hidden half of a pair, or a part of a home theater set:
+// the visible room is shown, also in a group with a third one.
+void test_follow_bonded() {
+  for (bool pair : {true, false}) {
+    Rig r;
+    r.ctl.follow_room(L);
+    r.net.with(L, [](fake::Speaker &s) { s.fixed = false; });
+    r.boot();
+    CHECK(r.ctl.view(L).room.uuid == L);
+    r.net.with(L, [&](fake::Speaker &s) { (pair ? s.pair_of : s.satellite_of) = B; });
+    r.net.with("RINCON_L2", [&](fake::Speaker &s) { s.satellite_of = K; });
+    r.net.send_topology(H1);
+    CHECK(r.until([&](const State &) { return r.ctl.view(L).room.uuid == B; }));
+    r.settle();
+    const RoomView v = r.ctl.view(L);
+    CHECK(v.found && v.room.label == "Bath" && v.members == 2 && v.group.coordinator == K && v.group.title == "First");
+    CHECK(r.net.subscriptions() == 7 && ControllerTest::list_speaker(r.ctl, H1) == "10.0.0.2");
+    // Apart again.
+    r.net.with(L, [&](fake::Speaker &s) { s.pair_of = s.satellite_of = ""; });
+    r.net.send_topology(H1);
+    CHECK(r.until([&](const State &) { return r.ctl.view(L).room.uuid == L; }));
+    r.settle();
+    CHECK(r.ctl.view(L).members == 1 && r.net.subscriptions() == 6);
+  }
+}
+
+// The room gets a new address, and a speaker of the other system gets the old one.
+void test_follow_address_taken() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.ip = "10.0.0.8"; });
+  r.net.with(O, [](fake::Speaker &s) { s.ip = "10.0.0.3"; });
+  r.advance(300000);
+  r.step();
+  const int paused = r.count(O, "Pause");
+  r.ctl.pause(D);
+  CHECK(r.wait(120, [&](const State &) { return r.ctl.view(D).found && r.ctl.view(D).room.ip == "10.0.0.8"; }) >= 0);
+  CHECK(r.wait(60, [&](const State &) { return r.ctl.view(D).room.online; }) >= 0);
+  r.settle();
+  const RoomView v = r.ctl.view(D);
+  CHECK(v.room.label == "Den" && r.count(O, "Pause") == paused && r.ctl.systems()[0].household == H1);
+  CHECK(ControllerTest::list_speaker(r.ctl, H1) == "10.0.0.8");
+  CHECK(r.ctl.subscription_count() == 6 && r.ctl.systems()[0].type == 2);
+}
+
+// The followed room itself is in a new system of the same type: that one
+// takes the place, also while the old one is still there.
+void test_follow_room_moves() {
+  Rig r(homes);
+  find(r, {A1, A2, N1, N2});
+  r.ctl.follow_room(A1);
+  r.boot();
+  CHECK(place_of(r.ctl, HA) == 0);
+  r.net.with(A1, [](fake::Speaker &s) { s.household = HN; });
+  r.advance(299000);
+  CHECK(r.wait(30, [&](const State &) { return place_of(r.ctl, HN) == 0 && r.ctl.view(A1).room.online && r.ctl.view(A1).found; }) >= 0);
+  r.settle();
+  CHECK(place_of(r.ctl, HA) == -1 && r.ctl.view(A1).room.household_id == HN && r.net.subscriptions() == 6);
+}
+
+// The favorites are read in full only when they changed.
+void test_follow_favorites() {
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  auto pages = [&] { return r.count(D, "Browse"); };
+  const int full = pages();
+  CHECK(full == 2);
+  const Favorite *list = r.ctl.snapshot().favorites.begin();
+  ControllerTest::discover(r.ctl);
+  r.step();
+  CHECK(pages() == full + 1 && r.ctl.snapshot().favorites.begin() == list);
+  auto more = favorites();
+  more.push_back({"FV:2/9", "Nine", "x-sonosapi-stream:s9"});
+  r.net.set_favorites(H1, more);
+  CHECK(r.until([](const State &s) { return s.favorites.size() == 7; }));
+  r.settle();
+  CHECK(pages() == full + 3);
+  // Also without a change once an hour.
+  r.advance(3600000);
+  ControllerTest::discover(r.ctl);
+  r.step();
+  r.settle();
+  CHECK(pages() >= full + 5);
+}
+
+// ---- Short of RAM ----
+
+// The free RAM and the largest block, as a device would say it.
+std::atomic<size_t> g_free{1 << 20}, g_largest{1 << 20};
+struct Ram {
+  Ram() {
+    all();
+    memory_for_test = [](size_t block, size_t total) { return block < g_largest && total < g_free; };
+  }
+  ~Ram() { memory_for_test = nullptr; }
+  static void set(size_t largest, size_t free) {
+    g_largest = largest;
+    g_free = free;
+  }
+  static void all() { set(1 << 20, 1 << 20); }
+};
+
+// Each step in the approved order, and all of it back. The room works all the time.
+void test_follow_gives_up() {
+  Ram ram;
+  Rig r;
+  r.ctl.follow_room(K);
+  r.boot();
+  r.ctl.room_choices();
+  r.step();
+  CHECK(r.ctl.given_up() == GiveUp::NOTHING && choices(r).size() == 4);
+  std::vector<GiveUp> steps;
+  auto works = [&] {
+    static int volume = 5;
+    volume = volume % 50 + 1;
+    r.ctl.set_room_volume(K, volume);
+    const RoomView v = r.ctl.view(K);
+    return r.until([&](const State &s) { return s.room(K) != nullptr && s.room(K)->volume == volume; }) && v.found &&
+           v.members == 2 && v.group.title == "First" && v.group.coordinator == K;
+  };
+  Ram::set(6000, 14000);
+  ControllerTest::discover_soon(r.ctl);
+  for (int i = 0; i < 12; i++) {
+    r.ctl.room_choices();
+    r.step();
+    if (steps.empty() || steps.back() != r.ctl.given_up())
+      steps.push_back(r.ctl.given_up());
+    CHECK(works());
+    r.advance(1000);
+  }
+  CHECK(steps.front() == GiveUp::ALBUM_ART && steps.back() == GiveUp::GROUP_ROOMS);
+  for (size_t i = 1; i < steps.size(); i++)
+    CHECK(steps[i] > steps[i - 1]);
+  r.settle();
+  CHECK(r.ctl.view(K).favorites_more > 0 && r.ctl.view(K).favorites.size() + r.ctl.view(K).favorites_more == 6);
+  // Only the coordinator is left, and the count.
+  CHECK(r.ctl.snapshot().rooms.size() == 1 && r.ctl.view(K).members == 2 && r.net.subscriptions() == 6);
+  CHECK(r.ctl.view(K).group.display_name == "Kitchen + 1");
+  Ram::all();
+  r.advance(61000);
+  r.step();
+  r.settle();
+  CHECK(r.ctl.given_up() == GiveUp::NOTHING && works() && r.ctl.view(K).favorites.size() == 6);
+  CHECK(r.ctl.view(K).favorites_more == 0 && r.ctl.snapshot().rooms.size() == 2 && r.net.subscriptions() == 7);
+  r.ctl.room_choices();
+  r.step();
+  CHECK(choices(r).size() == 4);
+}
+
+// The same from the start.
+void test_follow_short_at_start() {
+  Ram ram;
+  Ram::set(3000, 5000);
+  Rig r(TwoHouseholds{16});
+  const std::string room = r.uuids[3];
+  r.ctl.follow_room(room);
+  int waited = 0;
+  for (; !r.ctl.view(room).found && waited < 60; waited++) {
+    r.step();
+    r.advance(1000);
+  }
+  r.settle();
+  CHECK(waited <= 15 && r.ctl.view(room).found && r.ctl.view(room).group.subscribed);
+  CHECK(r.ctl.given_up() == GiveUp::GROUP_ROOMS);
+  r.ctl.play(room);
+  CHECK(r.until([&](const State &s) { return s.group(room)->play_state == PlayState::PLAYING; }));
+  Ram::all();
+  r.advance(61000);
+  r.step();
+  CHECK(r.ctl.given_up() == GiveUp::NOTHING);
+}
+
+// No room is chosen: the choice shows what fits, and says that there is more.
+void test_follow_choice_short() {
+  Ram ram;
+  Ram::set(700, 5000);
+  Rig r(24);
+  r.ctl.follow_room("");
+  for (int i = 0; i < 20; i++) {
+    r.step();
+    r.advance(1000);
+  }
+  const RoomChoices c = r.ctl.room_choices();
+  CHECK(c.known && c.more > 0 && !c.rooms.empty() && c.rooms.size() + c.more == 24);
+  Ram::all();
+  r.advance(61000);
+  r.step();
+  r.step();
+  CHECK(r.ctl.room_choices().more == 0 && r.ctl.room_choices().rooms.size() == 24);
+}
+
+// The RAM of a picture that loads comes back by itself: nothing is given up
+// for 40 s. A read of the room that fails counts at once.
+void test_follow_picture_loads() {
+  Ram ram;
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.ctl.set_picture_loads(true);
+  Ram::set(6000, 14000);
+  ControllerTest::discover_soon(r.ctl);
+  for (int i = 0; i < 38; i++) {
+    r.step();
+    r.advance(1000);
+  }
+  CHECK(r.ctl.given_up() == GiveUp::NOTHING);
+  for (int i = 0; i < 4; i++) {
+    r.step();
+    r.advance(1000);
+  }
+  CHECK(r.ctl.given_up() != GiveUp::NOTHING);
+}
+
+// What came back did not last: it comes back later each time.
+void test_follow_back_later() {
+  Ram ram;
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  std::vector<int> waits;
+  for (int round = 0; round < 6; round++) {
+    Ram::set(6000, 14000);
+    ControllerTest::discover_soon(r.ctl);
+    CHECK(r.wait(20, [&](const State &) { return r.ctl.given_up() != GiveUp::NOTHING; }, 1) > 0);
+    Ram::all();
+    waits.push_back(r.wait(1200, [&](const State &) { return r.ctl.given_up() == GiveUp::NOTHING; }, 10));
+  }
+  CHECK(waits[0] >= 55 && waits[0] <= 65 && waits[1] >= 110 && waits[1] <= 130 && waits[2] >= 230 && waits[2] <= 250);
+  CHECK(waits[4] >= 590 && waits[4] <= 610 && waits[5] <= 610);
+}
+
+// The title does not fit: the rest of the group is read, and the title later.
+void test_follow_title_short() {
+  Rig r;
+  r.net.with(D, [](fake::Speaker &s) {
+    s.uri = "x-rincon-queue:" + D + "#0";
+    s.queue = {{std::string(9000, 'T'), "Ann", "LP", "x-sonos-http:1"}};
+    s.state = "PLAYING";
+  });
+  r.ctl.follow_room(D);
+  ShortOfMemory ram(8300);
+  r.step();
+  CHECK(r.ctl.view(D).found && r.ctl.view(D).group.play_state == PlayState::PLAYING);
+  CHECK(r.ctl.view(D).group.group_volume == 20 && r.ctl.view(D).group.actions.pause);
+  ram.over();
+  r.advance(6000);
+  r.step();
+  r.settle();
+  CHECK(r.ctl.view(D).group.title.size() == 9000);
+}

@@ -142,6 +142,14 @@ struct ControllerTest {
   static bool fits(Controller &c, const std::string &household, const Topology &t) { return c.layout_fits_(household, t); }
   static bool hold_asked(Controller &c) { return c.hold_; }
   static size_t known_players(Controller &c) { return c.household_of_uuid_.size(); }
+  static std::string list_speaker(Controller &c, const std::string &household) {
+    auto it = c.household_ip_.find(household);
+    return it == c.household_ip_.end() ? "" : it->second;
+  }
+  static std::mutex &lock(Controller &c) { return c.lock_; }
+  static const RoomChoices &choices(Controller &c) { return c.choices_; }
+  static void discover_soon(Controller &c) { c.read_soon_ = 0; }
+  static const std::set<std::string> &silent(Controller &c) { return c.silent_ips_; }
 };
 }  // namespace sonos_core
 
@@ -213,6 +221,11 @@ struct Rig {
   explicit Rig(TwoHouseholds size) : ctl(config()) {
     uuids = fake::add_large(net, size.players, 2);
     net.options.clock = test_clock;
+    begin();
+  }
+  // Other homes: `fill` adds the speakers.
+  explicit Rig(const std::function<void(fake::Network &)> &fill, const ControllerConfig &c = config()) : ctl(c) {
+    fill(net);
     begin();
   }
   Rig() : ctl(config()) {
@@ -1900,7 +1913,7 @@ void test_unknown_silent_players() {
   });
   r.advance(300000);
   r.step();
-  CHECK(r.asked["10.9.9.0"] == 1);
+  CHECK(r.asked["10.9.9.0"] == 0);  // both systems are here: nobody else is asked
   for (int i = 0; i < 4; i++) {
     r.advance(300000);
     CHECK(r.until([&](const State &) { return next == 10 * (i + 2); }));  // the renewals come first
@@ -2925,7 +2938,7 @@ void test_search_ssdp() {
     CHECK(search.mdns_asked > 0 && search.ssdp_asked > 0);
   }
   CHECK(r.logged("Discovery: 1 players by SSDP in "));
-  CHECK(r.count(O, "GetHouseholdID") == 0);  // the answer has it
+  CHECK(r.count(O, "GetHouseholdID") == 1);  // the answer has it, but the speaker has to confirm a new one
   CHECK(r.ctl.snapshot().rooms.size() == 1 && r.room(O).label == "Office");
 }
 
@@ -3396,11 +3409,11 @@ void test_read_requests() {
   }
   printf("  rooms of the second household after %d requests, the first complete room after %d\n",
          static_cast<int>(second_list), static_cast<int>(first_room));
-  CHECK(second_list == 4 && first_room <= 32);
+  CHECK(second_list == 5 && first_room <= 33);  // the second one is asked for its type
   r.step();
   const auto calls = r.net.take_calls();
   CHECK(calls.size() == requests && count_of(calls, "GetHouseholdID") == 2 && count_of(calls, "GetTransportInfo") == 2 * LARGE);
-  CHECK(calls.size() == 2 + 2 * (1 + 1 + 4 + 12 * LARGE) + LARGE_SUBS);
+  CHECK(calls.size() == 2 + 1 + 2 * (1 + 1 + 4 + 12 * LARGE) + LARGE_SUBS && count_of(calls, "description") == 1);
   // The one after 5 minutes.
   r.settle();
   r.net.take_calls();
@@ -3846,16 +3859,13 @@ void test_households_swap_addresses() {
 }
 
 // Two of the same household say they are players, and the first one is dead:
-// the next search takes the other one.
+// the other one gives the rooms.
 void test_first_player_dead() {
   Rig r;
   r.net.with(B, [](fake::Speaker &s) { s.dead = true; });
   r.ctl.set_discover_for_test([] { return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, H1}, {"10.0.0.1", K, H1}}; });
   r.boot();
-  CHECK(r.ctl.snapshot().rooms.empty() && r.asked["10.0.0.2"] <= 6);
-  r.advance(300000);
-  r.step();
-  CHECK(r.ctl.snapshot().rooms.size() == 4 && r.group(K).title == "First");
+  CHECK(r.ctl.snapshot().rooms.size() == 4 && r.group(K).title == "First" && r.asked["10.0.0.2"] <= 6);
 }
 
 // A room that goes offline before its first read: its return reads it, also
@@ -4287,10 +4297,62 @@ void test_busy() {
   CHECK(!r.ctl.busy());
 }
 
+#include "controller_systems.h"
+
+#include "controller_follow.h"
+
 const Test TESTS[] = {
     {"search_no_socket", test_search_no_socket},
     {"search_cut_no_socket", test_search_cut_no_socket},
     {"busy", test_busy},
+    {"systems_two_types", test_systems_two_types},
+    {"systems_many", test_systems_many},
+    {"systems_saved_stays", test_systems_saved_stays},
+    {"systems_default_room_first", test_systems_default_room_first},
+    {"systems_default_room_missing", test_systems_default_room_missing},
+    {"systems_room_limit", test_systems_room_limit},
+    {"systems_known_grows", test_systems_known_grows},
+    {"systems_large_one", test_systems_large_one},
+    {"systems_switch", test_systems_switch},
+    {"systems_switch_silent", test_systems_switch_silent},
+    {"systems_forget", test_systems_forget},
+    {"systems_forget_other", test_systems_forget_other},
+    {"systems_new_id", test_systems_new_id},
+    {"systems_new_id_seen_first", test_systems_new_id_seen_first},
+    {"systems_player_moves", test_systems_player_moves},
+    {"systems_type", test_systems_type},
+    {"systems_type_changes", test_systems_type_changes},
+    {"systems_bad_id", test_systems_bad_id},
+    {"systems_wrong_household", test_systems_wrong_household},
+    {"systems_lookup_time", test_systems_lookup_time},
+    {"systems_lookup_order", test_systems_lookup_order},
+    {"systems_labels", test_systems_labels},
+    {"systems_speaker_replaced", test_systems_speaker_replaced},
+    {"systems_saved_speakers", test_systems_saved_speakers},
+    {"follow_subscriptions", test_follow_subscriptions},
+    {"follow_same_state", test_follow_same_state},
+    {"follow_requests", test_follow_requests},
+    {"follow_no_room", test_follow_no_room},
+    {"follow_choices", test_follow_choices},
+    {"follow_page_searches", test_follow_page_searches},
+    {"follow_group_changes", test_follow_group_changes},
+    {"follow_room_changes", test_follow_room_changes},
+    {"follow_room_returns", test_follow_room_returns},
+    {"follow_coordinator_offline", test_follow_coordinator_offline},
+    {"follow_not_found", test_follow_not_found},
+    {"follow_found_later", test_follow_found_later},
+    {"follow_other_system_seen", test_follow_other_system_seen},
+    {"follow_renamed", test_follow_renamed},
+    {"follow_bonded", test_follow_bonded},
+    {"follow_address_taken", test_follow_address_taken},
+    {"follow_room_moves", test_follow_room_moves},
+    {"follow_favorites", test_follow_favorites},
+    {"follow_gives_up", test_follow_gives_up},
+    {"follow_short_at_start", test_follow_short_at_start},
+    {"follow_choice_short", test_follow_choice_short},
+    {"follow_picture_loads", test_follow_picture_loads},
+    {"follow_back_later", test_follow_back_later},
+    {"follow_title_short", test_follow_title_short},
     {"ram_layout", test_ram_layout},
     {"layout_keeps_values", test_layout_keeps_values},
     {"layout_in_two_households", test_layout_in_two_households},

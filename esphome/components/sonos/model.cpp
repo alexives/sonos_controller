@@ -249,9 +249,12 @@ const GroupState *State::group_of_room(const std::string &room_uuid) const {
   return nullptr;
 }
 
-RoomView State::view(const std::string &room_uuid) const {
+RoomView State::view(const std::string &chosen) const {
   RoomView v;
   v.favorites = this->favorites;
+  v.favorites_more = this->favorites_more;
+  v.not_found = this->room_not_found;
+  const std::string &room_uuid = chosen == this->followed && !this->shown_as.empty() ? this->shown_as : chosen;
   const RoomState *r = this->room(room_uuid);
   const GroupState *g = this->group_of_room(room_uuid);
   if (r == nullptr || g == nullptr)
@@ -263,6 +266,7 @@ RoomView State::view(const std::string &room_uuid) const {
     const RoomState *member = this->room(m);
     v.members += member != nullptr && !member->hidden;
   }
+  v.members += g->more;
   const RoomState *lead = this->room(g->coordinator);
   v.coordinator_online = lead == nullptr || lead->online;
   return v;
@@ -336,8 +340,8 @@ void order_members(GroupState &g, const std::vector<RoomState> &rooms) {
   g.members.push_back(g.coordinator);
   g.members.insert(g.members.end(), rest.begin(), rest.end());
   g.display_name = label(g.coordinator);
-  if (!rest.empty())
-    g.display_name += " + " + std::to_string(rest.size());
+  if (!rest.empty() || g.more > 0)
+    g.display_name += " + " + std::to_string(rest.size() + g.more);
 }
 
 }  // namespace sonos_core
