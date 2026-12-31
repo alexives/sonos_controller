@@ -388,12 +388,17 @@ HttpRoute &route_for_test() {
   static HttpRoute route;
   return route;
 }
+HttpGuard &guard_for_test() {
+  static HttpGuard guard;
+  return guard;
+}
 #endif
 
 }  // namespace
 
 #ifdef SONOS_TEST_HOOKS
 void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(route); }
+void set_http_guard_for_test(HttpGuard guard) { guard_for_test() = std::move(guard); }
 #endif
 
 void set_http_observer(HttpObserver *observer) { t_observer = observer; }
@@ -420,6 +425,13 @@ bool send_request(const std::string &host, uint16_t port, const std::string &met
   std::string to_host = host;
   uint16_t to_port = port;
 #ifdef SONOS_TEST_HOOKS
+  if (guard_for_test()) {
+    const std::string why = guard_for_test()(host, port, method, path, headers, body);
+    if (!why.empty()) {
+      set_error(error, why);
+      return false;  // NOT_SENT: the speaker is not offline
+    }
+  }
   if (route_for_test() && !route_for_test()(to_host, to_port)) {
     outcome = HttpOutcome::NO_ANSWER;
     set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");

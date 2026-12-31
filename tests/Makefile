@@ -5,7 +5,7 @@
 #   make -C tests tsan        with data race checks
 #   make -C tests coverage    a table, and build/coverage/index.html
 #   make -C tests scale       measures two households of 32 players; not in check
-#   make -C tests fake        fake speakers in the real network, for esphome/dial-fake.yaml
+#   make -C tests fake        fake speakers in the real network, for esphome/dial-fake.yaml and panel-fake.yaml
 #   make -C tests floor       raises the coverage floor to what is measured
 #   make -C tests ui          the real Dial and Panel UI and the settings page in Docker
 #                             (tests/ui), not in check; ui-<name> runs one of UI_BUILDS
@@ -25,6 +25,7 @@
 #   ui/art                          the real dial_art (start from art.h)
 #   programs/decoders               the picture decoders (start from decode.h), with
 #                                   asan and no Docker: TEST(name) { ... }
+#   programs/speaker_guard          the rules of the test builds for real speakers
 #   programs/<new>                  another component that needs no ESPHome: a
 #                                   program.mk like the one of decoders
 # What a test can set, for each build in ui/ (its own components are in

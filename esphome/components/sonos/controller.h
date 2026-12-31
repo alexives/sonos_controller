@@ -79,6 +79,8 @@ class Controller : private HttpObserver {
     this->discover_for_test_ = std::move(fn);
     this->cfg_.listen_ssdp = false;
   }
+  // Group all fails with this text, and no room joins. Before start().
+  void refuse_group_all_for_test(const std::string &why) { this->refuse_group_all_ = why; }
 #endif
 
   // ---- Worker thread ----
@@ -143,6 +145,7 @@ class Controller : private HttpObserver {
 #ifdef SONOS_TEST_HOOKS
   friend struct ControllerTest;  // tests/test_controller.cpp
   std::function<std::vector<DiscoveredPlayer>()> discover_for_test_;
+  std::string refuse_group_all_;
 #endif
   struct Command {
     std::string label;

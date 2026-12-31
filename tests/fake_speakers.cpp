@@ -1,5 +1,5 @@
 // Households of fake speakers in the real network, for a device with a
-// test build (esphome/dial-fake.yaml). No test runs it by itself.
+// test build (esphome/dial-fake.yaml, panel-fake.yaml). No test runs it by itself.
 //
 //   fake_speakers <address of this computer> [players in each household] [ms before each reply]
 //                [households]

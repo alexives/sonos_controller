@@ -10,9 +10,9 @@
 #include <utility>
 #include <vector>
 
-// The hooks for fake speakers: in the tests on a computer, and on a chip only
-// with the sonos_fake component. No normal or release build has them.
-#if !defined(ESP_PLATFORM) || defined(SONOS_FAKE_NETWORK)
+// The hooks for tests: on a computer, and on a chip only with the sonos_fake or
+// the speaker_guard component. No normal or release build has them.
+#if !defined(ESP_PLATFORM) || defined(SONOS_FAKE_NETWORK) || defined(SONOS_SPEAKER_GUARD)
 #define SONOS_TEST_HOOKS
 #endif
 
@@ -81,6 +81,13 @@ bool http_own_fault(int err);
 // it before any thread makes a request; an empty function takes it away.
 using HttpRoute = std::function<bool(std::string &host, uint16_t &port)>;
 void set_http_route_for_test(HttpRoute route);
+
+// Sees every request before anything is sent, with the address that the caller
+// gave. Returns why the request must not go out, or an empty string. It can make
+// requests of its own. Set it as the route above.
+using HttpGuard = std::function<std::string(const std::string &host, uint16_t port, const std::string &method,
+                                            const std::string &path, const Headers &headers, const std::string &body)>;
+void set_http_guard_for_test(HttpGuard guard);
 #endif
 
 // Splits "http://192.168.1.10:1400/xml/x.xml" into host, port and path.

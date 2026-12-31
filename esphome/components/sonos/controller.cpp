@@ -273,6 +273,14 @@ void Controller::leave(const std::string &room) {
 }
 
 void Controller::group_all(const std::string &c) {
+#ifdef SONOS_TEST_HOOKS
+  if (!this->refuse_group_all_.empty()) {
+    this->log_(LogLevel::WARN, "GroupAll on %s failed: %s", c.c_str(), this->refuse_group_all_.c_str());
+    std::lock_guard<std::mutex> g(this->lock_);
+    this->note_(Change::COMMAND_FAILED, c, "GroupAll: " + this->refuse_group_all_);
+    return;
+  }
+#endif
   std::vector<std::string> rooms;
   this->read([&](const State &s) {
     for (const auto &r : s.rooms)

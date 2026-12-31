@@ -1,0 +1,25 @@
+# A TEST build for the Panel: sonos-panel.yaml against fake speakers on a
+# computer. It never finds or contacts a real speaker.
+#
+#   make -C tests fake PLAYERS=32          on the computer, in the same network
+#   esphome -s fake_host <address of the computer> run panel-fake.yaml
+#
+# It keeps the settings of the Panel. Save its flash first, and put the normal
+# build back after the test.
+substitutions:
+  fake_host: 192.0.2.1  # no computer has this address
+
+packages:
+  panel: !include sonos-panel.yaml
+
+esphome:
+  build_path: build/panel-fake
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [sonos_fake]
+
+sonos_fake:
+  host: ${fake_host}
