@@ -525,6 +525,30 @@ UI_TEST(pictures_of_more_favorites_than_images) {
   CHECK(!favorite_is("many71", RED) && web.count("many.example.com") == 72);
 }
 
+// The same with the order that the user sets: the list of the speakers stays.
+UI_TEST(pictures_in_the_order_of_the_user) {
+  chip::WebServer web;
+  web.on("many.example.com", png(RED));
+  auto favs = favorites("many", 75);
+  CHECK(home());
+  t->net.set_favorites(HOUSE, favs);
+  CHECK(tap("Favorites") && fills("many", 1, 70, RED) && ended());
+  settle();
+  CHECK(!favorite_is("many75", RED) && web.count("many.example.com") == 70);
+  std::rotate(favs.begin(), favs.end() - 1, favs.end());
+  t->on_main([&] {
+    panel_settings::global_panel_settings->change([&](auto &v) {
+      for (const auto &f : favs)
+        v.favorite_order.push_back(f.uri);
+    });
+  });
+  CHECK(t->until([] { return favorite_is("many75", RED); }) && ended());
+  settle();
+  // The others after the first 70 have the note.
+  CHECK(!favorite_is("many70", RED) && fills("many", 1, 69, RED) && t->shown("\U000F0387") == 5);
+  CHECK(web.count("many.example.com") == 71 && web.count("/75.png") == 1);
+}
+
 UI_TEST(pictures_load_in_the_order_of_the_page) {
   chip::WebServer web;
   Gate gate;
