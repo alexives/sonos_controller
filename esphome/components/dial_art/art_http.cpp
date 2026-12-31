@@ -59,7 +59,7 @@ bool parse_address(const std::string &url, Address &out) {
     host.erase(colon);
   }
   if (host.empty() ||
-      !std::all_of(host.begin(), host.end(), [](unsigned char c) { return isalnum(c) || strchr(".-_", c) != nullptr; }))
+      !std::all_of(host.begin(), host.end(), [](unsigned char c) { return isalnum(c) || strchr(".-", c) != nullptr; }))
     return false;
   out.host = std::move(host);
   out.path = url.substr(end, url.find('#', end) - end);

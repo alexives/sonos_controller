@@ -84,6 +84,28 @@ UI_TEST(art_slow_server_has_a_limit) {
   }
 }
 
+// The limit is for all of it: a redirect does not start it again.
+UI_TEST(art_slow_redirect_has_the_same_limit) {
+  const std::string first = "http://10.0.0.1/first", second = "http://10.0.0.1/second";
+  chip::WebServer web;
+  web.on("/first", {.part = 1, .part_delay_ms = 20,
+                    .raw = "HTTP/1.1 302 Found\r\nLocation: " + second + "\r\nContent-Length: 0\r\nX-Long: " +
+                           std::string(300, 'x') + "\r\n\r\n"});
+  web.on("/second", slow_ones()[1]);
+  Device d;
+  Hold hold(d);
+  d.favorites({first});
+  CHECK(d.until([&] { return hold.on && web.count("/first") == 1; }));
+  const uint32_t from = esphome::millis();
+  CHECK(d.soon([&] { return esphome::millis() - from > 40000; }));
+  CHECK(web.count("/second") == 0);
+  CHECK(d.until([&] { return hold.on && web.count("/second") == 1; }));
+  CHECK(d.soon([&] { return !hold.on && !Peek::running(d.art); }));
+  const uint32_t ms = esphome::millis() - from;
+  CHECK(ms > 55000 && ms < 65000);
+  CHECK(!d.has(first) && chip::http_clients == 0 && chip::connections == 0);
+}
+
 UI_TEST(art_press_ends_a_slow_download) {
   for (const std::string &url : {PLAIN, SECURE}) {
     std::vector<chip::WebReply> replies = slow_ones();
@@ -316,7 +338,7 @@ UI_TEST(art_address) {
       {"http://10.0.0.1:1400/getaa?s=1&u=x%20y", "http://10.0.0.1:1400/getaa?s=1&u=x%20y"},
       {"HTTPS://Pictures.example", "https://Pictures.example/"},
       {"https://pictures.example:443/a", "https://pictures.example/a"},
-      {"http://a-b_c.example:65535?x=1", "http://a-b_c.example:65535/?x=1"},
+      {"http://a-b.example:65535?x=1", "http://a-b.example:65535/?x=1"},
       {"http://user:secret@host/a@b:c", "http://host/a@b:c"},
       {"http://host/a?b#part?c", "http://host/a?b"},
       {"http://host#part/x", "http://host/"},
@@ -329,7 +351,9 @@ UI_TEST(art_address) {
        {"", "http:/", "http://", "https://", "http:///a", "http://:80/", "http://host:/", "http://host:0/",
         "http://host:65536/", "http://host:123456/", "http://host:8x/", "http://host:80:80/", "http://ho st/",
         "http://host/a b", "http://host/a\n", "http://host/\xC3\xA9", "http://ho%73t/", "http://[::1]/", "ftp://host/a",
-        "x-sonos-art:7", "/getaa", "//host/a"}) {
+        "x-sonos-art:7", "/getaa", "//host/a",
+        // ESP-IDF takes no host name with this either.
+        "http://a_b.example/"}) {
     Address a;
     CHECK(!parse_address(bad, a));
   }
