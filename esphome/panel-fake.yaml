@@ -23,3 +23,32 @@ external_components:
 
 sonos_fake:
   host: ${fake_host}
+
+# What a large home needs: the RAM, and the longest pause of the main loop
+# (the screen and the touch) in the last 10 s.
+globals:
+  - id: longest_pause
+    type: uint32_t
+    initial_value: "0"
+
+interval:
+  - interval: 1ms
+    then:
+      - lambda: |-
+          static uint32_t last = millis();
+          const uint32_t now = millis();
+          id(longest_pause) = std::max(id(longest_pause), now - last);
+          last = now;
+  - interval: 10s
+    then:
+      - lambda: |-
+          for (uint32_t kind : {MALLOC_CAP_INTERNAL, MALLOC_CAP_SPIRAM}) {
+            const uint32_t caps = kind | MALLOC_CAP_8BIT;
+            ESP_LOGI("mem", "%s: %u KB free, low point %u KB, largest block %u KB",
+                     kind == MALLOC_CAP_INTERNAL ? "RAM" : "PSRAM",
+                     (unsigned) (heap_caps_get_free_size(caps) / 1024),
+                     (unsigned) (heap_caps_get_minimum_free_size(caps) / 1024),
+                     (unsigned) (heap_caps_get_largest_free_block(caps) / 1024));
+          }
+          ESP_LOGI("mem", "Longest pause of the screen: %u ms", (unsigned) id(longest_pause));
+          id(longest_pause) = 0;
