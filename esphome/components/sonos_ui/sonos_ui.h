@@ -131,6 +131,7 @@ class SonosUi : public Component {
   PStringList photo_urls_;
   size_t photo_index_{0};
   uint32_t album_hash_{0};      // hash of the album link in use, 0 = none
+  uint32_t album_fetch_hash_{0};  // the same for the list that is on its way
   bool album_busy_{false}, album_asked_{false};
   uint32_t last_album_{0}, last_photo_{0};
   uint32_t album_retry_ms_{60000};  // wait after a failed listing: 1 min, doubling to 2 h

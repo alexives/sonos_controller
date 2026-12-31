@@ -1661,7 +1661,11 @@ void SonosUi::check_album_(uint32_t now) {
   std::string error;
   if (this->album_.take(urls, error)) {
     this->album_busy_ = false;
-    if (!error.empty() || urls.empty()) {
+    if (this->album_fetch_hash_ != h) {
+      // The list of a link that changed in the meantime: not for the new one,
+      // which is due already.
+      urls.clear();
+    } else if (!error.empty() || urls.empty()) {
       ESP_LOGW(TAG, "Photo album: %s; again in %u min", error.empty() ? "no photos" : error.c_str(),
                (unsigned) (this->album_retry_ms_ / 60000));
       // Again soon, not in 2 hours (a TLS handshake can fail for want of
@@ -1693,6 +1697,7 @@ void SonosUi::check_album_(uint32_t now) {
              (unsigned) ((int32_t) (now - this->net_since_) / 1000),
              (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
              (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    this->album_fetch_hash_ = h;
     if (this->album_.start(link))
       this->album_busy_ = true;
   }

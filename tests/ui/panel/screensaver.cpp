@@ -514,6 +514,26 @@ UI_TEST(photos_list_again_after_a_failure) {
   serve(web, 1);
   pass(121 * MINUTE);
   CHECK(t->until(photos_on));
+
+  // After a good list, and for a new link, the first wait is 1 minute again.
+  const auto next_after_a_minute = [&](int asked) {
+    CHECK(t->until([&] { return log.count("Photo album: Album not reachable") == asked - 1; }));
+    pass(55 * SECOND);
+    CHECK(web.count(icloud::RESOLVE) == asked);
+    pass(6 * SECOND);
+    CHECK(t->until([&] { return web.count(icloud::RESOLVE) == asked + 1; }));
+    CHECK(t->until([&] { return log.count("Photo album: Album not reachable") == asked; }));
+  };
+  asked++;  // the good one, which is not in the log as a failure
+  web.on(icloud::RESOLVE, {.status = 500});
+  pass(121 * MINUTE);
+  asked++;
+  next_after_a_minute(asked);
+  asked++;
+  set([](auto &v) { v.album_link = "https://photos.icloud.com/shared/album/OtherAlbum"; });
+  asked++;
+  CHECK(t->until([&] { return web.count(icloud::RESOLVE) == asked; }));
+  next_after_a_minute(asked);
 }
 
 // With no memory for the task.
@@ -676,7 +696,7 @@ UI_TEST(photos_of_another_link_in_a_request) {
 }
 
 // The same, but the new link has no album.
-UI_TEST_QUARANTINED(photos_of_a_link_that_is_gone, "a list that comes back late is used for the new link") {
+UI_TEST(photos_of_a_link_that_is_gone) {
   chip::WebServer web;
   serve(web, 1);
   std::atomic<bool> go{false};
@@ -701,7 +721,10 @@ UI_TEST_QUARANTINED(photos_of_a_link_that_is_gone, "a list that comes back late 
 
 // ---- The log ----
 
-// The link and the addresses open the photos of a family.
+// The link and the addresses open the photos of a family. This is about our
+// own lines. When the server refuses a photo, http_request of ESPHome logs the
+// start of its address as an error (up to 255 characters on the chip): no
+// photo here gets an HTTP error.
 UI_TEST(photos_stay_out_of_the_log) {
   chip::WebServer web;
   auto &log = *new Log;
