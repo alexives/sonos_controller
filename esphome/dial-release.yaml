@@ -4,9 +4,10 @@
 #
 #   esphome -s version 1.2.0 compile dial-release.yaml
 #
-# CI compiles it. It is not published yet: no install page, and no updates
-# from a manifest (HTTPS needs RAM, and the Dial has little). New firmware
-# goes in over USB, or through the upload on the settings page.
+# The release workflow compiles it and publishes it with the panel's build, on
+# the same install page. The Dial does not look for updates (HTTPS needs RAM,
+# and it has little): new firmware goes in from the install page over USB, or
+# through the upload on the settings page.
 substitutions:
   version: "0.0.0-local"
 

@@ -7,11 +7,13 @@ You put it on your WiFi, it finds your speakers, and that's pretty much it.
 It runs on two things right now:
 
 - The Guition JC4880P443C, a 4.3" touchscreen. This one does the whole house: volume, groups, favorites, alarms, and it'll show photos from an iCloud album when nobody's using it.
-- The M5Stack Dial, which is a little round screen with a knob. It just does one room. It's not really ready yet, so you'd have to build it yourself.
+- The M5Stack Dial, which is a little round screen with a knob. It just does one room.
 
 ## Installing it
 
-For the touchscreen, plug it into your computer and go to the [install page](https://alexives.github.io/sonos_controller/). You'll need Chrome or Edge, since Firefox and Safari can't talk to USB. It updates itself after that.
+Plug it into your computer and go to the [install page](https://alexives.github.io/sonos_controller/). It's the same page for both, and it figures out which one you plugged in. You'll need Chrome, Edge or a recent Firefox, since Safari can't talk to USB.
+
+The touchscreen updates itself after that. The Dial doesn't yet, so you upload new versions on its settings page.
 
 ## Building it
 
@@ -45,7 +47,7 @@ The repo is public, so please don't commit WiFi passwords, album links, or raw r
 
 If you see `.prompts`, `.worktrees`, or folders like `docs/plans` in the `.gitignore`, those are my local notes, Claude prompts, and extra checkouts for working on a few things at once.
 
-To release the touchscreen firmware, push a tag like `v0.2.0`. People's screens update themselves, so try it on a real one first.
+To release the firmware for both, push a tag like `v0.2.0`. People's touchscreens update themselves, so try it on a real one first.
 
 ## License
 
