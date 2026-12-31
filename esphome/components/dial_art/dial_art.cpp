@@ -39,6 +39,8 @@ static const uint32_t HOME_RETRY_MS[] = {30 * 1000, 2 * 60 * 1000, 10 * 60 * 100
 // The longest time for a picture, from the first connection on. Measured on a
 // Dial: a PNG of 4096 x 4096 pixels takes 42 s to decode.
 static const uint32_t LOAD_MS = 60 * 1000;
+// The block for the home art was not there.
+static const uint32_t BLOCK_RETRY_MS = 60 * 1000;
 
 struct SlotHeader {
   uint32_t magic;
@@ -64,11 +66,9 @@ void DialArt::fill_dsc_(lv_image_dsc_t &dsc, const uint8_t *data) {
 }
 
 void DialArt::setup() {
-  // Taken once at boot, so that it is never missing later.
-  this->home_px_ = static_cast<uint16_t *>(heap_caps_malloc(PIXEL_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-  if (this->home_px_ == nullptr)
-    ESP_LOGE(TAG, "No memory for the home art");
-  fill_dsc_(this->home_dsc_, reinterpret_cast<const uint8_t *>(this->home_px_));
+  // Taken at boot, so that it is there later. Only set_home_off() gives it back.
+  this->home_px_at_ = millis();
+  this->tend_home_px_();
 
   this->part_ = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, PARTITION);
   if (this->part_ == nullptr || this->part_->size < SCRATCH_SIZE + SLOT_SIZE) {
@@ -142,6 +142,46 @@ void DialArt::set_home(const std::string &url) {
     this->cancel_ = true;  // an older home art, or a favorite: this one goes first
 }
 
+void DialArt::set_home_off(bool off) {
+  if (off == this->home_off_)
+    return;
+  this->home_off_ = off;
+  this->home_px_at_ = millis();
+  if (off) {
+    this->home_ready_ = this->home_wanted_ = false;
+    if (this->running_ && this->job_.slot < 0)
+      this->cancel_ = true;
+  } else {
+    // The block is still there if a download kept it.
+    this->home_wanted_ = !this->home_url_.empty() && this->home_px_ != nullptr;
+    this->home_at_ = millis();
+    this->home_failed_ = 0;
+  }
+  if (!this->running_)
+    this->tend_home_px_();
+}
+
+// Not while a download runs: its task writes to the block.
+void DialArt::tend_home_px_() {
+  if (this->home_off_) {
+    heap_caps_free(this->home_px_);
+    this->home_px_ = nullptr;
+    return;
+  }
+  if (this->home_px_ != nullptr || static_cast<int32_t>(millis() - this->home_px_at_) < 0)
+    return;
+  this->home_px_ = static_cast<uint16_t *>(heap_caps_malloc(PIXEL_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  if (this->home_px_ == nullptr) {
+    ESP_LOGW(TAG, "No memory for the home art");
+    this->home_px_at_ = millis() + BLOCK_RETRY_MS;
+    return;
+  }
+  fill_dsc_(this->home_dsc_, reinterpret_cast<const uint8_t *>(this->home_px_));
+  this->home_wanted_ = !this->home_url_.empty();
+  this->home_at_ = millis();
+  this->home_failed_ = 0;
+}
+
 void DialArt::set_in_use(bool on) {
   this->in_use_ = on;
   if (on && this->running_ && this->job_.slot >= 0)
@@ -166,10 +206,13 @@ void DialArt::loop() {
       this->finish_();
     return;
   }
-  if (this->paused_ || !network::is_connected())
+  if (this->paused_)
+    return;
+  this->tend_home_px_();
+  if (!network::is_connected())
     return;
   const uint32_t now = millis();
-  if (this->home_wanted_ && static_cast<int32_t>(now - this->home_at_) >= 0) {
+  if (this->home_wanted_ && this->home_px_ != nullptr && static_cast<int32_t>(now - this->home_at_) >= 0) {
     this->home_wanted_ = false;
     this->start_({this->home_url_, 0, -1});
     return;
@@ -251,7 +294,8 @@ void DialArt::finish_() {
     }
   }
   if (home) {
-    this->home_ready_ = this->ok_ && this->job_.url == this->home_url_;
+    this->home_ready_ = this->ok_ && !this->home_off_ && this->job_.url == this->home_url_;
+    this->home_wanted_ &= !this->home_ready_;
   } else if (this->ok_) {
     this->slots_[this->job_.slot].hash = this->job_.hash;
   }

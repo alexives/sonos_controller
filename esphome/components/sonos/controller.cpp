@@ -1190,6 +1190,9 @@ void Controller::rebuild_layout_() {
       gs.coordinator = gr.coordinator;
       gs.id = gr.id;
       gs.household_id = hk.first;
+      // The ring of the Dial must not start from the volume of other rooms.
+      if (this->following_ && !std::is_permutation(gs.members.begin(), gs.members.end(), gr.members.begin(), gr.members.end()))
+        gs.group_volume = -1;
       gs.members = gr.members;
       gs.more = gr.more;
       order_members(gs, rooms);

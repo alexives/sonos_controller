@@ -316,12 +316,13 @@ UI_TEST(art_no_memory) {
   d.favorites({PLAIN});
   CHECK(d.done(web, PLAIN));
   CHECK(!d.has(PLAIN));
-  // None at the start: no home art, ever.
+  // None at the start: the home art comes when there is some, a minute later.
   Device without;
   chip::no_memory = false;
   without.home(PLAIN);
-  without.later(120000);
+  without.later(30000);
   CHECK(without.art.home() == nullptr && web.count(PLAIN) == 1);
+  CHECK(without.soon([&] { return without.art.home() != nullptr; }));
 }
 
 // Favorites wait for free RAM; the home art does not.

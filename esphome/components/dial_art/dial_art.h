@@ -33,6 +33,12 @@ class DialArt : public Component {
   // loaded, and at once after a new URL.
   void set_home(const std::string &url);
   const lv_image_dsc_t *home() const { return this->home_ready_ ? &this->home_dsc_ : nullptr; }
+  // For lack of RAM: gives the block of the home art (18 KB) back, or takes it
+  // again. The screen must not show home() any more when this turns on. If the
+  // block cannot be had again, home() stays nullptr and the next try comes later.
+  void set_home_off(bool off);
+  // A download runs: it takes much RAM for a moment.
+  bool loading() const { return this->running_; }
 
   // The art URLs of the favorites. What is not in flash downloads in the
   // background, in this order.
@@ -75,6 +81,7 @@ class DialArt : public Component {
   int slot_of_(uint32_t hash) const;
   int free_slot_() const;
   void start_(Job job);
+  void tend_home_px_();
   void finish_();
 
   // On the download task.
@@ -102,6 +109,8 @@ class DialArt : public Component {
   bool home_ready_{false}, home_wanted_{false};
   uint32_t home_at_{0};  // millis() of its next try
   uint8_t home_failed_{0};
+  bool home_off_{false};
+  uint32_t home_px_at_{0};  // millis() of the next try to get the block
 
   std::vector<std::string> favorites_;
   std::map<uint32_t, uint32_t> retry_at_;  // hash -> millis() of the next try

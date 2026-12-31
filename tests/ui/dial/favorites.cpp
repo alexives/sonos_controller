@@ -210,6 +210,42 @@ UI_TEST(favorites_change_while_open) {
   CHECK(see("Scan for settings"));
 }
 
+// Another app changes the list: a press plays what was on the screen before.
+UI_TEST(favorites_change_then_press) {
+  CHECK(home());
+  CHECK(three());
+  swipe_up();
+  CHECK(at("Morning", "1 of 4"));
+  t->turn(1);
+  CHECK(at("Evening", "2 of 4"));
+  t->net.set_favorites(HOUSE, {radio("4", "Noon"), radio("3", "Night"), radio("1", "Morning"), radio("2", "Evening")});
+  CHECK(at("Evening", "4 of 5"));
+  t->press();
+  CHECK(see("Starting Evening"));
+  CHECK(t->until([] { return t->net.get(K).uri == "x-sonosapi-stream:s2?sid=254"; }));
+}
+
+// Settings stays too, and one that is gone gives its place to the next one.
+UI_TEST(favorites_change_at_settings) {
+  CHECK(home());
+  CHECK(three());
+  swipe_up();
+  CHECK(at("Morning", "1 of 4"));
+  t->turn(-1);
+  CHECK(at("Settings", "4 of 4"));
+  CHECK(favorites({radio("1", "Morning"), radio("2", "Evening"), radio("3", "Night"), radio("4", "Noon")}));
+  CHECK(at("Settings", "5 of 5"));
+  t->turn(2);
+  CHECK(at("Evening", "2 of 5"));
+  CHECK(favorites({radio("1", "Morning"), radio("3", "Night"), radio("4", "Noon")}));
+  CHECK(at("Night", "2 of 4"));
+  CHECK(favorites({radio("3", "Night"), radio("1", "Morning"), radio("2", "Evening"), radio("4", "Noon")}));
+  CHECK(at("Night", "1 of 5"));
+  t->turn(-1);
+  t->press();
+  CHECK(see("Scan for settings"));
+}
+
 UI_TEST(favorites_hidden_one) {
   CHECK(home());
   CHECK(three());
@@ -232,6 +268,9 @@ UI_TEST(favorites_order) {
   swipe_up();
   CHECK(at("Morning", "1 of 4"));
   change([](auto &v) { v.favorite_order = {uri(3), uri(1), uri(2)}; });
+  // The one under the finger stays.
+  CHECK(at("Morning", "2 of 4"));
+  t->turn(-1);
   CHECK(at("Night", "1 of 4"));
   CHECK(art(0) == night && art(1) == morning);
   CHECK(t->until([] { return images().size() == 2; }));
@@ -258,7 +297,8 @@ UI_TEST(favorites_order_new_and_hidden) {
   t->turn(1);
   CHECK(at("Noon", "3 of 4"));
   change([](auto &v) { v.hidden_favorites.clear(); });
-  t->turn(-1);
+  CHECK(at("Noon", "4 of 5"));
+  t->turn(-2);
   CHECK(at("Evening", "2 of 5"));
 }
 

@@ -202,6 +202,32 @@ void test_follow_group_changes() {
   CHECK(!r.failure(K).empty() && r.count(K, "Pause") == 0);
 }
 
+// The group volume of before is not the one of the new group: none until it is read.
+void test_follow_group_volume() {
+  Rig r;
+  r.ctl.follow_room(K);
+  r.boot();
+  CHECK(r.ctl.view(K).group.group_volume == 30);
+  r.net.with(K, [](fake::Speaker &s) {
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetGroupVolume";
+    s.mute_events = true;
+  });
+  r.net.leave(B);
+  ControllerTest::discover_soon(r.ctl);
+  CHECK(r.until([](const State &s) { return s.rooms.size() == 1; }));
+  CHECK(r.ctl.view(K).group.group_volume == -1 && r.ctl.view(K).group.title == "First");
+  r.net.with(K, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  ControllerTest::discover_soon(r.ctl);
+  CHECK(r.until([](const State &s) { return s.group(K) != nullptr && s.group(K)->group_volume == 20; }));
+  // A new name is the same group.
+  r.net.with(K, [](fake::Speaker &s) { s.fault = fake::Fault::UPNP; });
+  r.net.rename(K, "Cookhouse");
+  ControllerTest::discover_soon(r.ctl);
+  CHECK(r.until([](const State &s) { return s.room(K) != nullptr && s.room(K)->label == "Cookhouse"; }));
+  CHECK(r.ctl.view(K).group.group_volume == 20);
+}
+
 // Another room is chosen, also one of the other system.
 void test_follow_room_changes() {
   Rig r;

@@ -4336,6 +4336,7 @@ const Test TESTS[] = {
     {"follow_choices", test_follow_choices},
     {"follow_page_searches", test_follow_page_searches},
     {"follow_group_changes", test_follow_group_changes},
+    {"follow_group_volume", test_follow_group_volume},
     {"follow_room_changes", test_follow_room_changes},
     {"follow_room_returns", test_follow_room_returns},
     {"follow_coordinator_offline", test_follow_coordinator_offline},

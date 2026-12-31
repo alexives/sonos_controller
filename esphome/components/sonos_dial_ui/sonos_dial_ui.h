@@ -82,6 +82,9 @@ class SonosDialUi : public Component {
     int members{0};       // visible rooms in the group
     int room_volume{-1};  // -1 = not known, or it cannot change
     int group_volume{-1};
+    bool room_fixed{false}, group_fixed{false};  // it cannot change
+    bool reading{false};    // a new group: what it plays is not known yet
+    bool not_found{false};  // the room is in no Sonos system that is here
     bool alarm{false};
     std::string alarm_time, alarm_room;
   };
@@ -109,9 +112,12 @@ class SonosDialUi : public Component {
   void stop_alarm_();
   void note_(const std::string &text);
   void check_memory_();
+  void select_(int index);
+  void keep_selected_();
   void set_dim_(bool dim);
   int update_percent_() const { return this->updating_ == nullptr ? -1 : this->updating_(); }
   bool group_target_() const;
+  std::string target_() const;
   int volume_() const;
   bool may_send_(const char *what);
   int favorite_count_() const { return this->favs_.size() + 1; }  // and Settings
@@ -133,26 +139,29 @@ class SonosDialUi : public Component {
   ::sonos_core::FavoriteList fav_list_;
   std::vector<const ::sonos_core::Favorite *> favs_;
   uint32_t favs_hash_{0};
+  int favs_more_{0};  // these did not fit in the RAM
 
   bool stale_{true};   // read the state again
   bool redraw_{true};  // draw again, from view_
   Screen place_{Screen::HOME};
   Screen shown_{Screen::MESSAGE};
   int index_{0};               // in favorites
+  std::string selected_;       // the one at index_: household and id, "" = Settings
   bool other_target_{false};   // the label tap: not the target of the setting
   uint32_t last_input_{0};
   uint32_t last_read_{0};
   uint32_t last_tick_{0};
   uint32_t offline_since_{0};  // no WiFi since, 0 = WiFi
   bool was_online_{false};     // since the boot
-  int64_t short_since_{0};     // too little RAM for the room list since (core clock), 0 = enough
-  bool low_memory_{false};     // and for so long that the screen says it
+  uint32_t reading_since_{0};  // the old song shows for the new group since, 0 = it does not
+  bool art_off_{false}, favorite_art_off_{false};  // for lack of RAM
   bool in_use_{false};
   bool art_waits_{false};  // as set_in_use() has it
   bool dimmed_{false};
   int ring_at_{0};
   // The volume that the ring asked for, until the speaker reports it.
   int asked_volume_{-1};
+  std::string asked_for_;  // the target_() of then
   uint32_t turned_at_{0};
   bool number_{false};  // the number over the art
   std::string note_text_;
@@ -181,6 +190,7 @@ class SonosDialUi : public Component {
   Mutex debug_lock_;
   std::vector<std::string> debug_queue_;
   std::string debug_room_;  // a room uuid in place of the setting
+  std::string debug_label_;  // and its name, until the list of the rooms is read
   std::string demo_;       // a state that the speakers do not have now
   uint32_t dry_until_{0};  // until then, commands are only logged
   SemaphoreHandle_t shot_done_{nullptr};

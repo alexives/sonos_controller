@@ -3,6 +3,7 @@
 //   dial_art::global_dial_art->set_picture(url, pixels);
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -27,7 +28,8 @@ class DialArt : public Component {
   // What the UI asked for last.
   std::string home_url;
   std::vector<std::string> favorite_urls;
-  bool in_use{false};
+  bool in_use{false}, home_off{false};
+  std::atomic<bool> loads{false};  // as if a download runs
   std::function<bool(bool)> hold;
 
   // The picture of a url. A favorite can have one at once; the home art gets
@@ -49,7 +51,9 @@ class DialArt : public Component {
 
   // ---- For the UI ----
   void set_home(const std::string &url) { this->home_url = url; }
-  const lv_image_dsc_t *home() const { return this->favorite(this->home_url); }
+  const lv_image_dsc_t *home() const { return this->home_off ? nullptr : this->favorite(this->home_url); }
+  void set_home_off(bool off) { this->home_off = off; }
+  bool loading() const { return this->loads; }
   void set_favorites(std::vector<std::string> urls) { this->favorite_urls = std::move(urls); }
   const lv_image_dsc_t *favorite(const std::string &url) const {
     auto it = this->pictures_.find(url);

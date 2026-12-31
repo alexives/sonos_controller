@@ -39,8 +39,19 @@ class PanelSettings : public Component {
  public:
   PanelSettings() { global_panel_settings = this; }
 
+  // As the real one does on the Dial: the controller follows the default room.
+  // It starts before the Sonos component, but after ui_test.
+  std::function<void(const std::string &)> follow;
+  void setup() override {
+    if (this->follow)
+      this->follow(this->values_.default_room);
+  }
+  float get_setup_priority() const override { return setup_priority::HARDWARE; }
+
   void change(const std::function<void(Values &)> &fn) {
     fn(this->values_);
+    if (this->follow)
+      this->follow(this->values_.default_room);
     for (auto &cb : this->callbacks_)
       cb();
   }
