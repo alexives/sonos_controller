@@ -70,6 +70,8 @@ static constexpr char PAGE_HEAD[] = R"HTML(<!doctype html><html lang="en"><head>
 // - While a row moves, or its order is not saved yet (held()), no new data
 //   comes on the page. `turn` counts the changes: a load that began before one
 //   has old data.
+// - Near an edge of the screen the page scrolls (step()). A drag that starts
+//   there must first go towards the edge or leave it: a tap moves nothing.
 // - A drag saves when it ends, the keys when they rest. Two saves never run at
 //   the same time, or the older one could arrive last.
 // - The device keeps 256 places (FavoriteOrder::MAX).
@@ -145,21 +147,22 @@ function place(at,from,dy){const [t,h]=at[from];return at.reduce((n,[a,b],i)=>n+
 function names(){const rows=favRows();rows.forEach((r,i)=>r.querySelector('.h').setAttribute('aria-label','Move '+r.querySelector('.n').textContent+', '+(i+1)+' of '+rows.length+'. Up and down keys move it.'))}
 function put(row,to){$('favs').insertBefore(row,favRows().filter(r=>r!=row)[to]||null);names();
  order=favRows().slice(0,256).map(r=>r.dataset.k).join('');far=to>255;turn++}
-async function save(){clearTimeout(keyT);if(sending)return;sending=true;let ok=true;
+async function save(){clearTimeout(keyT);if(sending||!order)return;sending=true;let ok=true;
  while(ok&&order){const o=order;order='';try{ok=(await post('/api/fav_order',o)).ok}catch(e){ok=false}}
  order='';sending=false;turn++;last='';if(!ok&&!drag&&shown)render(shown);
  toast(!ok?'Not saved':far?'Only the first 256 keep their place':'Saved');load()}
 function follow(){const d=drag,[t,h]=d.at[d.from],[e,g]=d.at[d.at.length-1],dy=Math.max(d.at[0][0]-t,Math.min(e+g-t-h,d.y+scrollY-d.y0));
  d.to=place(d.at,d.from,dy);
  d.rows.forEach((r,i)=>r.style.transform='translateY('+(i==d.from?dy:i>d.from&&i<=d.to?-h:i<d.from&&i>=d.to?h:0)+'px)')}
-function step(now){if(!drag)return;const y=drag.y,end=innerHeight-70,k=Math.min(now-(drag.t||now),50)/80;drag.t=now;
- if(y<70&&drag.to>0)scrollBy(0,(y-70)*k);if(y>end&&drag.to<drag.rows.length-1)scrollBy(0,(y-end)*k);
+function step(now){const d=drag;if(!d)return;const y=d.y,by=y+d.s-d.y0,end=innerHeight-70,over=y<70?y-70:y>end?y-end:0,k=Math.min(now-(d.t||now),50)/80;d.t=now;
+ if(!over||over*by>0&&Math.abs(by)>5)d.go=true;
+ if(d.go&&(over<0?d.to>0:d.to<d.rows.length-1))scrollBy(0,over*k);
  follow();requestAnimationFrame(step)}
 function drop(keep){const d=drag;if(!d)return;if(keep)follow();drag=null;d.row.classList.remove('drag');d.rows.forEach(r=>r.style.transform='');
  if(keep&&d.to!=d.from){put(d.row,d.to);save()}else if(order)save();else load()}
 function handle(h){const row=h.parentNode;
  h.onpointerdown=e=>{if(drag||e.button||!e.isPrimary)return;const rows=favRows(),from=rows.indexOf(row);h.setPointerCapture(e.pointerId);clearTimeout(keyT);
-  drag={id:e.pointerId,row,rows,from,to:from,at:rows.map(r=>[r.offsetTop,r.offsetHeight]),y:e.clientY,y0:e.clientY+scrollY};row.classList.add('drag');requestAnimationFrame(step)};
+  drag={id:e.pointerId,row,rows,from,to:from,at:rows.map(r=>[r.offsetTop,r.offsetHeight]),y:e.clientY,y0:e.clientY+scrollY,s:scrollY};row.classList.add('drag');requestAnimationFrame(step)};
  h.onpointermove=e=>{if(drag&&e.pointerId==drag.id)drag.y=e.clientY};
  h.onpointerup=e=>{if(drag&&e.pointerId==drag.id){drag.y=e.clientY;drop(true)}};
  h.onpointercancel=h.onlostpointercapture=e=>{if(drag&&e.pointerId==drag.id)drop(false)};

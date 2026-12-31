@@ -64,6 +64,7 @@ class Page {
     this.elements = {};
     this.requests = [];
     this.timers = new Map();
+    this.timer = 0;
     this.frames = [];
     this.scrolled = 0;
     this.keys = Array.from({length: count}, (_, i) => key(i));
@@ -85,7 +86,7 @@ class Page {
       scrollBy: (x, y) => { this.scrolled += y; },
       requestAnimationFrame: fn => { this.frames.push(fn); },
       setInterval: () => 0,
-      setTimeout: (fn, ms) => { const id = this.timers.size + 1; this.timers.set(id, {fn, ms}); return id; },
+      setTimeout: (fn, ms) => { const id = ++this.timer; this.timers.set(id, {fn, ms}); return id; },
       clearTimeout: id => { this.timers.delete(id); },
       fetch: (url, options = {}) => new Promise((resolve, reject) => {
         const answer = (status, body = '') =>
@@ -387,6 +388,57 @@ const tests = {
     assert.equal(page.scrolled, stop);
     page.pointer(h, 'up', SCREEN - 20);
     assert.equal(page.order.at(-1), page.keys[0]);
+  },
+
+  async a_tap_at_the_edge_moves_nothing() {
+    const page = await Page.open(20);
+    const frames = () => { for (let i = 0; i < 10; i++) page.frame(); };
+    // Row 5 is 25 px from the bottom, and row 6 is then 40 px from the top.
+    for (const [row, scrolled] of [[5, 0], [6, 585]]) {
+      page.scrolled = scrolled;
+      const y = TOP + row * HEIGHT + 25 - scrolled, h = page.handle(row), out = scrolled ? -1 : 1;
+      page.pointer(h, 'down', y);
+      frames();
+      page.pointer(h, 'move', y + 3 * out);  // no finger is still
+      frames();
+      page.pointer(h, 'move', y - 10 * out);  // away from the edge
+      frames();
+      assert.equal(page.scrolled, scrolled);
+      page.pointer(h, 'up', y);
+      assert.deepEqual(page.order, page.keys);
+      assert.equal(page.asked('/api/fav_order'), 0);
+      // Towards the edge it scrolls.
+      page.pointer(h, 'down', y);
+      page.frame();
+      page.pointer(h, 'move', y + 8 * out);
+      frames();
+      assert.ok((page.scrolled - scrolled) * out > 10);
+      page.pointer(h, 'cancel', y);
+      // And when it comes back from the middle, short of where it began.
+      page.scrolled = scrolled;
+      page.pointer(h, 'down', y);
+      page.frame();
+      page.pointer(h, 'move', SCREEN / 2);
+      page.frame();
+      page.pointer(h, 'move', y - 2 * out);
+      frames();
+      assert.ok((page.scrolled - scrolled) * out > 10);
+      page.pointer(h, 'cancel', y);
+    }
+  },
+
+  async a_key_in_a_save_that_fails() {
+    const page = await Page.open();
+    page.drag(0, 60).end();
+    page.press(3, 'ArrowDown');
+    page.next('/api/fav_order').answer(500);
+    await settle();
+    assert.deepEqual(page.order, page.keys);
+    // The key's own save has nothing to send, and must not say "Saved".
+    page.runTimers(700);
+    await settle();
+    assert.equal(page.toast, 'Not saved');
+    assert.equal(page.asked('/api/fav_order'), 0);
   },
 
   async the_order_from_sonos() {
