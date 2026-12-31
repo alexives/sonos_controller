@@ -30,9 +30,11 @@ inline std::atomic<uint32_t> ip{0};
 constexpr uint32_t EXAMPLE_IP = 192u << 24 | 0 << 16 | 2 << 8 | 10;  // 192.0.2.10 (RFC 5737)
 
 inline std::atomic<size_t> free_heap{1 << 20}, largest_block{1 << 20};
+inline std::atomic<size_t> free_psram{32 << 20};
 inline std::atomic<bool> no_memory{false};  // heap_caps_malloc() gives nullptr
 inline std::atomic<size_t> largest_malloc{SIZE_MAX};  // it gives nullptr for more than this
 inline std::atomic<bool> no_task{false};    // xTaskCreate() fails
+inline std::atomic<int> tasks{0};           // how many run
 inline std::atomic<uint32_t> slept_ms{0};   // by vTaskDelay(), all tasks together
 inline std::atomic<int> restarts{0}, nvs_erased{0};  // the program goes on after both
 
@@ -42,6 +44,11 @@ inline std::atomic<int> http_clients{0}, heap_blocks{0};
 // The same for esp_transport and esp_tls.
 inline std::atomic<int> connections{0};
 
+// vTaskDelay() does not return while this is set.
+inline std::atomic<bool> hold_delay{false};
+
+// How long esp_http_client_open() takes, as with a server that is not there.
+inline std::atomic<int> http_connect_ms{0};
 // How long esp_http_client waits for the server. 0: as the caller asked.
 inline std::atomic<int> http_timeout_ms{0};
 // esp_http_client_write() fails, as when the connection ends there.
@@ -59,6 +66,9 @@ inline std::atomic<bool> no_http_client{false};
 inline std::atomic<int> connections_left{-1};
 // Before each lookup of a server's address, on the thread that asks.
 inline std::function<void()> on_lookup;
+// With is_async and https, esp_http_client_open() says so many times that the
+// TLS handshake goes on. INT_MAX: without end.
+inline std::atomic<int> tls_steps{0};
 
 // What ESPHome's preferences hold. In RAM: a component that sets up again
 // finds what it saved. The host platform itself takes no more than 255 bytes.

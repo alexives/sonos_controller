@@ -5,15 +5,16 @@ are made in sonos_ui.cpp.
 """
 
 import esphome.codegen as cg
-from esphome.components import light, lvgl, online_image, time as time_, web_server_base
+from esphome.components import esp32, light, lvgl, runtime_image, time as time_, web_server_base
 from esphome.components.lvgl import defines as lv_defines
 from esphome.components.lvgl.lv_validation import lv_font
 from esphome.components.lvgl.types import lv_page_t
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_TIME_ID, CONF_VERSION
+from esphome.core import CORE
 
 DEPENDENCIES = ["lvgl", "network", "wifi", "sonos", "panel_settings"]
-AUTO_LOAD = ["json"]
+AUTO_LOAD = ["json", "runtime_image"]
 
 sonos_ui_ns = cg.esphome_ns.namespace("sonos_ui")
 SonosUi = sonos_ui_ns.class_("SonosUi", cg.Component)
@@ -33,9 +34,6 @@ PAGES = ("home", "groups", "favorites", "settings", "setup")
 CONF_LVGL_ID = "lvgl_id"
 CONF_SONOS_ID = "sonos_id"
 CONF_SETTINGS_ID = "settings_id"
-CONF_ART = "art"
-CONF_PHOTO = "photo"
-CONF_FAVORITE_ART = "favorite_art"
 CONF_FONTS = "fonts"
 CONF_PAGES = "pages"
 CONF_DEBUG_WEB = "debug_web"
@@ -56,12 +54,6 @@ CONFIG_SCHEMA = cv.All(
             cv.GenerateID(CONF_SONOS_ID): cv.use_id(SonosComponent),
             cv.GenerateID(CONF_SETTINGS_ID): cv.use_id(PanelSettings),
             cv.Required(CONF_TIME_ID): cv.use_id(time_.RealTimeClock),
-            cv.Required(CONF_ART): cv.use_id(online_image.image.OnlineImage),
-            # The screensaver's photo, 480x800 (fit, so landscape photos get bands).
-            cv.Optional(CONF_PHOTO): cv.use_id(online_image.image.OnlineImage),
-            cv.Optional(CONF_FAVORITE_ART, default=[]): cv.ensure_list(
-                cv.use_id(online_image.image.OnlineImage)
-            ),
             cv.Required(CONF_FONTS): cv.Schema({cv.Required(k): lv_font for k in FONTS}),
             cv.Required(CONF_PAGES): cv.Schema({cv.Required(k): cv.use_id(lv_page_t) for k in PAGES}),
             cv.Optional(CONF_VERSION, default=""): cv.string,
@@ -80,15 +72,18 @@ CONFIG_SCHEMA = cv.All(
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
+    # pictures.cpp and album.cpp: the formats that they decode, and https.
+    cg.add_define("USE_IMAGE")
+    for image_format in ("JPEG", "PNG"):
+        runtime_image.enable_format(image_format)
+    if CORE.is_esp32:
+        esp32.request_http_client()
+        esp32.include_builtin_idf_component("http_parser")
+        esp32.require_certificate_bundle()
     cg.add(var.set_lvgl(await cg.get_variable(config[CONF_LVGL_ID])))
     cg.add(var.set_sonos(await cg.get_variable(config[CONF_SONOS_ID])))
     cg.add(var.set_settings(await cg.get_variable(config[CONF_SETTINGS_ID])))
     cg.add(var.set_time(await cg.get_variable(config[CONF_TIME_ID])))
-    cg.add(var.set_art(await cg.get_variable(config[CONF_ART])))
-    if CONF_PHOTO in config:
-        cg.add(var.set_photo(await cg.get_variable(config[CONF_PHOTO])))
-    for art in config[CONF_FAVORITE_ART]:
-        cg.add(var.add_favorite_art(await cg.get_variable(art)))
     for key in FONTS:
         cg.add(var.add_font(key, await cg.get_variable(config[CONF_FONTS][key])))
     for key in PAGES:

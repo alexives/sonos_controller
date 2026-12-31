@@ -5,8 +5,8 @@
 //   web.on("/list", [](const chip::WebRequest &r) { return chip::WebReply{.body = "..."}; });
 //
 // While one runs, every address except 127.0.0.1 leads to it: for
-// esp_http_client (also https, without TLS) and for http_request, which loads
-// the pictures of online_image (http only). With none, no connection works.
+// esp_http_client (also https, without TLS) and for getaddrinfo(), with which
+// dial_art finds its servers. With none, no connection works.
 #pragma once
 
 #include <condition_variable>

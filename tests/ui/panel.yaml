@@ -8,10 +8,6 @@ packages:
   common: !include common.yaml
   ui: !include ../../esphome/ui.yaml
 
-# The chip's own setting, which the host platform refuses.
-http_request:
-  buffer_size_tx: !remove
-
 panel_settings:
   default_room: RINCON_K
 

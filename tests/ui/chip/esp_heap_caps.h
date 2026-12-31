@@ -19,6 +19,8 @@ inline void heap_caps_free(void *p) {
   chip::heap_blocks -= p != nullptr;
   free(p);
 }
-inline size_t heap_caps_get_free_size(int) { return chip::free_heap; }
+inline size_t heap_caps_get_free_size(int caps) {
+  return (caps & MALLOC_CAP_SPIRAM) != 0 ? chip::free_psram : chip::free_heap;
+}
 inline size_t heap_caps_get_minimum_free_size(int) { return chip::free_heap; }
 inline size_t heap_caps_get_largest_free_block(int) { return chip::largest_block; }

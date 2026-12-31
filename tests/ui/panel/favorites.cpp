@@ -1,6 +1,8 @@
 // The Favorites page.
 #include "speakers.h"
 
+#include "chip.h"
+
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -129,16 +131,6 @@ class Pictures {
     std::lock_guard<std::mutex> guard(this->lock_);
     return this->paths_.size();
   }
-  // The shortest time from the last touch to a request.
-  uint32_t least_idle() {
-    std::lock_guard<std::mutex> guard(this->lock_);
-    return this->least_idle_;
-  }
-  // The main loop ran between any two requests.
-  bool apart() {
-    std::lock_guard<std::mutex> guard(this->lock_);
-    return std::adjacent_find(this->passes_.begin(), this->passes_.end()) == this->passes_.end();
-  }
 
  protected:
   void serve_() {
@@ -161,9 +153,6 @@ class Pictures {
       {
         std::lock_guard<std::mutex> guard(this->lock_);
         this->paths_.push_back(path);
-        this->passes_.push_back(t->passes());
-        // Safe on this thread: the main loop stands until the reply.
-        this->least_idle_ = std::min(this->least_idle_, lv_display_get_inactive_time(nullptr));
         const auto file = this->files_.find(path);
         if (file != this->files_.end())
           reply = "HTTP/1.1 200 OK\r\nContent-Type: " + file->second.first +
@@ -182,8 +171,6 @@ class Pictures {
   std::mutex lock_;
   std::map<std::string, std::pair<std::string, std::string>> files_;
   std::vector<std::string> paths_;
-  std::vector<uint32_t> passes_;  // t->passes() at each request
-  uint32_t least_idle_{UINT32_MAX};
 };
 
 // Never deleted: its thread runs until the program ends.
@@ -237,8 +224,9 @@ void wait_for_more() { std::this_thread::sleep_for(std::chrono::seconds(1)); }
 // Waits until so many requests came and the UI knows how the last one ended:
 // a failure counts from then, so the clock must not move before.
 bool answered(size_t requests) {
-  const bool ok = t->until([&] { return pictures().asked() == requests; });
-  t->on_main([] {});
+  const bool ok = t->until([&] { return pictures().asked() == requests && chip::tasks == 0; });
+  for (int i = 0; i < 2; i++)
+    t->on_main([] {});
   return ok;
 }
 
@@ -305,7 +293,7 @@ UI_TEST(favorites_art_all_fail) {
   CHECK(t->until([&] { return p.asked("/last") == 1; }));
   wait_for_more();
   CHECK(p.asked("/none") == 1 && p.asked("/text") == 1 && p.asked("/broken") == 1 && p.asked("/empty") == 1);
-  CHECK(p.asked() == 5 && p.apart());
+  CHECK(p.asked() == 5);
   CHECK(t->shown(NOTE) == 6);
   CHECK(tap("Broken"));
   CHECK(t->until([] { return t->net.get(K).uri == "x-sonosapi-stream:s3" && t->net.get(K).state == "PLAYING"; }));
@@ -322,7 +310,7 @@ UI_TEST(favorites_art_twenty_fail) {
   CHECK(t->until([&] { return p.asked("/10") == 1; }));
   CHECK(t->until([&] { return p.asked("/20") == 1; }));
   wait_for_more();
-  CHECK(p.asked() == 20 && p.apart());
+  CHECK(p.asked() == 20);
   CHECK(t->shown(NOTE) == 20);
   CHECK(tap("Home") && see("Groups"));
 }
@@ -412,59 +400,6 @@ UI_TEST(favorites_art_of_a_gone_favorite) {
   CHECK(t->until([&] { return p.asked("/stays") == 2; }));
   wait_for_more();
   CHECK(p.asked("/leaves") == 1 && p.asked() == 3);
-}
-
-// Favorites with six pictures that fail after a second each, and where its
-// Home button is. The second request has just begun, so the main loop stands.
-Point slow_page() {
-  auto &p = pictures();
-  p.delay(1000);
-  std::vector<fake::Favorite> favs;
-  for (int i = 1; i <= 6; i++)
-    favs.push_back(favorite(i, "Slow " + std::to_string(i), p.url("/" + std::to_string(i))));
-  t->net.set_favorites(HOUSE, favs);
-  CHECK(home() && tap("Favorites") && see("Slow 6"));
-  const auto at = t->find("Home");
-  CHECK(at.size() == 1);
-  CHECK(t->until([&] { return p.asked() >= 2; }));
-  return at.empty() ? Point{0, 0} : at[0];
-}
-
-// A tap waits for the request that runs, not for the next ones too.
-UI_TEST(favorites_art_slow_tap) {
-  const Point at = slow_page();
-  const size_t asked = pictures().asked();
-  t->tap(at.x, at.y);
-  CHECK(see("Groups") && pictures().asked() == asked);
-  // The others still get their turn.
-  CHECK(t->until([] { return pictures().asked("/6") == 1; }));
-}
-
-// No request starts under a finger, or before the screen shows what it did.
-UI_TEST(favorites_art_slow_hold) {
-  const Point at = slow_page();
-  const size_t asked = pictures().asked();
-  t->hold(at.x, at.y, 1500);
-  CHECK(see("Groups") && pictures().asked() == asked);
-  CHECK(t->until([] { return pictures().asked("/6") == 1; }));
-  CHECK(pictures().least_idle() >= 200);
-}
-
-// A download that never ends holds up the others for 30 s, not longer.
-UI_TEST(favorites_art_no_answer) {
-  auto &p = pictures();
-  p.set("/red", "image/png", RED);
-  t->net.set_favorites(HOUSE, {favorite(1, "Stuck", p.url("/stuck")), favorite(2, "Red", p.url("/red"))});
-  CHECK(home());
-  // As in the middle of a download: update() does nothing, and no callback comes.
-  t->on_main([] { CHECK(first_favorite_art->begin_decode(100, esphome::runtime_image::PNG)); });
-  CHECK(tap("Favorites") && see("Red"));
-  wait_for_more();
-  CHECK(p.asked() == 0);
-  t->advance(31 * 1000);
-  CHECK(shows("Red", 0xFF0000));
-  wait_for_more();
-  CHECK(p.asked() == 1 && color("Stuck") == -1 && t->shown(NOTE) == 1);
 }
 
 }  // namespace

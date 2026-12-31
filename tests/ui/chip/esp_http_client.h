@@ -6,7 +6,7 @@
 #include "esp_transport.h"
 struct TestHttpClient;
 using esp_http_client_handle_t = TestHttpClient *;
-enum esp_http_client_event_id_t { HTTP_EVENT_ERROR, HTTP_EVENT_ON_HEADER };
+enum esp_http_client_event_id_t { HTTP_EVENT_ERROR, HTTP_EVENT_ON_HEADER };  // of the real ones, only the headers come
 struct esp_http_client_event_t {
   esp_http_client_event_id_t event_id;
   esp_http_client_handle_t client;
@@ -20,12 +20,16 @@ struct esp_http_client_config_t {
   int timeout_ms;
   esp_err_t (*crt_bundle_attach)(void *);
   int buffer_size, buffer_size_tx;
+  bool disable_auto_redirect;  // the calls here never follow one by themselves
   esp_err_t (*event_handler)(esp_http_client_event_t *event);
   void *user_data;
   esp_transport_handle_t transport;  // instead of its own connection
+  bool is_async;
 };
 esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *config);
 esp_err_t esp_http_client_set_header(esp_http_client_handle_t client, const char *name, const char *value);
+esp_err_t esp_http_client_set_timeout_ms(esp_http_client_handle_t client, int timeout_ms);
+int esp_http_client_get_socket(esp_http_client_handle_t client);
 esp_err_t esp_http_client_open(esp_http_client_handle_t client, int write_len);
 int esp_http_client_write(esp_http_client_handle_t client, const char *data, int len);
 int64_t esp_http_client_fetch_headers(esp_http_client_handle_t client);

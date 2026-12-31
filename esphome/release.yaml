@@ -27,6 +27,14 @@ external_components:
 logger:
   level: INFO
 
+# For the updates only: sonos_ui loads the pictures itself.
+http_request:
+  verify_ssl: true
+  timeout: 10s
+  # A release file comes from an address that is longer than the default (512 B)
+  # can send.
+  buffer_size_tx: 2048
+
 ota:
   - platform: http_request
     id: ota_http

@@ -16,7 +16,7 @@ UI_TEST(web_song_art) {
   chip::WebServer web;
   web.on("10.0.0.1:1400/getaa", {.type = "image/png", .body = pictures::png(64, 64, 0x3366FF)});
   CHECK(see("Second") && gone(NO_ART));
-  CHECK(web.count("/getaa") >= 1);
+  CHECK(t->until([&] { return web.count("/getaa") >= 1; }));
 }
 
 // 20 s after the start, with an album link in the settings.

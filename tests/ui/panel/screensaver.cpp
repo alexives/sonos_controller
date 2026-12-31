@@ -1,7 +1,6 @@
 // The photos that the Panel shows when nobody touches it. album.cpp has the
 // requests for the list of photos.
 #include "esphome/components/light/light_state.h"
-#include "esphome/components/logger/logger.h"
 #include "esphome/components/lvgl/lvgl_esphome.h"
 #include "esphome/components/panel_settings/panel_settings.h"
 #include "esphome/components/wifi/wifi_component.h"
@@ -16,6 +15,7 @@
 
 #include "chip.h"
 #include "icloud.h"
+#include "log.h"
 #include "pictures.h"
 #include "test_web.h"
 
@@ -113,10 +113,16 @@ float brightness() {
 
 // ---- Time ----
 
-// The UI ran at least once with the new time when this returns.
+// The UI ran at least once with the new time when this returns, and a photo
+// that it asked for then has its result. A request that a test holds back goes
+// on: this waits only a second for it.
 void pass(uint32_t ms) {
   chip::pass(ms);
   // The UI looks each 100 ms. The first pass of the main loop can be half over.
+  for (int i = 0; i < 2; i++)
+    t->on_main([] {});
+  for (int i = 0; i < 100 && chip::tasks != 0; i++)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   for (int i = 0; i < 2; i++)
     t->on_main([] {});
 }
@@ -145,7 +151,7 @@ bool album_ready() {
 
 // Waits until the server sent all, and the UI has it.
 bool at_rest(chip::WebServer &web) {
-  const bool idle = t->until([&] { return web.idle(); });
+  const bool idle = t->until([&] { return web.idle() && chip::tasks == 0; });
   for (int i = 0; i < 4; i++)
     t->on_main([] {});
   return idle;
@@ -462,35 +468,6 @@ UI_TEST(photos_list_waits_for_wifi) {
   CHECK(t->until([&] { return web.count(icloud::RESOLVE) == 1; }));
 }
 
-// The log says when a list came back: there is nothing on the screen.
-class Log {
- public:
-  Log() {
-    t->on_main([this] {
-      logger::global_logger->add_log_callback(
-          this, [](void *self, uint8_t level, const char *tag, const char *message, size_t len) {
-            // base.yaml hides these: online_image has the address in them.
-            if (level >= ESPHOME_LOG_LEVEL_DEBUG && strcmp(tag, "online_image") == 0)
-              return;
-            auto *log = static_cast<Log *>(self);
-            std::lock_guard<std::mutex> guard(log->lock_);
-            log->text_.append(message, len).append("\n");
-          });
-    });
-  }
-  int count(const std::string &part) {
-    std::lock_guard<std::mutex> guard(this->lock_);
-    int n = 0;
-    for (size_t at = 0; (at = this->text_.find(part, at)) != std::string::npos; at += part.size())
-      n++;
-    return n;
-  }
-
- private:
-  std::mutex lock_;
-  std::string text_;
-};
-
 UI_TEST(photos_list_again_after_a_failure) {
   chip::WebServer web;
   web.on(icloud::RESOLVE, {.status = 500});
@@ -540,8 +517,8 @@ UI_TEST(photos_list_again_after_a_failure) {
 UI_TEST(photos_list_again_with_no_task) {
   chip::WebServer web;
   serve(web, 1);
-  chip::no_task = true;
   CHECK(panel::home());
+  chip::no_task = true;
   set([](auto &v) { v.album_link = icloud::LINK; });
   pass(21 * SECOND);
   pass(SECOND);
@@ -721,10 +698,8 @@ UI_TEST(photos_of_a_link_that_is_gone) {
 
 // ---- The log ----
 
-// The link and the addresses open the photos of a family. This is about our
-// own lines. When the server refuses a photo, http_request of ESPHome logs the
-// start of its address as an error (up to 255 characters on the chip): no
-// photo here gets an HTTP error.
+// The link and the addresses open the photos of a family. pictures.cpp has the
+// same for a server that refuses a photo.
 UI_TEST(photos_stay_out_of_the_log) {
   chip::WebServer web;
   auto &log = *new Log;

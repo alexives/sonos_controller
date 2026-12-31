@@ -1,10 +1,12 @@
 #include "esp_http_client.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 
 #include <poll.h>
 #include <strings.h>
@@ -19,6 +21,7 @@ struct TestHttpClient {
   std::string url, scheme, host, path, method, location;
   std::map<std::string, std::string> headers;
   int timeout_ms, buffer_size_tx;
+  bool is_async;
   esp_err_t (*event_handler)(esp_http_client_event_t *event){nullptr};
   void *user_data{nullptr};
 
@@ -122,6 +125,7 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *co
   auto *c = new TestHttpClient;
   c->method = config->method == HTTP_METHOD_POST ? "POST" : "GET";
   c->timeout_ms = config->timeout_ms != 0 ? config->timeout_ms : 5000;
+  c->is_async = config->is_async;
   c->buffer_size_tx = config->buffer_size_tx != 0 ? config->buffer_size_tx : 512;
   c->event_handler = config->event_handler;
   c->user_data = config->user_data;
@@ -139,7 +143,29 @@ esp_err_t esp_http_client_set_header(esp_http_client_handle_t c, const char *nam
   return ESP_OK;
 }
 
+esp_err_t esp_http_client_set_timeout_ms(esp_http_client_handle_t c, int timeout_ms) {
+  c->timeout_ms = timeout_ms;
+  return ESP_OK;
+}
+
+int esp_http_client_get_socket(esp_http_client_handle_t c) { return c->fd; }
+
+// 127.0.0.1 with a port is a server of the test itself. All others are the one of test_web.h.
+static uint16_t port_of(const std::string &host) {
+  return host.rfind("127.0.0.1:", 0) == 0 ? atoi(host.c_str() + 10) : chip::web_port();
+}
+
 esp_err_t esp_http_client_open(esp_http_client_handle_t c, int write_len) {
+  if (c->is_async && c->scheme == "https") {
+    if (c->fd < 0 && (port_of(c->host) == 0 || (c->fd = fake::connect_local(port_of(c->host))) < 0))
+      return ESP_ERR_HTTP_CONNECT;
+    if (chip::tls_steps > 0) {
+      if (chip::tls_steps != INT_MAX)
+        chip::tls_steps--;
+      return ESP_ERR_HTTP_EAGAIN;
+    }
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(chip::http_connect_ms));
   c->close();
   c->in.clear();
   c->location.clear();
@@ -149,7 +175,7 @@ esp_err_t esp_http_client_open(esp_http_client_handle_t c, int write_len) {
   c->chunk = 0;
   if (c->transport != nullptr) {
     c->connected = c->transport->connect(c->transport, c->host.c_str(), 0, c->limit()) == 0;
-  } else if (const uint16_t port = chip::web_port(); port != 0) {
+  } else if (const uint16_t port = port_of(c->host); port != 0) {
     c->fd = fake::connect_local(port);
   }
   if (!c->open())

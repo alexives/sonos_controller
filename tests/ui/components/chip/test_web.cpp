@@ -168,7 +168,7 @@ void WebServer::serve_(int fd) {
 
 // ---------------------------------------------------------------- addresses
 
-// http_request and dial_art find their servers with this.
+// dial_art finds its servers with this.
 extern "C" int __real_getaddrinfo(const char *host, const char *port, const addrinfo *hints, addrinfo **out);
 extern "C" int __wrap_getaddrinfo(const char *host, const char *port, const addrinfo *hints, addrinfo **out) {
   if (host == nullptr || strcmp(host, "127.0.0.1") == 0)

@@ -2,7 +2,6 @@
 #pragma once
 
 #include "esphome/components/light/light_state.h"
-#include "esphome/components/online_image/online_image.h"
 #include "esphome/components/ui_test/ui_test.h"
 
 namespace panel {
@@ -37,7 +36,5 @@ void settle();
 
 // The screen's light.
 inline esphome::light::LightState *backlight = nullptr;
-// The first image that the Favorites page loads a picture into.
-inline esphome::online_image::OnlineImage *first_favorite_art = nullptr;
 
 }  // namespace panel
