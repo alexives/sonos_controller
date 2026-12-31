@@ -71,6 +71,8 @@ class UiTest : public Component {
   // does what it does when it is left alone. The same as chip::pass().
   void advance(uint32_t ms);
   void turn(int steps);
+  // A push of the ring.
+  void press();
   void picture(const char *name);
   // How often the main loop ran.
   uint32_t passes() const { return this->passes_; }

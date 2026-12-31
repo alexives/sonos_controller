@@ -230,6 +230,15 @@ void UiTest::turn(int steps) {
   this->on_main([&] { this->ring_->publish_state(this->ring_at_); });
 }
 
+void UiTest::press() {
+  this->on_main([&] {
+    // As at boot: the first state of a sensor tells nobody.
+    this->press_->publish_state(false);
+    this->press_->publish_state(true);
+    this->press_->publish_state(false);
+  });
+}
+
 void UiTest::picture(const char *name) {
   bool ok = false;
   this->on_main([&] {
