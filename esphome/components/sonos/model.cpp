@@ -249,6 +249,25 @@ const GroupState *State::group_of_room(const std::string &room_uuid) const {
   return nullptr;
 }
 
+RoomView State::view(const std::string &room_uuid) const {
+  RoomView v;
+  v.favorites = this->favorites;
+  const RoomState *r = this->room(room_uuid);
+  const GroupState *g = this->group_of_room(room_uuid);
+  if (r == nullptr || g == nullptr)
+    return v;
+  v.found = true;
+  v.room = *r;
+  v.group = *g;
+  for (const auto &m : g->members) {
+    const RoomState *member = this->room(m);
+    v.members += member != nullptr && !member->hidden;
+  }
+  const RoomState *lead = this->room(g->coordinator);
+  v.coordinator_online = lead == nullptr || lead->online;
+  return v;
+}
+
 const Favorite *State::favorite(const std::string &id) const {
   for (const auto &f : this->favorites)
     if (f.id == id)

@@ -19,6 +19,60 @@
 #include "fake_sonos.h"
 #include "http.h"
 
+namespace {
+
+// What the code on this thread takes from the RAM, for measure().
+struct Heap {
+  bool on = false;
+  long now = 0, peak = 0;
+  size_t largest = 0;
+};
+thread_local Heap t_heap;
+constexpr size_t HEAD = 16;  // before each block: its size
+
+}  // namespace
+
+void *operator new(size_t size) {
+  auto *p = static_cast<char *>(malloc(size + HEAD));
+  if (p == nullptr)
+    abort();
+  memcpy(p, &size, sizeof(size));
+  if (t_heap.on) {
+    t_heap.now += static_cast<long>(size);
+    t_heap.peak = std::max(t_heap.peak, t_heap.now);
+    t_heap.largest = std::max(t_heap.largest, size);
+  }
+  return p + HEAD;
+}
+void operator delete(void *at) noexcept {
+  if (at == nullptr)
+    return;
+  char *p = static_cast<char *>(at) - HEAD;
+  size_t size;
+  memcpy(&size, p, sizeof(size));
+  if (t_heap.on)
+    t_heap.now -= static_cast<long>(size);
+  free(p);
+}
+void operator delete(void *at, size_t) noexcept { operator delete(at); }
+
+namespace {
+
+// The largest block and the peak of what `fn` takes from the RAM, in bytes.
+struct Used {
+  size_t largest;
+  long peak;
+};
+template<typename F> Used measure(F fn) {
+  t_heap = Heap{};
+  t_heap.on = true;
+  fn();
+  t_heap.on = false;
+  return {t_heap.largest, t_heap.peak};
+}
+
+}  // namespace
+
 namespace sonos_core {
 struct ControllerTest {
   static void ssdp(Controller &c, const SsdpNotify &n) { c.handle_ssdp_(n); }
@@ -32,6 +86,14 @@ struct ControllerTest {
     return c.last_probe_.size() + c.confirm_at_.size() + c.fixed_open_.size() + c.silent_ips_.size();
   }
   static void ask_fixed_again(Controller &c, const std::string &uuid) { c.fixed_open_.insert(uuid); }
+  static State &state(Controller &c) { return c.state_; }
+  static size_t queued(Controller &c) { return c.queue_.size(); }
+  // A new room list for a household, and what the new layout takes from the RAM.
+  static Used layout(Controller &c, const std::string &household, const Topology &t) {
+    c.topology_[household] = t;
+    std::lock_guard<std::mutex> g(c.lock_);
+    return measure([&] { c.rebuild_layout_(); });
+  }
   static size_t known_players(Controller &c) { return c.household_of_uuid_.size(); }
 };
 }  // namespace sonos_core
@@ -1379,7 +1441,219 @@ void test_hide_race() {
   worker.join();
 }
 
+// ---- RAM ----
+
+// `count` rooms, each one alone or all in one group, as the list of a household.
+Topology room_list(int count, bool together, const std::string &prefix = "RINCON_5CAAFD0000") {
+  Topology t;
+  for (int i = 0; i < count; i++) {
+    char end[24];
+    snprintf(end, sizeof(end), "%02d01400", i);
+    Room r;
+    r.uuid = prefix + end;
+    r.name = std::string("Room number ") + end;
+    r.ip = "10.0.1." + std::to_string(i + 1);
+    r.coordinator = together && i > 0 ? t.rooms[0].uuid : r.uuid;
+    r.group_id = r.coordinator + ":1234567890";
+    if (r.is_coordinator())
+      t.groups.push_back({r.group_id, r.uuid, {}});
+    t.groups.back().members.push_back(r.uuid);
+    t.rooms.push_back(r);
+  }
+  return t;
+}
+
+// A regroup changes the lists that are there; only new rooms take memory, and
+// then the exact size and not a multiple of it.
+void test_ram_layout() {
+  for (int n : {8, 32}) {
+    Controller ctl(Rig::config());
+    const size_t one = n * sizeof(GroupState), both = one + n * sizeof(RoomState);
+    const Used first = ControllerTest::layout(ctl, H1, room_list(n, false));
+    CHECK(ctl.snapshot().rooms.size() == static_cast<size_t>(n) && ctl.snapshot().groups.size() == static_cast<size_t>(n));
+    CHECK(first.largest == one);
+    CHECK(first.peak < static_cast<long>(both + n * 512));
+    // One group, and back.
+    const Used together = ControllerTest::layout(ctl, H1, room_list(n, true));
+    CHECK(ctl.snapshot().groups.size() == 1 && ctl.snapshot().groups[0].members.size() == static_cast<size_t>(n));
+    CHECK(together.largest < one / 2 && together.peak < static_cast<long>(n) * 200);
+    const Used apart = ControllerTest::layout(ctl, H1, room_list(n, false));
+    CHECK(ctl.snapshot().groups.size() == static_cast<size_t>(n));
+    CHECK(apart.largest < 256 && apart.peak < static_cast<long>(n) * 512);
+    printf("    %2d rooms: new %zu/%ld, together %zu/%ld, apart %zu/%ld bytes (largest block/peak)\n", n, first.largest,
+           first.peak, together.largest, together.peak, apart.largest, apart.peak);
+  }
+}
+
+// What is known about a room and a group stays with it, whatever moves.
+void test_layout_keeps_values() {
+  Controller ctl(Rig::config());
+  ControllerTest::layout(ctl, H1, room_list(6, false));
+  State &s = ControllerTest::state(ctl);
+  std::map<std::string, int> volume;
+  for (auto &r : s.rooms) {
+    r.volume = volume[r.uuid] = static_cast<int>(volume.size()) + 10;
+    r.fixed_volume = r.volume == 12;
+  }
+  for (auto &g : s.groups) {
+    g.title = "Song of " + g.coordinator;
+    g.group_volume = volume[g.coordinator];
+  }
+  auto kept = [&](size_t rooms, size_t groups) {
+    const State now = ctl.snapshot();
+    CHECK(now.rooms.size() == rooms && now.groups.size() == groups);
+    for (const auto &r : now.rooms)
+      if (volume.count(r.uuid))
+        CHECK(r.volume == volume[r.uuid] && r.fixed_volume == (r.volume == 12));
+      else
+        CHECK(r.volume == -1 && !r.fixed_volume);
+    for (const auto &g : now.groups)
+      if (volume.count(g.coordinator))
+        CHECK(g.title == "Song of " + g.coordinator && g.group_volume == volume[g.coordinator]);
+      else
+        CHECK(g.title.empty() && g.group_volume == -1);
+  };
+  kept(6, 6);
+  // The second room goes, two others get names that turn the order around, and
+  // a new one comes.
+  Topology t = room_list(7, false);
+  const std::string gone = t.rooms[1].uuid, renamed = t.rooms[5].uuid;
+  t.rooms.erase(t.rooms.begin() + 1);
+  t.groups.erase(t.groups.begin() + 1);
+  t.rooms[4].name = "A first";
+  t.rooms[0].name = "Z last";
+  ControllerTest::layout(ctl, H1, t);
+  kept(6, 6);
+  const State now = ctl.snapshot();
+  CHECK(now.room(gone) == nullptr && now.group(gone) == nullptr);
+  CHECK(now.rooms.front().uuid == renamed && now.rooms.front().label == "A first" && now.rooms.back().label == "Z last");
+  CHECK(now.groups.front().display_name == "A first" && now.groups.back().display_name == "Z last");
+  // Another household changes nothing here.
+  ControllerTest::layout(ctl, H2, room_list(3, true, "RINCON_OTHER"));
+  kept(9, 7);
+}
+
+// A speaker that moves to another household is in both lists for a while.
+void test_layout_in_two_households() {
+  Controller ctl(Rig::config());
+  ControllerTest::layout(ctl, H1, room_list(3, false));
+  State &s = ControllerTest::state(ctl);
+  const std::string moved = room_list(1, false).rooms[0].uuid;
+  for (auto &r : s.rooms)
+    r.volume = 33;
+  for (auto &g : s.groups)
+    g.title = "Song";
+  auto check = [&](size_t copies) {
+    size_t rooms = 0, groups = 0;
+    for (const auto &r : ctl.snapshot().rooms)
+      if (r.uuid == moved) {
+        rooms++;
+        CHECK(r.volume == 33);
+      }
+    for (const auto &g : ctl.snapshot().groups)
+      if (g.coordinator == moved) {
+        groups++;
+        CHECK(g.title == "Song" && g.members == std::vector<std::string>{moved});
+      }
+    CHECK(rooms == copies && groups == copies);
+  };
+  ControllerTest::layout(ctl, H2, room_list(1, false));
+  check(2);
+  ControllerTest::layout(ctl, H2, room_list(1, false));
+  check(2);
+  Topology rest = room_list(3, false);
+  rest.rooms.erase(rest.rooms.begin());
+  rest.groups.erase(rest.groups.begin());
+  ControllerTest::layout(ctl, H1, rest);
+  check(1);
+  CHECK(ctl.snapshot().rooms.size() == 3 && ctl.snapshot().room(moved)->household_id == H2);
+}
+
+// The view of one room has the same size in a small and in a large home, with
+// the room alone or in a group with all the others.
+void test_ram_view() {
+  std::vector<Used> used;
+  for (int n : {8, 32, 64})
+    for (bool together : {false, true}) {
+      Controller ctl(Rig::config());
+      const Topology t = room_list(n, together);
+      ControllerTest::layout(ctl, H1, t);
+      RoomView v;
+      used.push_back(measure([&] { v = ctl.view(t.rooms[0].uuid); }));
+      CHECK(v.found && v.members == (together ? n : 1));
+      const Used all = measure([&] { State s = ctl.snapshot(); });
+      printf("    %2d rooms%s: view %zu/%ld, snapshot %zu/%ld bytes (largest block/peak)\n", n,
+             together ? " in one group" : "", used.back().largest, used.back().peak, all.largest, all.peak);
+    }
+  // Each one like the small home; "+ 7" or "+ 63" in the name is one letter more.
+  for (size_t i = 0; i < used.size(); i++)
+    CHECK(used[i].largest < 100 && used[i].peak < 1000 && used[i].peak <= used[i % 2].peak + 16);
+}
+
+void test_view() {
+  Rig r;
+  r.boot();
+  auto same = [&](const std::string &uuid) {
+    const RoomView v = r.ctl.view(uuid);
+    const State s = r.ctl.snapshot();
+    const GroupState *g = s.group_of_room(uuid);
+    return v.found && v.room.uuid == uuid && v.room.volume == s.room(uuid)->volume && v.group.coordinator == g->coordinator &&
+           v.group.title == g->title && v.group.display_name == g->display_name && v.favorites.size() == s.favorites.size();
+  };
+  CHECK(same(K) && same(B) && same(O));
+  RoomView v = r.ctl.view(B);
+  CHECK(v.group.coordinator == K && v.group.title == "First" && v.members == 2 && v.coordinator_online);
+  CHECK(v.favorites.begin() == r.ctl.snapshot().favorites.begin());  // the same list, no copy
+  r.ctl.set_room_hidden(K, true);
+  CHECK(r.ctl.view(B).members == 1);
+  SsdpNotify bye;
+  bye.uuid = K;
+  bye.alive = false;
+  ControllerTest::ssdp(r.ctl, bye);
+  v = r.ctl.view(B);
+  CHECK(!v.coordinator_online && v.room.online);
+  // The settings can name a room that is not here (yet).
+  v = r.ctl.view("RINCON_NONE");
+  CHECK(!v.found && v.room.uuid.empty() && v.group.coordinator.empty() && v.members == 0 && v.favorites.size() == 7);
+}
+
+void test_hidden_rooms_at_once() {
+  Rig r;
+  r.ctl.set_room_hidden(D, true);
+  r.boot();
+  const uint32_t before = r.ctl.version();
+  r.ctl.set_hidden_rooms({K, B});
+  CHECK(r.room(K).hidden && r.room(B).hidden && r.group(K).hidden && !r.room(D).hidden && !r.group(D).hidden);
+  CHECK(r.ctl.version() == before + 1);
+  r.ctl.set_hidden_rooms({K, B});
+  CHECK(r.ctl.version() == before + 1);  // nothing new: no change for the UI
+  r.ctl.set_hidden_rooms({});
+  CHECK(!r.room(K).hidden && !r.group(K).hidden);
+}
+
+// The log and "group all" copy no list of rooms or groups.
+void test_ram_log_and_group_all() {
+  Controller ctl(Rig::config());
+  const Topology t = room_list(32, false);
+  ControllerTest::layout(ctl, H1, t);
+  for (auto &g : ControllerTest::state(ctl).groups)
+    g.title = "Song";
+  int lines = 0;
+  ctl.set_log([&](LogLevel, const char *m) { lines += strstr(m, "Song") != nullptr; });
+  Used u = measure([&] { ctl.log_state(); });
+  CHECK(lines == 32 && u.peak < 1000);
+  u = measure([&] { ctl.group_all(t.rooms[0].uuid); });
+  CHECK(ControllerTest::queued(ctl) == 31 && u.largest < 32 * sizeof(GroupState) / 2);
+}
+
 const Test TESTS[] = {
+    {"ram_layout", test_ram_layout},
+    {"layout_keeps_values", test_layout_keeps_values},
+    {"layout_in_two_households", test_layout_in_two_households},
+    {"ram_view", test_ram_view},
+    {"view", test_view},
+    {"hidden_rooms_at_once", test_hidden_rooms_at_once},
+    {"ram_log_and_group_all", test_ram_log_and_group_all},
     {"start", test_start},
     {"no_speakers_then_one", test_no_speakers_then_one},
     {"first_speaker_broken", test_first_speaker_broken},

@@ -4,7 +4,7 @@
 //
 // Threads: one worker thread calls start() once and then step() in a loop.
 // Every speaker call runs there, so a slow speaker cannot block the UI.
-// Any other thread may call snapshot(), take_changes(), the settings and
+// Any other thread may call snapshot(), view(), read(), take_changes(), the settings and
 // the commands; commands only queue work for the worker.
 #pragma once
 
@@ -98,13 +98,21 @@ class Controller : private HttpObserver {
   void log_state();
 
   // ---- Any thread ----
-  State snapshot();
+  State snapshot();  // copies every room and group: too much for a chip with no PSRAM
+  RoomView view(const std::string &room_uuid);
+  // Runs `use` on the state itself, with no copy. The worker waits for it, so
+  // keep it short, and call nothing else of this class in it.
+  template<typename F> void read(F use) {
+    std::lock_guard<std::mutex> g(this->lock_);
+    use(static_cast<const State &>(this->state_));
+  }
   uint32_t version();
   // The changes since the last call, oldest first, without duplicates.
   std::vector<ChangeEvent> take_changes();
 
   // Settings (the settings page stores them and sets them at boot).
   void set_room_hidden(const std::string &room_uuid, bool hidden);
+  void set_hidden_rooms(const std::set<std::string> &room_uuids);  // these, and no others
   void set_default_room(const std::string &room_uuid);
 
   // Commands. Each one is queued and sent by the worker; a failure gives a

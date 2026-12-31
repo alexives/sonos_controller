@@ -121,11 +121,11 @@ struct AlarmInfo {
   std::string room_label;
 };
 
-struct GroupState {
+// All of a group but its members: the same size for a group of any size.
+struct GroupInfo {
   std::string coordinator;  // the key
   std::string id;
   std::string household_id;
-  std::vector<std::string> members;  // coordinator first, then by label
   std::string display_name;          // "Kitchen", "Kitchen + 2"
   bool hidden = false;               // every member is hidden: in no list
 
@@ -153,6 +153,10 @@ struct GroupState {
   AlarmInfo alarm;  // valid while alarm_running
 
   bool subscribed = false;  // false: polled every poll interval
+};
+
+struct GroupState : GroupInfo {
+  std::vector<std::string> members;  // coordinator first, then by label
 };
 
 struct Favorite {
@@ -198,6 +202,17 @@ struct Eligibility {
   std::string text;  // "Cannot group with Kitchen", "Offline"
 };
 
+// What a screen for one room shows. It has no list of rooms, so it takes the
+// same RAM in a home of any size.
+struct RoomView {
+  bool found = false;  // false: this room is in no list, and the rest is empty
+  RoomState room;
+  GroupInfo group;
+  int members = 0;                 // rooms in the group that are not hidden
+  bool coordinator_online = true;
+  FavoriteList favorites;          // every household
+};
+
 struct State {
   std::vector<RoomState> rooms;    // visible rooms, by label
   std::vector<GroupState> groups;  // by display name
@@ -208,6 +223,7 @@ struct State {
   const RoomState *room(const std::string &uuid) const;
   const GroupState *group(const std::string &coordinator) const;
   const GroupState *group_of_room(const std::string &room_uuid) const;
+  RoomView view(const std::string &room_uuid) const;
   const Favorite *favorite(const std::string &id) const;
   // Favorites of the household of a group.
   std::vector<const Favorite *> favorites_for(const std::string &coordinator) const;

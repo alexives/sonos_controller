@@ -551,13 +551,7 @@ void PanelSettings::push_to_sonos_() {
     return;
   auto &ctl = this->sonos_->controller();
   ctl.set_default_room(this->default_room_);
-  // The controller keeps its own set; make it match.
-  auto state = ctl.snapshot();
-  for (const auto &r : state.rooms)
-    if (r.hidden != this->room_hidden(r.uuid))
-      ctl.set_room_hidden(r.uuid, this->room_hidden(r.uuid));
-  for (const auto &u : this->hidden_rooms_)
-    ctl.set_room_hidden(u, true);
+  ctl.set_hidden_rooms(this->hidden_rooms_);
 }
 
 // A change from the web page, on the main loop.
@@ -656,28 +650,27 @@ std::string PanelSettings::state_json_() {
   json_str(j, this->version_);
   j += ",\"rooms\":[";
   if (this->sonos_ != nullptr) {
-    auto s = this->sonos_->snapshot();
-    std::vector<const ::sonos_core::RoomState *> rooms;
-    for (const auto &r : s.rooms)
-      rooms.push_back(&r);
-    std::sort(rooms.begin(), rooms.end(), [](auto *a, auto *b) { return a->label < b->label; });
+    ::sonos_core::FavoriteList favorites;
     bool first = true;
-    for (const auto *r : rooms) {
-      j += first ? "{" : ",{";
-      first = false;
-      j += "\"uuid\":";
-      json_str(j, r->uuid);
-      j += ",\"name\":";
-      json_str(j, r->label);
-      j += ",\"note\":";
-      json_str(j, !r->online ? "Offline" : r->fixed_volume ? "Fixed volume" : "");
-      j += ",\"shown\":";
-      j += this->room_hidden(r->uuid) ? "false}" : "true}";
-    }
+    this->sonos_->controller().read([&](const ::sonos_core::State &s) {
+      favorites = s.favorites;
+      for (const auto &r : s.rooms) {  // by label
+        j += first ? "{" : ",{";
+        first = false;
+        j += "\"uuid\":";
+        json_str(j, r.uuid);
+        j += ",\"name\":";
+        json_str(j, r.label);
+        j += ",\"note\":";
+        json_str(j, !r.online ? "Offline" : r.fixed_volume ? "Fixed volume" : "");
+        j += ",\"shown\":";
+        j += this->room_hidden(r.uuid) ? "false}" : "true}";
+      }
+    });
     j += "],\"favs\":[";
     first = true;
     std::set<uint32_t> seen;
-    for (const auto &f : s.favorites) {
+    for (const auto &f : favorites) {
       uint32_t h = uri_hash(f.uri);
       if (!seen.insert(h).second)
         continue;  // the same favorite in a second household

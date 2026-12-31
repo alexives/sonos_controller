@@ -70,7 +70,7 @@ class SonosDialUi : public Component {
 #endif
 
  protected:
-  // What the room and its group do now, taken from the big snapshot.
+  // What the room and its group do now, from the controller.
   struct View {
     enum Kind : uint8_t { NO_ROOM, OFFLINE, NOTHING, TV, LINE_IN, MEDIA } kind{NO_ROOM};
     std::string room, label, coordinator;

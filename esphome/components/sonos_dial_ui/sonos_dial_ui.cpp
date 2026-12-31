@@ -342,26 +342,22 @@ std::string SonosDialUi::room_id_() const {
 }
 
 void SonosDialUi::read_state_() {
-  const core::State s = this->sonos_->snapshot();
+  const core::RoomView s = this->sonos_->controller().view(this->room_id_());
   View v;
-  const core::RoomState *room = s.room(this->room_id_());
-  const core::GroupState *g = room != nullptr ? s.group_of_room(room->uuid) : nullptr;
-  if (g != nullptr) {
+  if (s.found) {
+    const core::RoomState *room = &s.room;
+    const core::GroupInfo *g = &s.group;
     v.room = room->uuid;
     v.label = room->label;
     v.coordinator = g->coordinator;
     v.room_volume = room->fixed_volume || !room->volume_available ? -1 : room->volume;
     v.group_volume = g->group_volume_changeable ? g->group_volume : -1;
-    for (const auto &m : g->members) {
-      const core::RoomState *r = s.room(m);
-      v.members += r != nullptr && !r->hidden;
-    }
+    v.members = s.members;
     v.playing = g->play_state == core::PlayState::PLAYING || g->play_state == core::PlayState::TRANSITIONING;
     v.can_pause = g->actions.pause;
     v.can_next = g->actions.next;
     v.can_previous = g->actions.previous;
-    const core::RoomState *lead = s.room(g->coordinator);
-    if (!room->online || (lead != nullptr && !lead->online)) {
+    if (!room->online || !s.coordinator_online) {
       v.kind = View::OFFLINE;
       v.playing = false;
     } else if (g->source == core::Source::NONE || (!v.playing && g->title.empty() && g->station.empty())) {
@@ -421,7 +417,7 @@ void SonosDialUi::read_state_() {
 
   this->fav_list_ = s.favorites;
   this->favs_.clear();
-  std::string household = room != nullptr ? room->household_id : "";
+  const std::string &household = s.room.household_id;
   std::vector<std::string> urls;
   uint32_t hash = 0;
   for (const auto &f : this->fav_list_) {
@@ -519,7 +515,7 @@ void SonosDialUi::loop() {
     this->art_->set_in_use(false);
   }
 
-  // The state is a copy of 10 KB or more: not more than 5 times a second.
+  // Not more than 5 times a second, also when every speaker reports something.
   if (this->stale_ && now - this->last_read_ >= 200) {
     this->stale_ = false;
     this->last_read_ = now;
@@ -1042,10 +1038,11 @@ void SonosDialUi::run_debug_() {
       this->stale_ = true;
     } else if (k == "room") {
       this->debug_room_.clear();
-      const core::State s = this->sonos_->snapshot();
-      for (const auto &r : s.rooms)
-        if (r.label == v)
-          this->debug_room_ = r.uuid;
+      this->sonos_->controller().read([&](const core::State &s) {
+        for (const auto &r : s.rooms)
+          if (r.label == v)
+            this->debug_room_ = r.uuid;
+      });
       this->stale_ = true;
     } else if (k == "max") {
       this->settings_->set_max_volume(atoi(v.c_str()));  // saved

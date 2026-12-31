@@ -41,6 +41,23 @@ void apply_track(GroupState &g, const DidlItem &track, const DidlItem &source, c
   }
 }
 
+// The entry for `id` in this household, or a new one at the end. A speaker can
+// be in the lists of two households: then the new one starts as a copy.
+template<typename T>
+T &entry(std::vector<T> &list, std::string T::*key, const std::string &id, const std::string &household) {
+  const T *other = nullptr;
+  for (auto &x : list) {
+    if (x.*key != id)
+      continue;
+    if (x.household_id == household)
+      return x;
+    other = &x;
+  }
+  T added = other != nullptr ? *other : T{};
+  list.push_back(std::move(added));
+  return list.back();
+}
+
 std::string room_names(const Topology &t) {
   std::string s;
   for (const auto &g : t.groups) {
@@ -105,6 +122,11 @@ State Controller::snapshot() {
   return this->state_;
 }
 
+RoomView Controller::view(const std::string &room_uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->state_.view(room_uuid);
+}
+
 uint32_t Controller::version() {
   std::lock_guard<std::mutex> g(this->lock_);
   return this->state_.version;
@@ -122,6 +144,15 @@ void Controller::set_room_hidden(const std::string &uuid, bool hidden) {
   if (hidden ? !this->hidden_.insert(uuid).second : this->hidden_.erase(uuid) == 0)
     return;
   // Not rebuild_layout_(): this is not the worker, and that reads topology_.
+  this->apply_hidden_();
+  this->note_(Change::TOPOLOGY, "");
+}
+
+void Controller::set_hidden_rooms(const std::set<std::string> &uuids) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  if (this->hidden_ == uuids)
+    return;
+  this->hidden_ = uuids;
   this->apply_hidden_();
   this->note_(Change::TOPOLOGY, "");
 }
@@ -241,10 +272,14 @@ void Controller::leave(const std::string &room) {
 }
 
 void Controller::group_all(const std::string &c) {
-  State s = this->snapshot();
-  for (const auto &r : s.rooms)
-    if (s.eligibility(r.uuid, c).can_join)
-      this->join(r.uuid, c);
+  std::vector<std::string> rooms;
+  this->read([&](const State &s) {
+    for (const auto &r : s.rooms)
+      if (s.eligibility(r.uuid, c).can_join)
+        rooms.push_back(r.uuid);
+  });
+  for (const auto &r : rooms)
+    this->join(r, c);
 }
 
 void Controller::play_favorite(const std::string &c, const std::string &fav_id) {
@@ -571,21 +606,39 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
 }
 
 void Controller::rebuild_layout_() {
-  std::map<std::string, RoomState> old_rooms;
-  for (auto &r : this->state_.rooms)
-    old_rooms[r.uuid] = r;
-  std::map<std::string, GroupState> old_groups;
-  for (auto &g : this->state_.groups)
-    old_groups[g.coordinator] = g;
-
-  std::vector<RoomState> rooms;
-  std::vector<GroupState> groups;
+  // In the lists that are there: a second one of either does not fit in the RAM
+  // of a chip with no PSRAM, and a list that grows needs the old and the new
+  // block together.
+  auto &rooms = this->state_.rooms;
+  auto &groups = this->state_.groups;
+  auto list_of = [this](const std::string &household) {
+    auto it = this->topology_.find(household);
+    return it == this->topology_.end() ? nullptr : &it->second;
+  };
+  rooms.erase(std::remove_if(rooms.begin(), rooms.end(),
+                             [&](const RoomState &r) {
+                               const Topology *t = list_of(r.household_id);
+                               return t == nullptr || t->room(r.uuid) == nullptr;
+                             }),
+              rooms.end());
+  groups.erase(std::remove_if(groups.begin(), groups.end(),
+                              [&](const GroupState &g) {
+                                const Topology *t = list_of(g.household_id);
+                                return t == nullptr || std::none_of(t->groups.begin(), t->groups.end(), [&](const Group &x) {
+                                         return x.coordinator == g.coordinator;
+                                       });
+                              }),
+               groups.end());
+  size_t room_count = 0, group_count = 0;
+  for (const auto &hk : this->topology_) {
+    room_count += hk.second.rooms.size();
+    group_count += hk.second.groups.size();
+  }
+  rooms.reserve(room_count);
+  groups.reserve(group_count);
   for (const auto &hk : this->topology_) {
     for (const auto &r : hk.second.rooms) {
-      RoomState rs;
-      auto it = old_rooms.find(r.uuid);
-      if (it != old_rooms.end())
-        rs = it->second;
+      RoomState &rs = entry(rooms, &RoomState::uuid, r.uuid, hk.first);
       rs.uuid = r.uuid;
       rs.name = r.name;
       rs.label = strip_emoji(r.name);
@@ -594,7 +647,6 @@ void Controller::rebuild_layout_() {
       rs.group_id = r.group_id;
       rs.coordinator = r.coordinator;
       rs.is_coordinator = r.is_coordinator();
-      rooms.push_back(std::move(rs));
     }
   }
   std::sort(rooms.begin(), rooms.end(), [](const RoomState &a, const RoomState &b) {
@@ -602,16 +654,12 @@ void Controller::rebuild_layout_() {
   });
   for (const auto &hk : this->topology_) {
     for (const auto &gr : hk.second.groups) {
-      GroupState gs;
-      auto it = old_groups.find(gr.coordinator);
-      if (it != old_groups.end())
-        gs = it->second;
+      GroupState &gs = entry<GroupState>(groups, &GroupState::coordinator, gr.coordinator, hk.first);
       gs.coordinator = gr.coordinator;
       gs.id = gr.id;
       gs.household_id = hk.first;
       gs.members = gr.members;
       order_members(gs, rooms);
-      groups.push_back(std::move(gs));
     }
   }
   std::sort(groups.begin(), groups.end(), [](const GroupState &a, const GroupState &b) {
@@ -623,8 +671,6 @@ void Controller::rebuild_layout_() {
       exists |= g.coordinator == it->first;
     it = exists ? std::next(it) : this->raw_.erase(it);
   }
-  this->state_.rooms = std::move(rooms);
-  this->state_.groups = std::move(groups);
   this->apply_hidden_();
   this->note_(Change::TOPOLOGY, "");
 }
@@ -1347,14 +1393,26 @@ void Controller::poll_unsubscribed_() {
 }
 
 void Controller::log_state() {
-  State s = this->snapshot();
+  size_t rooms, groups, favorites;
+  this->read([&](const State &s) {
+    rooms = s.rooms.size();
+    groups = s.groups.size();
+    favorites = s.favorites.size();
+  });
   this->log_(LogLevel::INFO, "%u households, %u rooms, %u groups, %u favorites, %u subscriptions",
-             (unsigned) this->household_ip_.size(), (unsigned) s.rooms.size(), (unsigned) s.groups.size(),
-             (unsigned) s.favorites.size(), (unsigned) this->gena_.count());
-  for (const auto &g : s.groups) {
-    this->log_(LogLevel::INFO, "  [%s] %s %s vol %d%s  %s%s%s", g.display_name.c_str(), play_state_name(g.play_state),
-               source_name(g.source), g.group_volume, g.subscribed ? "" : " (polled)", g.title.c_str(),
-               g.artist.empty() ? "" : " - ", g.artist.c_str());
+             (unsigned) this->household_ip_.size(), (unsigned) rooms, (unsigned) groups, (unsigned) favorites,
+             (unsigned) this->gena_.count());
+  // One line at a time, and not with the lock: a log line can wait for the
+  // serial port. Only this thread adds or removes groups.
+  for (size_t i = 0; i < groups; i++) {
+    char line[320];
+    this->read([&](const State &s) {
+      const GroupState &g = s.groups[i];
+      snprintf(line, sizeof(line), "  [%s] %s %s vol %d%s  %s%s%s", g.display_name.c_str(),
+               play_state_name(g.play_state), source_name(g.source), g.group_volume, g.subscribed ? "" : " (polled)",
+               g.title.c_str(), g.artist.empty() ? "" : " - ", g.artist.c_str());
+    });
+    this->log_(LogLevel::INFO, "%s", line);
   }
 }
 

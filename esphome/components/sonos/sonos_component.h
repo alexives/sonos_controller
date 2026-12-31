@@ -20,7 +20,7 @@ namespace esphome::sonos {
 // task and hands its changes to the main loop (callbacks and triggers run
 // there, so LVGL calls are safe in them).
 //
-// The UI API is the controller: read with snapshot(), send commands with
+// The UI API is the controller: read with snapshot() or view(), send commands with
 // controller().play(...) etc.
 class SonosComponent : public Component {
  public:
