@@ -903,8 +903,10 @@ void Controller::read_favorites_(const std::string &household, const std::string
   bool ok = browse_favorites(
       ip,
       [&](int index, DidlItem &&item) {
-        if (index == 0)
+        if (index == 0) {  // also when the read starts over
           found.clear();
+          fits = true;
+        }
         if (!fits || !favorite_is_playable(item))
           return;
         if (found.size() == found.capacity()) {

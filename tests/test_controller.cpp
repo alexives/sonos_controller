@@ -1676,7 +1676,7 @@ void test_ram_regroup() {
   CHECK(r.group(lead).members.size() == 31);
   printf("    32 rooms: %zu/%ld bytes (largest block/peak)\n", u.largest, u.peak);
   // The message is 16 KB after the filter, and is read in steps of 4 KB.
-  CHECK(u.largest < 20000 && u.peak < 48000);
+  CHECK(u.largest < 20000 && u.peak < 38000);
 }
 
 // While one of these exists, the RAM is short for every step that needs
@@ -1921,6 +1921,54 @@ void test_short_of_memory_favorites() {
   CHECK(shown(K) == 16 && r.ctl.snapshot().favorites_for(K)[0]->title == "New 2");
 }
 
+// The RAM is short for a moment, and then the read starts over: the second one
+// counts, and not what the first one lacked.
+void test_short_of_memory_favorites_change_in_read() {
+  Rig r;
+  auto favs = favorites();
+  favs.insert(favs.begin(), {"FV:2/8", "Eight", "x-sonosapi-stream:s8"});
+  r.net.change_favorites_in_read(H1, favs);
+  static std::atomic<int> refused;
+  refused = 0;
+  memory_for_test = [](size_t block, size_t) { return block != 8 * sizeof(Favorite) || refused++ > 0; };
+  r.boot();
+  memory_for_test = nullptr;
+  CHECK(refused >= 2);  // once "no", then asked again
+  const State s = r.ctl.snapshot();
+  const auto f = s.favorites_for(K);
+  CHECK(f.size() == 7 && f[0]->id == "FV:2/8");
+}
+
+// The message of an event is gone when the controller works on the event.
+void test_ram_event_body() {
+  Rig r;
+  GenaClient client;
+  client.set_callback_host("127.0.0.1");
+  CHECK(client.start(0) && client.subscribe("10.0.0.3", Service::GROUP_RENDERING_CONTROL));
+  std::string sid;
+  auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (sid.empty() && std::chrono::steady_clock::now() < end)
+    client.poll(100, [&](GenaEvent &ev) { sid = ev.sid; });
+  CHECK(!sid.empty());
+  const std::string body = "<propertyset>" + std::string(30000, ' ') +
+                           "<property><GroupVolume>40</GroupVolume></property></propertyset>";
+  const int fd = fake::connect_local(client.port());
+  fake::send_text(fd, "NOTIFY / HTTP/1.1\r\nSID: " + sid + "\r\nContent-Length: " + std::to_string(body.size()) +
+                          "\r\n\r\n" + body);
+  long in_use = -1;
+  bool read = false;
+  const Used u = measure([&] {
+    client.poll(1000, [&](GenaEvent &ev) {
+      in_use = t_heap.now;
+      read = ev.kept == body.size() && ev.property("GroupVolume") == "40";
+    });
+  });
+  ::close(fd);
+  CHECK(read && u.largest >= body.size());
+  CHECK(in_use >= 0 && in_use < 5000);
+  client.stop();
+}
+
 // The log and "group all" copy no list of rooms or groups.
 void test_ram_log_and_group_all() {
   Controller ctl(Rig::config());
@@ -1953,6 +2001,8 @@ const Test TESTS[] = {
     {"short_of_memory_no_answer", test_short_of_memory_no_answer},
     {"short_of_memory_household_gone", test_short_of_memory_household_gone},
     {"short_of_memory_favorites", test_short_of_memory_favorites},
+    {"short_of_memory_favorites_change_in_read", test_short_of_memory_favorites_change_in_read},
+    {"ram_event_body", test_ram_event_body},
     {"ram_log_and_group_all", test_ram_log_and_group_all},
     {"start", test_start},
     {"no_speakers_then_one", test_no_speakers_then_one},
