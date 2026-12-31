@@ -302,6 +302,7 @@ void Network::start_alarm(const std::string &coordinator, const std::string &id)
   s.alarm_id = id;
   s.state = "PLAYING";
   this->notify_change_(s, "AVTransport", "<r:AlarmRunning val=\"1\"/>");
+  this->notify_transport_(s);
 }
 
 void Network::end_alarm(const std::string &coordinator) {
@@ -310,6 +311,7 @@ void Network::end_alarm(const std::string &coordinator) {
   s.alarm = s.snooze = false;
   s.state = "STOPPED";
   this->notify_change_(s, "AVTransport", "<r:AlarmRunning val=\"0\"/><r:SnoozeRunning val=\"0\"/>");
+  this->notify_transport_(s);
 }
 
 void Network::play_track(const std::string &coordinator, size_t index) {
@@ -339,12 +341,89 @@ void Network::leave(const std::string &uuid) {
   this->leave_(this->speakers_.at(uuid));
 }
 
-void Network::reboot(const std::string &uuid) {
+void Network::join(const std::string &uuid, const std::string &to) {
   std::lock_guard<std::mutex> g(this->lock_);
+  const std::string coordinator = this->speakers_.at(to).coordinator;
+  if (this->speakers_.at(uuid).coordinator != coordinator)
+    this->join_(this->speakers_.at(uuid), coordinator);
+}
+
+void Network::set_mute(const std::string &uuid, bool mute) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(uuid);
+  s.mute = mute;
+  this->notify_volume_(s);
+  this->notify_group_volume_(s.coordinator);
+}
+
+void Network::play_queue(const std::string &uuid, std::vector<Track> queue, size_t index) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->coord_(this->speakers_.at(uuid));
+  s.uri = "x-rincon-queue:" + s.uuid + "#0";
+  s.meta = s.enqueued_uri = s.enqueued_meta = "";
+  s.queue = std::move(queue);
+  s.track = index;
+  s.state = "PLAYING";
+  this->notify_transport_(s);
+}
+
+void Network::forget_subscriptions_(const std::string &uuid) {
   this->subs_.erase(
       std::remove_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.uuid == uuid; }),
       this->subs_.end());
+}
+
+void Network::reboot(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->forget_subscriptions_(uuid);
   this->speakers_.at(uuid).boot_seq++;
+}
+
+void Network::power_off(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->forget_subscriptions_(uuid);
+  this->speakers_.at(uuid).dead = true;
+}
+
+void Network::power_on(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(uuid);
+  s.dead = s.alarm = s.snooze = false;
+  s.state = "STOPPED";
+  s.boot_seq++;
+  this->wake_.notify_all();  // a request that came before the power went ends now
+}
+
+void Network::set_ip(const std::string &uuid, const std::string &ip) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->speakers_.at(uuid).ip = ip;
+}
+
+void Network::swap_ips(const std::string &a, const std::string &b) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  std::swap(this->speakers_.at(a).ip, this->speakers_.at(b).ip);
+}
+
+std::vector<Favorite> Network::favorites(const std::string &household) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->houses_.at(household).favorites;
+}
+
+std::vector<Alarm> Network::alarms(const std::string &household) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->houses_.at(household).alarms;
+}
+
+bool Network::event_address(std::string &host, uint16_t &port) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (const auto &s : this->subs_) {
+    if (this->ended_(s))
+      continue;
+    host = s.host;
+    port = s.port;
+    return true;
+  }
+  return false;
 }
 
 void Network::send_topology(const std::string &household) {
@@ -393,6 +472,7 @@ int Network::group_volume_(const std::string &coordinator) {
 }
 
 void Network::leave_(Speaker &s) {
+  std::string rest = s.coordinator;  // the group that stays
   auto members = this->members_(s.coordinator);
   if (s.coordinator == s.uuid && members.size() > 1) {
     // The music stays with the others: one of them takes over.
@@ -408,13 +488,30 @@ void Network::leave_(Speaker &s) {
       if (m != &s)
         m->coordinator = heir->uuid;
     this->notify_transport_(*heir);
+    rest = heir->uuid;
   }
   s.coordinator = s.uuid;
   s.state = "STOPPED";
   s.uri = "x-rincon-queue:" + s.uuid + "#0";
+  s.meta = s.enqueued_uri = s.enqueued_meta = "";
   s.queue.clear();
   this->notify_topology_(s.household);
   this->notify_transport_(s);
+  this->notify_group_volume_(s.uuid);
+  if (rest != s.uuid)
+    this->notify_group_volume_(rest);
+}
+
+void Network::join_(Speaker &s, const std::string &coordinator) {
+  std::string to = coordinator;
+  if (this->members_(s.coordinator).size() > 1)
+    this->leave_(s);
+  s.coordinator = this->speakers_.at(to).coordinator;  // leave_() can give the group to another one
+  s.uri.clear();
+  s.meta = s.enqueued_uri = s.enqueued_meta = "";
+  s.queue.clear();
+  this->notify_topology_(s.household);
+  this->notify_group_volume_(s.coordinator);
 }
 
 std::string Network::topology_(const std::string &household) {
@@ -541,10 +638,22 @@ void Network::notify_(const Speaker &s, const std::string &service, const Vars &
   for (const auto &v : vars)
     body += "<e:property><" + v.first + ">" + esc(v.second) + "</" + v.first + "></e:property>";
   body += "</e:propertyset>";
-  for (const auto &sub : this->subs_)
-    if (sub.uuid == s.uuid && sub.service == service && !this->ended_(sub) &&
-        (this->only_sid_.empty() || this->only_sid_ == sub.sid))
-      this->out_.push_back({sub.sid, body, sub.uuid});
+  Speaker &from = this->speakers_.at(s.uuid);
+  for (auto &sub : this->subs_) {
+    if (sub.uuid != s.uuid || sub.service != service || this->ended_(sub) ||
+         (!this->only_sid_.empty() && this->only_sid_ != sub.sid))
+      continue;
+    Notify n{sub.sid, body, sub.uuid, sub.seq++};  // a lost event has a number too
+    const EventFault fault = from.faulty_events > 0 ? from.event_fault : EventFault::NONE;
+    from.faulty_events -= from.faulty_events > 0;
+    if (fault == EventFault::LOST)
+      continue;
+    if (fault == EventFault::LATE || fault == EventFault::OVERTAKEN)
+      n.not_before = steady_ms() + this->options.event_late_ms;
+    n.overtaken = fault == EventFault::OVERTAKEN;
+    n.twice = fault == EventFault::TWICE;
+    this->out_.push_back(std::move(n));
+  }
   this->wake_.notify_all();
 }
 
@@ -599,28 +708,48 @@ void Network::initial_event_(Speaker &s, const std::string &service, const std::
   this->only_sid_.clear();
 }
 
+std::deque<Network::Notify>::iterator Network::next_event_(const std::string &uuid, int64_t &due) {
+  const int64_t now = steady_ms();
+  std::vector<std::string> wait;  // subscriptions with a late event before this one
+  for (auto it = this->out_.begin(); it != this->out_.end(); ++it) {
+    if (!uuid.empty() && it->uuid != uuid)
+      continue;
+    if (it->not_before > now) {
+      due = due == 0 ? it->not_before : std::min(due, it->not_before);
+      if (!it->overtaken)
+        wait.push_back(it->sid);
+    } else if (std::find(wait.begin(), wait.end(), it->sid) == wait.end()) {
+      return it;
+    }
+  }
+  return this->out_.end();
+}
+
 // Threads of their own send the events, so that a speaker's own replies never
 // wait for the controller to read an event.
 void Network::send_loop_(const std::string &uuid) {
   std::unique_lock<std::mutex> g(this->lock_);
   while (true) {
-    auto next = this->out_.end();
-    this->wake_.wait(g, [&] {
-      next = std::find_if(this->out_.begin(), this->out_.end(),
-                          [&](const Notify &n) { return uuid.empty() || n.uuid == uuid; });
-      return this->stop_ || next != this->out_.end();
-    });
+    int64_t due = 0;
     if (this->stop_)
       return;
+    auto next = this->next_event_(uuid, due);
+    if (next == this->out_.end()) {
+      if (due == 0)
+        this->wake_.wait(g);
+      else
+        this->wake_.wait_for(g, std::chrono::milliseconds(std::max<int64_t>(1, due - steady_ms())));
+      continue;
+    }
     Notify n = std::move(*next);
     this->out_.erase(next);
     auto sub = std::find_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.sid == n.sid; });
-    if (sub == this->subs_.end())
+    if (sub == this->subs_.end() || this->ended_(*sub))
       continue;
     this->sending_++;
     std::string msg = "NOTIFY " + sub->path + " HTTP/1.1\r\nHOST: " + sub->host + ":" + std::to_string(sub->port) +
                       "\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: " + sub->sid +
-                      "\r\nSEQ: " + std::to_string(sub->seq++) + "\r\nCONTENT-LENGTH: " +
+                      "\r\nSEQ: " + std::to_string(n.seq) + "\r\nCONTENT-LENGTH: " +
                       std::to_string(n.body.size()) + "\r\nConnection: close\r\n\r\n" + n.body;
     const uint16_t port = sub->port;
     const std::string host = sub->host;
@@ -629,7 +758,7 @@ void Network::send_loop_(const std::string &uuid) {
     const int64_t t0 = steady_ms();
     size_t retried = 0, resent = 0;
     int64_t begin = t0;  // of this try
-    for (int64_t wait = 1000;; wait *= 2, retried++) {
+    for (int64_t wait = this->options.retry_ms;; wait *= 2, retried++) {
       const int64_t tried = steady_ms();
       int fd = connect_to(host, port, this->options.event_timeout_ms);
       if (fd >= 0) {
@@ -659,10 +788,15 @@ void Network::send_loop_(const std::string &uuid) {
         break;
       resent++;
       begin = steady_ms();
-      wait = 500;  // the loop doubles it
+      wait = this->options.retry_ms / 2;  // the loop doubles it
     }
     const int64_t took = steady_ms() - t0;
     g.lock();
+    if (n.twice) {
+      n.twice = false;
+      n.not_before = 0;
+      this->out_.push_front(n);
+    }
     this->sending_--;
     this->stats_.events++;
     this->stats_.largest_event = std::max(this->stats_.largest_event, n.body.size());
@@ -745,7 +879,11 @@ void Network::handle_client_(const std::string &uuid, int fd) {
     this->stats_.requests++;
     this->stats_.largest_reply = std::max(this->stats_.largest_reply, rp.body.size());
     if (rp.fault == Fault::HANG) {
-      this->wake_.wait(g, [&] { return this->stop_ || s.fault != Fault::HANG; });
+      auto over = [&] { return this->stop_ || s.fault != Fault::HANG; };
+      if (this->options.hang_ms > 0)
+        this->wake_.wait_for(g, std::chrono::milliseconds(this->options.hang_ms), over);
+      else
+        this->wake_.wait(g, over);
       return;
     }
   }
@@ -827,6 +965,9 @@ void Network::called_(Speaker &s, const std::string &action) {
 
 Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const Request &rq) {
   Reply rp;
+  // The ones that ended would stay in the list.
+  this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(), [this](const Sub &x) { return this->ended_(x); }),
+                    this->subs_.end());
   auto header = [&](const char *n) {
     auto it = rq.headers.find(n);
     return it == rq.headers.end() ? std::string() : it->second;
@@ -853,7 +994,7 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
                           (dash == std::string::npos ? 1200 : atoi(timeout.c_str() + dash + 1)) * int64_t{1000};
   if (!sid.empty()) {
     this->called_(s, "RENEW");
-    if (sub == this->subs_.end() || s.refuse_renew || this->ended_(*sub)) {
+    if (sub == this->subs_.end() || s.refuse_renew) {
       if (sub != this->subs_.end())
         this->subs_.erase(sub);
       rp.status = 412;
@@ -921,7 +1062,7 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
     }
     if (action == "SetVolume" || action == "SetMute") {
       if (action == "SetVolume")
-        s.volume = atoi(a("DesiredVolume").c_str());
+        s.volume = s.asked_volume = atoi(a("DesiredVolume").c_str());
       else
         s.mute = a("DesiredMute") == "1";
       this->notify_volume_(s);
@@ -949,6 +1090,8 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
     }
     if (action == "SetGroupVolume" || action == "SetGroupMute") {
       int want = atoi(a("DesiredVolume").c_str()), sum = 0;
+      if (action == "SetGroupVolume")
+        s.asked_group_volume = want;
       for (Speaker *m : members) {
         if (!this->volume_snapshot_.count(m->uuid))
           this->volume_snapshot_[m->uuid] = m->volume;
@@ -1034,13 +1177,7 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
       auto to = this->speakers_.find(uri.substr(9));
       if (to == this->speakers_.end() || to->second.household != s.household)
         return fault(402);
-      if (this->members_(s.coordinator).size() > 1)
-        this->leave_(s);
-      s.coordinator = to->second.coordinator;
-      s.uri.clear();
-      s.queue.clear();
-      this->notify_topology_(s.household);
-      this->notify_group_volume_(s.coordinator);
+      this->join_(s, to->first);
       return ok({});
     }
     s.uri = uri;
@@ -1139,6 +1276,7 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
     s.snooze_duration = a("Duration");
     s.state = "STOPPED";
     this->notify_change_(s, "AVTransport", "<r:SnoozeRunning val=\"1\"/>");
+    this->notify_transport_(s);
     return rp;
   } else {
     return fault(401);

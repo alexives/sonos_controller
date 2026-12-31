@@ -41,6 +41,17 @@ enum class Fault {
   HANG,  // no reply until the fault goes away
 };
 
+// What happens to an event on its way. A real speaker waits 15 s for a reply,
+// then sends the event again (tools/event_wait.py), so TWICE is what a lost
+// reply does.
+enum class EventFault {
+  NONE,
+  LATE,       // Options::event_late_ms later, and the ones after it wait for it
+  OVERTAKEN,  // the same, but the ones after it do not wait: an old event after a new one
+  LOST,
+  TWICE,      // the same event again, with the same number
+};
+
 struct Speaker {
   // Set before start().
   std::string uuid, ip, name, household;
@@ -71,8 +82,11 @@ struct Speaker {
   std::string fault_action;  // only this action; empty: every action
   bool refuse_subscribe = false, refuse_renew = false, mute_events = false;
   std::string grant;  // the TIMEOUT it answers; empty: the one that was asked for
+  EventFault event_fault = EventFault::NONE;
+  int faulty_events = 0;  // so many events from now on have event_fault
 
   std::vector<std::string> calls;  // actions, SUBSCRIBE (new ones only), RENEW and UNSUBSCRIBE, in order
+  int asked_volume = -1, asked_group_volume = -1;  // the last values that SetVolume and SetGroupVolume gave
   int count(const std::string &action) const;
 
   bool hidden() const { return !this->pair_of.empty() || !this->satellite_of.empty(); }
@@ -91,10 +105,13 @@ struct Options {
   // (lwIP) ignores it, and the speaker's system tries again after 1, 2, 4 s.
   // True: a reset connection is tried again at those times.
   bool retry_reset = false;
+  int retry_ms = 1000;  // the first of those times
   // A real speaker sends an event again 4 s after it gave up (seen
   // 2026-12-30; not known: how often, and if later events wait for it. Here:
   // once, and they wait). 0: no second try.
   int resend_after_ms = 0;
+  int event_late_ms = 100;      // EventFault::LATE and OVERTAKEN
+  int hang_ms = 0;              // Fault::HANG closes the connection after this time; 0: when the fault goes away
   int reply_delay_ms = 0;       // before each reply
   bool art = true;              // songs and favorites have a picture (which no fake speaker serves)
                                 // false: only favorites with a full address have one
@@ -148,6 +165,23 @@ class Network {
   void reboot(const std::string &uuid);
   void send_topology(const std::string &household);
   void leave(const std::string &uuid);  // from another app; a coordinator hands its group on
+  void join(const std::string &uuid, const std::string &to);  // the group of `to`, from another app
+  void set_mute(const std::string &uuid, bool mute);
+  // A new queue for the group of this speaker, which plays the song `index`.
+  void play_queue(const std::string &uuid, std::vector<Track> queue, size_t index);
+  // No answer and no event from now on. It forgets its subscriptions.
+  void power_off(const std::string &uuid);
+  // It starts again, stopped, and in the same group. No event goes out, as with reboot().
+  void power_on(const std::string &uuid);
+  // The addresses that a router gives. The speakers keep their subscriptions.
+  // No event goes out; send_topology() tells the others.
+  void set_ip(const std::string &uuid, const std::string &ip);
+  void swap_ips(const std::string &a, const std::string &b);
+
+  std::vector<Favorite> favorites(const std::string &household);
+  std::vector<Alarm> alarms(const std::string &household);
+  // Where the events go, from any subscription. False: there is none.
+  bool event_address(std::string &host, uint16_t &port);
 
   size_t subscriptions();  // without the ones that ended
   // Of one subscription on it, for this service ("AVTransport"; empty: any). Empty: none.
@@ -166,6 +200,10 @@ class Network {
   };
   struct Notify {
     std::string sid, body, uuid;
+    uint32_t seq;
+    int64_t not_before = 0;  // steady clock
+    bool overtaken = false;  // later events do not wait for it
+    bool twice = false;
   };
   struct House {
     std::vector<Favorite> favorites, next_favorites;
@@ -197,6 +235,9 @@ class Network {
   Reply soap_(Speaker &s, const std::string &service, const std::string &action, const std::string &body);
   Reply subscribe_(Speaker &s, const std::string &service, const Request &rq);
   void send_loop_(const std::string &uuid);  // the events of this speaker; empty: of all
+  // The next event that send_loop_() can send now, or the end of out_; `due`
+  // is then the time of the first one that is late.
+  std::deque<Notify>::iterator next_event_(const std::string &uuid, int64_t &due);
 
   void called_(Speaker &s, const std::string &action);
   bool ended_(const Sub &s) const { return this->options.clock && this->options.clock() >= s.ends_ms; }
@@ -204,6 +245,8 @@ class Network {
   std::vector<Speaker *> members_(const std::string &coordinator);
   int group_volume_(const std::string &coordinator);
   void leave_(Speaker &s);
+  void join_(Speaker &s, const std::string &coordinator);
+  void forget_subscriptions_(const std::string &uuid);
   std::string topology_(const std::string &household);
   std::string track_meta_(const Speaker &s);
   std::string actions_(const Speaker &s);
