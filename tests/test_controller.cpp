@@ -128,6 +128,13 @@ namespace {
 
 std::atomic<int64_t> g_now{1000000};
 int64_t test_clock() { return g_now; }
+int64_t real_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+// The same clock, but it runs: for hold(). Set g_started first.
+std::atomic<int64_t> g_started{0};
+int64_t running_clock() { return g_now + real_ms() - g_started; }
 
 const std::string H1 = "Sonos_H1", H2 = "Sonos_H2";
 // Rooms of the first household: Kitchen and Bath are one group, Den is a
@@ -145,6 +152,10 @@ std::vector<fake::Favorite> favorites() {
           {"FV:2/7", "Seven", "x-sonosapi-stream:s7"}};
 }
 
+struct TwoHouseholds {
+  int players;  // in each
+};
+
 struct Rig {
   fake::Network net;
   Controller ctl;
@@ -152,6 +163,10 @@ struct Rig {
   std::vector<std::string> log;
   std::map<std::string, int> asked;  // address -> requests, also to a dead speaker
   std::string not_sent;              // requests to this address fail on this side
+  std::vector<std::string> uuids;    // of a large home
+  // How far a request moves the clock: with an answer, and without one.
+  int64_t answer_ms = 0, silence_ms = 0;
+  std::function<void()> on_request;  // before each one
 
   static ControllerConfig config() {
     ControllerConfig c;
@@ -164,6 +179,13 @@ struct Rig {
   explicit Rig(int players) : ctl(config()) {
     net.options.full_topology = true;
     fake::add_large(net, players, 1);
+    begin();
+  }
+  // Two households, each with that many rooms. Their subscriptions end when
+  // nobody renews them.
+  explicit Rig(TwoHouseholds size) : ctl(config()) {
+    uuids = fake::add_large(net, size.players, 2);
+    net.options.clock = test_clock;
     begin();
   }
   Rig() : ctl(config()) {
@@ -189,12 +211,15 @@ struct Rig {
     net.start();
     set_http_route_for_test([this](std::string &host, uint16_t &port) {
       this->asked[host]++;
+      if (this->on_request)
+        this->on_request();
       if (host == this->not_sent) {
         host = "none";
         return true;
       }
       port = this->net.port_of(host);
       host = "127.0.0.1";
+      g_now += port != 0 ? this->answer_ms : this->silence_ms;
       return port != 0;
     });
     clock_for_test = test_clock;
@@ -239,6 +264,25 @@ struct Rig {
     changes.clear();
   }
   void advance(int64_t ms) { g_now += ms; }
+  // Every subscription is due, and the next steps have no other work: the full
+  // read was a moment ago. Only if the clock stood still in boot().
+  void to_renewals() {
+    advance(1139 * 1000);
+    step();
+    settle();
+    net.take_calls();
+    advance(2000);
+  }
+  // Steps until this many renewals arrived, or 1000 times. Returns the steps.
+  int renew(int renewals) {
+    int steps = 0;
+    for (; renewals > 0 && steps < 1000; steps++) {
+      step();
+      for (const auto &c : net.take_calls())
+        renewals -= c == "RENEW";
+    }
+    return steps;
+  }
   // Moves the clock in small steps until `ok` is true. Returns the seconds, or
   // -1 after `max_s`.
   template<typename F> int wait(int max_s, F ok, int step_s = 2) {
@@ -558,17 +602,257 @@ void test_renewal() {
   r.boot();
   size_t n = r.ctl.subscription_count();
   r.advance(1141 * 1000);  // a minute before the 20 minutes end
-  r.step();
+  r.renew(static_cast<int>(n));
   r.settle();
   CHECK(r.ctl.subscription_count() == n && r.net.subscriptions() == n && !r.logged("Lost the"));
+}
+
+const int LARGE = 32, LARGE_SUBS = 2 * (3 * LARGE + 3);
+
+// A command that arrives in the middle of the renewals runs after a few of them.
+void test_renewal_command() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.to_renewals();
+  int requests = 0;
+  std::vector<std::string> before;
+  r.on_request = [&] {
+    if (++requests == 10) {
+      before = r.net.take_calls();
+      r.ctl.pause(r.uuids[0]);
+    }
+  };
+  for (int i = 0; i < 20 && r.count(r.uuids[0], "Pause") == 0; i++)
+    r.step();
+  CHECK(before == std::vector<std::string>(9, "RENEW"));
+  const auto calls = r.net.take_calls();
+  const auto waited = std::find(calls.begin(), calls.end(), "Pause") - calls.begin();
+  printf("  %d renewals between the command and its request\n", static_cast<int>(waited));
+  CHECK(waited >= 1 && waited <= 4 && calls.size() < 20);
+  r.on_request = nullptr;
+  r.renew(LARGE_SUBS - 9 - static_cast<int>(std::count(calls.begin(), calls.end(), "RENEW")));
+  CHECK(r.net.subscriptions() == LARGE_SUBS && !r.logged("Lost the"));
+}
+
+// An event too, and no step waits for one while renewals are left.
+void test_renewal_event() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.to_renewals();
+  r.step();
+  int fd = fake::connect_local(r.ctl.event_port());
+  fake::send_text(fd, "NOTIFY /notify/1 HTTP/1.1\r\nSID: uuid:other\r\nContent-Length: 0\r\n\r\n");
+  // The system can need a moment to hand the connection over.
+  std::string reply;
+  for (int i = 0; i < 20 && reply.empty(); i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    r.step();
+    reply = fake::read_all(fd, 10);
+  }
+  ::close(fd);
+  CHECK(reply.find(" 412 ") != std::string::npos);
+  const int done = static_cast<int>(r.net.take_calls().size());
+  CHECK(done < LARGE_SUBS / 2);
+  const int64_t t0 = real_ms();
+  const int steps = r.renew(LARGE_SUBS - done);
+  const int64_t ms = real_ms() - t0;
+  printf("  %d steps in %lld ms\n", steps, static_cast<long long>(ms));
+  CHECK(steps == (LARGE_SUBS - done + 3) / 4 && ms < steps * 200);
+}
+
+// Each reply takes 50 ms, and a full read comes just before the renewals: all
+// are still in time, again and again.
+void test_renewal_in_time() {
+  Rig r(TwoHouseholds{LARGE});
+  r.answer_ms = 50;
+  r.boot();
+  CHECK(r.net.subscriptions() == LARGE_SUBS);
+  int64_t due = g_now + 1139 * 1000;
+  for (int round = 1; round <= 4; round++) {
+    r.net.take_calls();
+    g_now = due;
+    const int steps = r.renew(LARGE_SUBS);
+    printf("  round %d: %d steps, %lld ms\n", round, steps, static_cast<long long>(g_now - due));
+    CHECK(steps < 1000);
+    CHECK(r.ctl.subscription_count() == LARGE_SUBS && r.net.subscriptions() == LARGE_SUBS);
+    due = g_now + 1139 * 1000;
+  }
+  CHECK(!r.logged("Lost the") && r.count(r.uuids[0], "SUBSCRIBE") + r.count(r.uuids[1], "SUBSCRIBE") <= 9);
+}
+
+// A slow speaker: a step does not wait for four of its replies.
+void test_renewal_slow() {
+  Rig r;
+  r.boot();
+  r.to_renewals();
+  r.answer_ms = 150;
+  r.step();
+  CHECK(r.net.take_calls() == std::vector<std::string>(2, "RENEW"));
+  r.answer_ms = 3000;
+  r.step();
+  CHECK(r.net.take_calls() == std::vector<std::string>(1, "RENEW"));
+}
+
+// Speakers that do not answer: 4 s each, and the others stay in time.
+void test_renewal_silent() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.to_renewals();
+  r.answer_ms = 50;
+  r.silence_ms = 4000;
+  std::set<std::string> gone;
+  for (size_t i = 5; i < 2 * LARGE; i += 6) {
+    gone.insert(r.net.get(r.uuids[i]).ip);
+    r.net.with(r.uuids[i], [](fake::Speaker &s) { s.dead = true; });
+  }
+  CHECK(gone.size() == 10);
+  r.asked.clear();
+  const size_t left = LARGE_SUBS - 3 * gone.size();
+  const int64_t t0 = g_now;
+  int64_t longest = 0;
+  size_t renewed = 0;
+  std::map<std::string, int> asked;
+  for (int i = 0; i < 200 && renewed < left; i++) {
+    const int64_t t = g_now;
+    r.step();
+    for (const auto &c : r.net.take_calls())
+      renewed += c == "RENEW";
+    if (renewed < left) {  // the poll of the lost ones comes after the last renewal
+      longest = std::max<int64_t>(longest, g_now - t);
+      asked = r.asked;
+    }
+  }
+  printf("  %lld ms, the longest step %lld ms\n", static_cast<long long>(g_now - t0), static_cast<long long>(longest));
+  CHECK(renewed == left && r.ctl.subscription_count() == left);
+  CHECK(longest < 4200);  // one of them in a step
+  for (const auto &ip : gone)
+    CHECK(asked[ip] == 1);
+  size_t lost = 0;
+  for (const auto &l : r.log)
+    lost += l.find("Lost the") != std::string::npos;
+  CHECK(lost == 3 * gone.size());
+}
+
+// An offline room gets no renewal, and its subscriptions are gone here.
+void test_renewal_offline() {
+  Rig r;
+  r.boot();
+  const size_t before = r.ctl.subscription_count();
+  r.to_renewals();
+  SsdpNotify n;
+  n.uuid = D;
+  n.ip = "10.0.0.3";
+  n.alive = false;
+  ControllerTest::ssdp(r.ctl, n);
+  r.asked.clear();
+  r.renew(static_cast<int>(before) - 3);
+  CHECK(r.asked["10.0.0.3"] == 0 && r.ctl.subscription_count() == before - 3 && !r.group(D).subscribed);
+  n.alive = true;
+  ControllerTest::ssdp(r.ctl, n);
+  r.step();
+  CHECK(r.ctl.subscription_count() == before && r.group(D).subscribed);
+}
+
+// One speaker refuses its renewals: only its own subscriptions are lost.
+void test_renewal_refused() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.to_renewals();
+  const std::string gone = r.uuids[40];
+  r.net.with(gone, [](fake::Speaker &s) { s.refuse_renew = true; });
+  r.renew(LARGE_SUBS);
+  CHECK(r.ctl.subscription_count() == LARGE_SUBS - 3 && r.net.subscriptions() == LARGE_SUBS - 3);
+  for (const auto &g : r.ctl.snapshot().groups)
+    CHECK(g.subscribed == (g.coordinator != gone));
+  r.advance(60000);
+  r.step();
+  CHECK(r.net.subscriptions() == LARGE_SUBS && r.group(gone).subscribed);
+}
+
+// Nothing goes out while the controller holds, and the rest is renewed after it.
+void test_renewal_hold() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.to_renewals();
+  g_started = real_ms();
+  clock_for_test = running_clock;
+  std::atomic<bool> run{true};
+  std::atomic<int> requests{0};
+  r.on_request = [&] { requests++; };
+  std::thread worker([&] {
+    while (run)
+      r.ctl.step();
+  });
+  const int64_t end = real_ms() + 20000;
+  while (requests < 10 && real_ms() < end)
+    std::this_thread::yield();
+  CHECK(r.ctl.hold(true));
+  const int held = requests;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(requests == held && held < LARGE_SUBS);
+  r.ctl.hold(false);
+  while (requests < LARGE_SUBS && real_ms() < end)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  run = false;
+  worker.join();
+  r.on_request = nullptr;
+  CHECK(requests == LARGE_SUBS);
+  CHECK(r.ctl.subscription_count() == LARGE_SUBS && !r.logged("Lost the"));
+}
+
+// Some are renewed and some are not: stop() ends them all.
+void test_renewal_stop() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.to_renewals();
+  r.step();
+  r.step();
+  CHECK(r.net.take_calls().size() == 8);
+  r.ctl.stop();
+  CHECK(r.ctl.subscription_count() == 0 && r.net.subscriptions() == 0);
+  CHECK(r.net.take_calls() == std::vector<std::string>(LARGE_SUBS, "UNSUBSCRIBE"));
+}
+
+// The speaker decides how long a subscription lasts. An answer that is no
+// number means the time that was asked for.
+void test_renewal_granted_time() {
+  Rig r;
+  r.net.options.clock = test_clock;
+  r.net.with(D, [](fake::Speaker &s) { s.grant = "Second-100"; });
+  r.net.with(L, [](fake::Speaker &s) { s.grant = "infinite"; });
+  r.boot();
+  const auto renewals = [&](const std::string &uuid) { return r.count(uuid, "RENEW"); };
+  r.advance(79000);
+  r.step();
+  CHECK(renewals(D) == 0);
+  r.advance(1000);  // 80 % of 100 s
+  r.step();
+  CHECK(renewals(D) == 3 && renewals(L) == 0);
+  r.advance(79000);
+  r.step();
+  CHECK(renewals(D) == 3);
+  r.advance(1000);
+  r.step();
+  CHECK(renewals(D) == 6);
+  // 160 s are over. Den is renewed on the way to the 1140 s of the others.
+  for (int t = 240; t < 1140; t += 80) {
+    r.advance(80000);
+    r.step();
+  }
+  CHECK(renewals(L) == 0);
+  r.advance(20000);  // 1140 s
+  for (int i = 0; i < 8; i++)
+    r.step();
+  CHECK(renewals(L) == 3 && r.net.subscriptions() == r.ctl.subscription_count() && !r.logged("Lost the"));
 }
 
 void test_lost_subscription() {
   Rig r;
   r.boot();
+  const size_t all = r.ctl.subscription_count();
   r.net.with(K, [](fake::Speaker &s) { s.refuse_renew = s.refuse_subscribe = true; });
   r.advance(1141 * 1000);
-  r.step();
+  r.renew(static_cast<int>(all));
   CHECK(r.logged("Lost the AVTransport subscription on 10.0.0.1") && !r.group(K).subscribed);
   CHECK(r.group(D).subscribed);
   r.settle();
@@ -832,11 +1116,6 @@ void test_errors_stay_online() {
   CHECK(r.count(D, "GetVolume") > asked + 1);
 }
 
-int64_t real_ms() {
-  using namespace std::chrono;
-  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-}
-
 // The full read asks a speaker that hangs once, not 9 times (36 s).
 void test_full_read_hanging() {
   Rig r;
@@ -885,11 +1164,12 @@ void test_two_dead_rooms() {
 void test_dead_subscriptions() {
   Rig r;
   r.boot();
+  const int others = static_cast<int>(r.ctl.subscription_count()) - 3;
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
   r.asked.clear();
   r.advance(1141 * 1000);  // everything is due
-  r.step();
-  printf("  %d requests in the step\n", r.asked["10.0.0.3"]);
+  r.renew(others);
+  printf("  %d requests during the renewals\n", r.asked["10.0.0.3"]);
   CHECK(r.asked["10.0.0.3"] >= 3 && r.asked["10.0.0.3"] <= 5);
   CHECK(!r.group(D).subscribed && r.group(K).subscribed);
   CHECK(r.wait(20, [](const State &s) { return !s.room(D)->online; }) > 0);
@@ -1000,7 +1280,7 @@ void test_renewal_lost_once() {
   r.settle();
   r.net.with(B, [](fake::Speaker &s) { s.dead = true; });  // the household is read from it
   r.advance(2000);
-  r.step();
+  r.renew(static_cast<int>(before) - 4);
   CHECK(r.ctl.subscription_count() == before - 4 && r.room(B).online);
   r.net.with(B, [](fake::Speaker &s) { s.dead = false; });
   CHECK(r.wait(8, [&](const State &) { return r.ctl.subscription_count() == before; }, 1) > 0);
@@ -1024,15 +1304,11 @@ void test_renewal_not_sent() {
   r.boot();
   r.settle();
   size_t before = r.ctl.subscription_count();
-  // Only the renewals are due in this step: a full read a moment ago.
-  r.advance(1139 * 1000);
-  r.step();
-  r.settle();
+  r.to_renewals();
   CHECK(r.ctl.subscription_count() == before);
   r.not_sent = "10.0.0.3";
-  r.advance(2000);
   r.asked.clear();
-  r.step();
+  r.renew(static_cast<int>(before) - 3);
   CHECK(r.asked["10.0.0.3"] >= 3);  // each one is tried
   CHECK(r.room(D).online && !r.logged("does not answer"));
 }
@@ -2149,6 +2425,16 @@ const Test TESTS[] = {
     {"favorites_change_in_read", test_favorites_change_in_read},
     {"alarm", test_alarm},
     {"renewal", test_renewal},
+    {"renewal_command", test_renewal_command},
+    {"renewal_event", test_renewal_event},
+    {"renewal_in_time", test_renewal_in_time},
+    {"renewal_slow", test_renewal_slow},
+    {"renewal_silent", test_renewal_silent},
+    {"renewal_offline", test_renewal_offline},
+    {"renewal_refused", test_renewal_refused},
+    {"renewal_hold", test_renewal_hold},
+    {"renewal_stop", test_renewal_stop},
+    {"renewal_granted_time", test_renewal_granted_time},
     {"lost_subscription", test_lost_subscription},
     {"unreadable_event", test_unreadable_event},
     {"unknown_event", test_unknown_event},

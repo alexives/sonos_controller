@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,6 +58,7 @@ void parse_notify_body(const std::string &body, GenaEvent &ev);
 class GenaClient {
  public:
   using Callback = std::function<void(GenaEvent &)>;
+  using Lost = std::function<void(const std::string &ip, Service)>;
 
   // Opens the NOTIFY server. Port 0 picks a free port.
   bool start(uint16_t port = 0);
@@ -81,12 +83,18 @@ class GenaClient {
   void drop(const std::string &ip);
   bool is_subscribed(const std::string &ip, Service service) const;
 
-  // Handles waiting NOTIFY messages (up to `timeout_ms`) and renews
-  // subscriptions that are due. A failed renewal drops the subscription and
-  // calls `on_lost`, so the caller can fall back to polling. No answer drops
-  // all subscriptions on that speaker: each call can wait 4 s.
-  void poll(int timeout_ms, const Callback &on_event,
-            const std::function<void(const std::string &ip, Service)> &on_lost = nullptr);
+  // Handles waiting NOTIFY messages (up to `timeout_ms`), then renews a few
+  // of the subscriptions that are due, the oldest first. The rest waits for
+  // the next call, so that the caller can do other work in between; until all
+  // are renewed, a call does not wait for messages.
+  // A failed renewal drops the subscription and calls `on_lost`, so the caller
+  // can fall back to polling. No answer drops all subscriptions on that
+  // speaker and ends the call: each request can wait 4 s. The speakers in
+  // `offline` get no request: what is due on them is dropped.
+  // Returns true when no renewal is left and every speaker answered: there is
+  // time for other work that can wait for a speaker.
+  bool poll(int timeout_ms, const Callback &on_event, const Lost &on_lost = nullptr,
+            const std::set<std::string> &offline = {});
 
   size_t count() const { return this->subs_.size(); }
   std::vector<std::pair<std::string, Service>> subscriptions() const {
@@ -105,7 +113,14 @@ class GenaClient {
     int timeout_s;
     int64_t renew_at_ms;
   };
+  // All are due a minute early. 200 subscriptions with 50 ms for each reply
+  // take 10 s of that.
+  static constexpr int RENEW_CALLS = 4;  // in one poll()
+  static constexpr int RENEW_MS = 200;   // no new one after this time
+
+  Sub *next_due_();  // nullptr: none
   bool renew_(Sub &sub, bool &answered);
+  bool renew_some_(const Lost &on_lost, const std::set<std::string> &offline);
 
   HttpServer server_;
   std::string callback_host_;

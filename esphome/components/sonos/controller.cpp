@@ -398,7 +398,7 @@ void Controller::step() {
 
   this->run_commands_();
 
-  this->gena_.poll(
+  const bool renewed = this->gena_.poll(
       200, [this](GenaEvent &ev) { this->handle_event_(ev); },
       [this](const std::string &ip, Service svc) {
         this->log_(LogLevel::WARN, "Lost the %s subscription on %s; polling", service_info(svc).name, ip.c_str());
@@ -415,10 +415,13 @@ void Controller::step() {
         // One lost request takes all of them away, and some have no poll.
         if (this->silent_ips_.count(ip))
           this->last_resubscribe_ = now_ms() - 60000 + 5000;
-      });
+      },
+      this->offline_ips_());
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
-  // One of them: each can wait for a speaker, and commands run in between.
-  if (!this->retry_layout_() && !this->run_recovery_())
+  // One of the four: each can wait for a speaker, and commands run in between.
+  // The renewals come first, also before the poll and the 60 s check below: a
+  // late one loses its subscription.
+  if (renewed && !this->retry_layout_() && !this->run_recovery_())
     this->probe_();
 
   now = now_ms();
@@ -427,11 +430,11 @@ void Controller::step() {
     this->log_(LogLevel::WARN, "Could not read an event; reading the state again in 5 s");
     this->last_discovery_ = now - this->cfg_.discovery_interval_ms + 5000;
   }
-  if (now - this->last_poll_ >= static_cast<int64_t>(this->cfg_.poll_interval_ms)) {
+  if (renewed && now - this->last_poll_ >= static_cast<int64_t>(this->cfg_.poll_interval_ms)) {
     this->poll_unsubscribed_();
     this->last_poll_ = now_ms();
   }
-  if (now - this->last_resubscribe_ >= 60000) {
+  if (renewed && now - this->last_resubscribe_ >= 60000) {
     this->sync_subscriptions_();
     this->last_resubscribe_ = now_ms();
   }

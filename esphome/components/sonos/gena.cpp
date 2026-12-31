@@ -143,8 +143,8 @@ bool GenaClient::is_subscribed(const std::string &ip, Service service) const {
   return false;
 }
 
-void GenaClient::poll(int timeout_ms, const Callback &on_event,
-                      const std::function<void(const std::string &, Service)> &on_lost) {
+bool GenaClient::poll(int timeout_ms, const Callback &on_event, const Lost &on_lost,
+                      const std::set<std::string> &offline) {
   auto choose = [this](const std::map<std::string, std::string> &headers) -> BodyFilter {
     auto sid = headers.find("sid");
     for (const auto &s : this->subs_)
@@ -159,7 +159,7 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
       return s.ip == ip || (sid != headers.end() && s.sid == sid->second);
     });
   };
-  this->server_.poll(timeout_ms, [&](HttpRequest &req) {
+  this->server_.poll(this->next_due_() != nullptr ? 0 : timeout_ms, [&](HttpRequest &req) {
     if (req.method != "NOTIFY")
       return 405;
     std::string sid = req.headers.count("sid") ? req.headers.at("sid") : "";
@@ -182,30 +182,46 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
     return 412;  // unknown SID: Precondition Failed, the speaker drops it
   }, choose, is_known);
 
-  int64_t now = now_ms();
-  for (size_t i = 0; i < this->subs_.size();) {
-    Sub &s = this->subs_[i];
-    bool answered = true;
-    if (now >= s.renew_at_ms && !this->renew_(s, answered)) {
-      const std::string ip = s.ip;
-      const Service svc = s.service;
-      std::vector<Service> lost;
-      for (auto it = this->subs_.begin(); it != this->subs_.end();) {
-        if (it->ip == ip && (!answered || it->service == svc)) {
-          lost.push_back(it->service);
-          it = this->subs_.erase(it);
-        } else {
-          ++it;
-        }
-      }
-      if (on_lost)
-        for (Service l : lost)
-          on_lost(ip, l);
-      i = 0;  // the ones before it are renewed or not due
-      continue;
+  return this->renew_some_(on_lost, offline);
+}
+
+GenaClient::Sub *GenaClient::next_due_() {
+  auto first = std::min_element(this->subs_.begin(), this->subs_.end(),
+                                [](const Sub &x, const Sub &y) { return x.renew_at_ms < y.renew_at_ms; });
+  return first != this->subs_.end() && now_ms() >= first->renew_at_ms ? &*first : nullptr;
+}
+
+bool GenaClient::renew_some_(const Lost &on_lost, const std::set<std::string> &offline) {
+  const int64_t end = now_ms() + RENEW_MS;
+  for (int calls = 0; calls < RENEW_CALLS && now_ms() < end;) {
+    Sub *s = this->next_due_();
+    if (s == nullptr)
+      break;
+    const std::string ip = s->ip;
+    const Service svc = s->service;
+    const bool ask = !offline.count(ip);
+    bool answered = false;
+    if (ask) {
+      calls++;
+      if (this->renew_(*s, answered))
+        continue;
     }
-    i++;
+    std::vector<Service> lost;
+    for (auto it = this->subs_.begin(); it != this->subs_.end();) {
+      if (it->ip == ip && (!answered || it->service == svc)) {
+        lost.push_back(it->service);
+        it = this->subs_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (on_lost)
+      for (Service l : lost)
+        on_lost(ip, l);
+    if (ask && !answered)
+      return false;
   }
+  return this->next_due_() == nullptr;
 }
 
 }  // namespace sonos_core
