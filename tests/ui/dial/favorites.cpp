@@ -216,6 +216,64 @@ UI_TEST(favorites_hidden_one) {
   CHECK(at("Night", "2 of 3"));
 }
 
+std::string uri(int n) { return "x-sonosapi-stream:s" + std::to_string(n) + "?sid=254"; }
+
+// The order of the user: at once in an open list, and each with its picture.
+UI_TEST(favorites_order) {
+  CHECK(home());
+  CHECK(three());
+  const std::string morning = art(0), night = art(2);
+  give_picture(morning, 0xF800);
+  give_picture(night, 0x001F);
+  swipe_up();
+  CHECK(at("Morning", "1 of 4"));
+  change([](auto &v) { v.favorite_order = {uri(3), uri(1), uri(2)}; });
+  CHECK(at("Night", "1 of 4"));
+  CHECK(art(0) == night && art(1) == morning);
+  CHECK(t->until([] { return images().size() == 2; }));
+  for (const auto &[x, src] : images())
+    CHECK(src == picture_of(x == 72 ? night : morning));
+  t->picture("favorites_order");
+  t->turn(2);
+  CHECK(at("Evening", "3 of 4"));
+  t->press();
+  CHECK(t->until([] { return t->net.get(K).uri == uri(2); }));
+}
+
+// A new one is the last, and a hidden one has its place again.
+UI_TEST(favorites_order_new_and_hidden) {
+  CHECK(home());
+  CHECK(three());
+  change([](auto &v) { v.favorite_order = {uri(3), uri(2), uri(1)}; });
+  CHECK(favorites({radio("4", "Noon"), radio("1", "Morning"), radio("2", "Evening"), radio("3", "Night")}));
+  change([](auto &v) { v.hidden_favorites = {uri(2)}; });
+  swipe_up();
+  CHECK(at("Night", "1 of 4"));
+  t->turn(1);
+  CHECK(at("Morning", "2 of 4"));
+  t->turn(1);
+  CHECK(at("Noon", "3 of 4"));
+  change([](auto &v) { v.hidden_favorites.clear(); });
+  t->turn(-1);
+  CHECK(at("Evening", "2 of 5"));
+}
+
+UI_TEST(favorites_order_of_seventy) {
+  CHECK(home());
+  std::vector<fake::Favorite> list;
+  for (int i = 1; i <= 70; i++)
+    list.push_back(radio(std::to_string(i), "Fav " + std::to_string(i)));
+  CHECK(favorites(list));
+  change([](auto &v) {
+    for (int i = 70; i > 0; i--)
+      v.favorite_order.push_back(uri(i));
+  });
+  swipe_up();
+  CHECK(at("Fav 70", "1 of 71"));
+  t->turn(-2);
+  CHECK(at("Fav 1", "70 of 71"));
+}
+
 UI_TEST(art_loads_while_in_use) {
   CHECK(home());
   auto in_use = [] {

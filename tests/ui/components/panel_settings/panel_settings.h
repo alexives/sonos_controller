@@ -12,7 +12,10 @@
 #include <string>
 #include <vector>
 
+#include "esphome/components/sonos/favorite_order.h"
+#include "esphome/components/sonos/model.h"
 #include "esphome/core/component.h"
+#include "esphome/core/helpers.h"
 
 namespace esphome::panel_settings {
 
@@ -28,6 +31,8 @@ struct Values {
   uint8_t max_volume{100};
   std::string token{"test"}, password{"test-password"};
   std::set<std::string> hidden_favorites;  // their uri
+  // Those with a place, by their uri. The rest goes to the end.
+  std::vector<std::string> favorite_order;
 };
 
 class PanelSettings : public Component {
@@ -59,6 +64,14 @@ class PanelSettings : public Component {
   std::string token() const { return this->values_.token; }
   std::string password() const { return this->values_.password; }
   bool favorite_hidden(const std::string &uri) const { return this->values_.hidden_favorites.count(uri) != 0; }
+  void order_favorites(std::vector<const ::sonos_core::Favorite *> &list) const {
+    std::vector<uint32_t> keys;
+    for (const auto &uri : this->values_.favorite_order)
+      keys.push_back(fnv1_hash(uri));
+    ::sonos_core::FavoriteOrder order;
+    order.set(keys, keys);
+    order.sort(list, [](const ::sonos_core::Favorite *f) { return fnv1_hash(f->uri); });
+  }
   void add_on_change_callback(std::function<void()> cb) { this->callbacks_.push_back(std::move(cb)); }
 
  protected:

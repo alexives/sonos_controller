@@ -1,5 +1,6 @@
 #include "panel_settings.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "esphome/components/sonos/memory.h"
@@ -74,6 +75,19 @@ struct StoredDial {
   uint8_t ring_group;
   uint8_t max_volume;  // took a padding byte: the size is the one of SPO1
 };
+
+// The order of the favorites, in its own blob too: 1.3 KB.
+static const uint32_t ORDER_MAGIC = 0x53504631;  // "SPF1"
+struct StoredOrder {
+  uint32_t magic;
+  uint32_t count;
+  uint32_t keys[::sonos_core::FavoriteOrder::MAX];
+  uint8_t missed[::sonos_core::FavoriteOrder::MAX];
+};
+// In a request each key is 8 hex digits, with nothing between them. The word
+// takes the order away.
+static const size_t MAX_ORDER_BODY = 8 * ::sonos_core::FavoriteOrder::MAX;
+static const char *const ORDER_OF_SONOS = "sonos";
 
 // ---------------------------------------------------------------- time zones
 
@@ -213,6 +227,16 @@ void PanelSettings::setup() {
         this->max_volume_ = so.max_volume;
     }
   }
+  this->order_pref_ = global_preferences->make_preference<StoredOrder>(fnv1_hash("panel_settings_order"), true);
+  {
+    auto so = std::make_unique<StoredOrder>();  // not on the stack
+    if (this->order_pref_.load(so.get()) && so->magic == ORDER_MAGIC) {
+      std::vector<::sonos_core::FavoriteOrder::Place> places;
+      for (size_t i = 0; i < so->count && i < ::sonos_core::FavoriteOrder::MAX; i++)
+        places.push_back({so->keys[i], so->missed[i]});
+      this->favorite_order_.load(places);
+    }
+  }
   if (this->password_.size() < 8) {
     // First boot (or erased NVS): a new password and token.
     this->password_ = random_text(12);
@@ -272,19 +296,37 @@ void PanelSettings::loop() {
     this->base_->add_handler(this);
   }
   std::vector<std::pair<std::string, std::string>> changes;
+  std::vector<uint32_t> order;
+  bool new_order;
+  uint32_t order_asked;
   {
     LockGuard guard(this->io_lock_);
     changes.swap(this->changes_);
+    order.swap(this->new_order_);
+    new_order = this->order_waits_;
+    this->order_waits_ = false;
+    order_asked = this->order_asked_;
   }
   for (const auto &c : changes)
     this->apply_(c.first, c.second);
-  uint32_t now = millis();
+  const bool order_ok = new_order && this->set_favorite_order(order);
 #ifdef USE_UPDATE
-  if (now - this->last_update_check_ > 60000) {
-    this->last_update_check_ = now;
+  if (millis() - this->last_update_check_ > 60000) {
+    this->last_update_check_ = millis();
     this->check_auto_update_();
   }
 #endif
+  this->refresh_state_(new_order || !changes.empty());
+  if (new_order) {
+    // Last: the page then asks for the state, which must have the new order.
+    this->order_ok_ = order_ok;
+    this->order_done_ = order_asked;
+  }
+}
+
+// Makes the state JSON again when it is time or something changed.
+void PanelSettings::refresh_state_(bool changed) {
+  const uint32_t now = millis();
   if (this->dial_) {
     const uint32_t asked = this->state_asked_;
     if (asked == 0)
@@ -297,7 +339,7 @@ void PanelSettings::loop() {
       return;
     }
   }
-  if (!changes.empty() || now - this->last_state_ > 2000) {
+  if (changed || now - this->last_state_ > 2000) {
     this->last_state_ = now;
     std::string json = this->state_json_();
     if (json.empty())
@@ -438,6 +480,48 @@ void PanelSettings::set_favorite_hidden(uint32_t h, bool hidden) {
     this->hidden_favorites_.erase(h);
   }
   this->save_();
+}
+
+void PanelSettings::order_favorites(std::vector<const ::sonos_core::Favorite *> &list) const {
+  this->favorite_order_.sort(list, [](const ::sonos_core::Favorite *f) { return uri_hash(f->uri); });
+}
+
+bool PanelSettings::set_favorite_order(const std::vector<uint32_t> &keys) {
+  const ::sonos_core::FavoriteOrder before = this->favorite_order_;
+  if (keys.empty()) {
+    if (before.empty())
+      return true;
+    this->favorite_order_.clear();
+  } else {
+    std::vector<uint32_t> known;
+    if (this->sonos_ != nullptr)
+      this->sonos_->controller().read([&known](const ::sonos_core::State &s) {
+        known.reserve(s.favorites.size());
+        for (const auto &f : s.favorites)
+          known.push_back(uri_hash(f.uri));
+      });
+    if (!this->favorite_order_.set(keys, known))
+      return true;
+  }
+  if (!this->save_favorite_order_()) {
+    ESP_LOGW(TAG, "Could not save the order of the favorites");
+    this->favorite_order_ = before;
+    return false;
+  }
+  ESP_LOGI(TAG, "Order of the favorites: %s", keys.empty() ? "as in Sonos" : "changed");
+  for (auto &cb : this->callbacks_)
+    cb();
+  return true;
+}
+
+bool PanelSettings::save_favorite_order_() {
+  auto so = std::make_unique<StoredOrder>();
+  so->magic = ORDER_MAGIC;
+  for (const auto &p : this->favorite_order_.places()) {
+    so->keys[so->count] = p.key;
+    so->missed[so->count++] = p.missed;
+  }
+  return this->order_pref_.save(so.get()) && global_preferences->sync();
 }
 
 void PanelSettings::save_() {
@@ -689,8 +773,14 @@ std::string PanelSettings::state_json_() {
     });
     j += "],\"favs\":[";
     first = true;
+    std::vector<const ::sonos_core::Favorite *> list;
+    list.reserve(favorites.size());
+    for (const auto &f : favorites)
+      list.push_back(&f);
+    this->order_favorites(list);
     std::set<uint32_t> seen;
-    for (const auto &f : favorites) {
+    for (const auto *item : list) {
+      const auto &f = *item;
       uint32_t h = uri_hash(f.uri);
       if (!seen.insert(h).second)
         continue;  // the same favorite in a second household
@@ -712,7 +802,9 @@ std::string PanelSettings::state_json_() {
   } else {
     j += "],\"favs\":[";
   }
-  j += "],\"default_room\":";
+  j += "],\"fav_order\":";
+  j += this->favorite_order_.empty() ? "false" : "true";
+  j += ",\"default_room\":";
   json_str(j, this->default_room_);
   j += ",\"return_timeout\":" + std::to_string(this->return_timeout_s_);
   j += ",\"dim_after\":" + std::to_string(this->dim_after_s_);
@@ -805,7 +897,7 @@ bool PanelSettings::canHandle(AsyncWebServerRequest *request) const {
   if (request->method() == HTTP_POST) {
     if (url == "/api/firmware")
       return this->authed_(request);  // the body goes to flash: never unsigned
-    return url == "/login" || url == "/api/set" || url == "/api/password";
+    return url == "/login" || url == "/api/set" || url == "/api/fav_order" || url == "/api/password";
   }
   return false;
 }
@@ -866,6 +958,63 @@ std::string PanelSettings::cached_state_() {
     vTaskDelay(pdMS_TO_TICKS(100));
   }
   return "";
+}
+
+// The keys in the body of a request. False when it is anything else than 1 to
+// MAX keys, each one once.
+static bool parse_order(const std::string &body, std::vector<uint32_t> &keys) {
+  if (body.empty() || body.size() % 8 != 0 || body.size() > MAX_ORDER_BODY)
+    return false;
+  keys.reserve(body.size() / 8);
+  for (size_t i = 0; i < body.size(); i += 8) {
+    uint32_t key = 0;
+    for (size_t k = i; k < i + 8; k++) {
+      const uint8_t digit = parse_hex_char(body[k]);
+      if (digit > 15)
+        return false;
+      key = key << 4 | digit;
+    }
+    if (std::find(keys.begin(), keys.end(), key) != keys.end())
+      return false;
+    keys.push_back(key);
+  }
+  return true;
+}
+
+// Replies when the main loop saved the order.
+void PanelSettings::take_order_(AsyncWebServerRequest *request) {
+  std::string body;
+  body.swap(this->order_body_);
+  std::vector<uint32_t> keys;
+  // The length differs when handleBody() did not take it, or an older request
+  // ended in the middle.
+  if (body.size() != request->contentLength() || (body != ORDER_OF_SONOS && !parse_order(body, keys))) {
+    request->send(400, "text/plain", "Bad request.");
+    return;
+  }
+  std::string().swap(body);  // 2 KB that the save can need
+  uint32_t asked;
+  {
+    LockGuard guard(this->io_lock_);
+    this->new_order_.swap(keys);
+    this->order_waits_ = true;
+    asked = ++this->order_asked_;
+  }
+  for (int i = 0; i < 80; i++) {
+    if (static_cast<int32_t>(this->order_done_ - asked) >= 0) {
+      const bool ok = this->order_ok_;
+      request->send(ok ? 200 : 500, "text/plain", ok ? "ok" : "Not saved.");
+      return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  // It must not change later, after the page said that it did not.
+  {
+    LockGuard guard(this->io_lock_);
+    this->order_waits_ = false;
+    std::vector<uint32_t>().swap(this->new_order_);
+  }
+  request->send(503, "text/plain", "The device is busy.");
 }
 
 void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
@@ -938,6 +1087,8 @@ void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
       this->changes_.emplace_back(k, v);
     }
     request->send(200, "text/plain", "ok");
+  } else if (url == "/api/fav_order") {
+    this->take_order_(request);
   } else if (url == "/api/password") {
     std::string error;
     if (this->set_password_(request->arg("current"), request->arg("next"), error)) {
@@ -980,18 +1131,30 @@ void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
 
 // Not inlined: the address buffer is large, and must be off the stack again
 // before the flash calls (the web server's task has a small one).
-static __attribute__((noinline)) bool is_upload(AsyncWebServerRequest *request) {
+static __attribute__((noinline)) bool is_for(AsyncWebServerRequest *request, const char *url) {
   char buf[AsyncWebServerRequest::URL_BUF_SIZE];
-  return request->url_to(buf) == "/api/firmware";
+  return request->url_to(buf) == url;
 }
 
-// The firmware file, in chunks (httpd task). handleRequest() follows.
+// The firmware file or the order of the favorites, in chunks (httpd task).
+// handleRequest() follows.
 void PanelSettings::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index,
                                size_t total) {
+  if (is_for(request, "/api/fav_order")) {
+    // No form, because that has a limit of 1 KB: 126 keys.
+    if (index == 0)
+      this->order_body_.clear();
+    // Without a sign-in or with a wrong length the first part stays out, and
+    // the next ones do not fit behind it.
+    if (index != this->order_body_.size() || total > MAX_ORDER_BODY || (index == 0 && !this->authed_(request)))
+      return;
+    this->order_body_.append(reinterpret_cast<const char *>(data), len);
+    return;
+  }
 #ifdef USE_OTA
   // The server calls this for each POST that canHandle() takes, when its body
   // is no form. Only /api/firmware, which needs a sign-in, goes to flash.
-  if (!is_upload(request))
+  if (!is_for(request, "/api/firmware"))
     return;
   if (index == 0) {
     this->ota_failed_ = false;

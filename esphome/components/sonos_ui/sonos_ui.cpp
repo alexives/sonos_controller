@@ -1566,7 +1566,10 @@ void SonosUi::rebuild_favorites_(const State &s) {
   if (sel == nullptr)
     return;
   int n = 0;
-  for (const core::Favorite *f : s.favorites_for(sel->coordinator)) {
+  auto favorites = s.favorites_for(sel->coordinator);
+  if (this->settings_ != nullptr)
+    this->settings_->order_favorites(favorites);
+  for (const core::Favorite *f : favorites) {
     if (this->settings_ != nullptr && this->settings_->favorite_hidden(f->uri))
       continue;
     int idx = this->fav_ids_.size();

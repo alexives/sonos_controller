@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <thread>
 
@@ -10,6 +11,7 @@
 #include <unistd.h>
 
 #include "esphome/components/lvgl/lvgl_esphome.h"
+#include "esphome/components/panel_settings/panel_settings.h"
 
 using namespace panel;
 
@@ -62,6 +64,36 @@ UI_TEST(favorites_follow_the_house) {
   t->net.set_favorites(HOUSE, {{"FV:2/1", "Jazz radio", "x-sonosapi-stream:s1", "instantPlay", "", "Radio", ""},
                                {"FV:2/9", "New one", "x-sonosapi-stream:n", "instantPlay", "", "Radio", ""}});
   CHECK(see("New one") && gone("News radio") && t->shown("Jazz radio") == 1);
+}
+
+// The titles on the page in reading order, also those below the screen.
+std::vector<std::string> titles(const std::string &start) {
+  std::vector<std::pair<std::pair<int, int>, std::string>> found;
+  t->on_main([&] {
+    std::function<void(lv_obj_t *)> walk = [&](lv_obj_t *o) {
+      if (lv_obj_check_type(o, &lv_label_class) && std::string(lv_label_get_text(o)).rfind(start, 0) == 0) {
+        lv_area_t a;
+        lv_obj_get_coords(lv_obj_get_parent(o), &a);
+        found.push_back({{a.y1, a.x1}, lv_label_get_text(o)});
+      }
+      for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++)
+        walk(lv_obj_get_child(o, i));
+    };
+    walk(lv_screen_active());
+  });
+  std::sort(found.begin(), found.end());
+  std::vector<std::string> out;
+  for (auto &f : found)
+    out.push_back(f.second);
+  return out;
+}
+
+void change(const std::function<void(esphome::panel_settings::Values &)> &fn) {
+  t->on_main([&] { esphome::panel_settings::global_panel_settings->change(fn); });
+}
+
+bool in_order(const std::vector<std::string> &want) {
+  return t->until([&] { return titles("Fav ") == want; });
 }
 
 // ---- Pictures ----
@@ -208,6 +240,49 @@ bool answered(size_t requests) {
   const bool ok = t->until([&] { return pictures().asked() == requests; });
   t->on_main([] {});
   return ok;
+}
+
+// The order of the user: at once on an open page, and each with its picture.
+UI_TEST(favorites_order) {
+  auto &p = pictures();
+  p.set("/red", "image/png", RED);
+  p.set("/blue", "image/png", BLUE);
+  const auto one = favorite(1, "Fav one", p.url("/red")), two = favorite(2, "Fav two", ""),
+             three = favorite(3, "Fav three", p.url("/blue"));
+  t->net.set_favorites(HOUSE, {one, two, three});
+  CHECK(home() && tap("Favorites") && in_order({"Fav one", "Fav two", "Fav three"}));
+  CHECK(shows("Fav one", 0xFF0000) && shows("Fav three", 0x0000FF));
+  change([&](auto &v) { v.favorite_order = {three.uri, one.uri, two.uri}; });
+  CHECK(in_order({"Fav three", "Fav one", "Fav two"}));
+  CHECK(shows("Fav one", 0xFF0000) && shows("Fav three", 0x0000FF) && color("Fav two") == -1);
+  t->picture("favorites_order");
+  // A new one goes to the end. A hidden one has its place again.
+  t->net.set_favorites(HOUSE, {favorite(4, "Fav new", ""), one, two, three});
+  CHECK(in_order({"Fav three", "Fav one", "Fav two", "Fav new"}));
+  change([&](auto &v) { v.hidden_favorites = {one.uri}; });
+  CHECK(in_order({"Fav three", "Fav two", "Fav new"}));
+  change([&](auto &v) { v.hidden_favorites.clear(); });
+  CHECK(in_order({"Fav three", "Fav one", "Fav two", "Fav new"}));
+  CHECK(shows("Fav one", 0xFF0000) && shows("Fav three", 0x0000FF) && p.asked() == 2);
+  // A tap plays the one that it hits.
+  CHECK(tap("Fav three"));
+  CHECK(t->until([&] { return t->net.get(K).uri == three.uri; }));
+}
+
+UI_TEST(favorites_order_of_seventy) {
+  std::vector<fake::Favorite> list;
+  std::vector<std::string> want;
+  for (int i = 1; i <= 70; i++) {
+    list.push_back(favorite(i, "Fav " + std::to_string(i), ""));
+    want.insert(want.begin(), "Fav " + std::to_string(i));
+  }
+  t->net.set_favorites(HOUSE, list);
+  CHECK(home() && tap("Favorites") && see("Fav 70"));
+  change([&](auto &v) {
+    for (const auto &f : list)
+      v.favorite_order.insert(v.favorite_order.begin(), f.uri);
+  });
+  CHECK(in_order(want));
 }
 
 // Nothing answers at this address: the request fails at once.

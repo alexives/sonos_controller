@@ -91,7 +91,7 @@ UI_TEST(settings_state_all) {
       "{\"ip\":\"192.0.2.10\",\"version\":\"1.2.3\",\"rooms\":["
       "{\"uuid\":\"RINCON_B\",\"name\":\"Bath\",\"note\":\"\",\"shown\":true},"
       "{\"uuid\":\"RINCON_K\",\"name\":\"Kitchen\",\"note\":\"\",\"shown\":true}],"
-      "\"favs\":[],\"default_room\":\"\",\"return_timeout\":60,\"dim_after\":120,\"upside_down\":0,"
+      "\"favs\":[],\"fav_order\":false,\"default_room\":\"\",\"return_timeout\":60,\"dim_after\":120,\"upside_down\":0,"
       "\"album_set\":false,\"photos_after\":120,\"tz\":\"America/Chicago\",\"zones\":["
       "\"America/New_York\",\"America/Chicago\",\"America/Denver\",\"America/Phoenix\",\"America/Los_Angeles\","
       "\"America/Anchorage\",\"Pacific/Honolulu\",\"Europe/London\",\"Europe/Berlin\",\"UTC\"],"

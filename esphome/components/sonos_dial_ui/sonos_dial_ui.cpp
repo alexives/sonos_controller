@@ -444,8 +444,11 @@ void SonosDialUi::read_state_() {
     if (f.household_id != household || this->settings_->favorite_hidden(f.uri))
       continue;
     this->favs_.push_back(&f);
-    urls.push_back(f.album_art_uri);
-    hash = hash * 31 + fnv1a_hash(f.album_art_uri.c_str()) + 1;
+  }
+  this->settings_->order_favorites(this->favs_);
+  for (const auto *f : this->favs_) {
+    urls.push_back(f->album_art_uri);
+    hash = hash * 31 + fnv1a_hash(f->album_art_uri.c_str()) + 1;
   }
   if (hash != this->favs_hash_) {
     this->favs_hash_ = hash;

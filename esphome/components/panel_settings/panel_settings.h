@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "esphome/components/sonos/favorite_order.h"
 #include "esphome/components/web_server_base/web_server_base.h"
 #include "esphome/core/component.h"
 #include "esphome/core/defines.h"
@@ -27,6 +28,9 @@
 
 namespace esphome::sonos {
 class SonosComponent;
+}
+namespace sonos_core {
+struct Favorite;
 }
 
 namespace esphome::panel_settings {
@@ -115,6 +119,12 @@ class PanelSettings : public Component, public AsyncWebHandler {
   bool favorite_hidden(const std::string &uri) const { return this->hidden_favorites_.count(uri_hash(uri)) != 0; }
   void set_favorite_hidden(uint32_t hash, bool hidden);
   static uint32_t uri_hash(const std::string &uri);
+  // Puts a list in the order that the user gave the favorites, by the same
+  // hash. With no such order, it stays as in Sonos.
+  void order_favorites(std::vector<const ::sonos_core::Favorite *> &list) const;
+  // Each key once; none = the order of Sonos again. False when the flash did
+  // not take it: then the old order stays.
+  bool set_favorite_order(const std::vector<uint32_t> &keys);
 
   // Called on the main loop after any change.
   void add_on_change_callback(std::function<void()> cb) { this->callbacks_.push_back(std::move(cb)); }
@@ -128,10 +138,12 @@ class PanelSettings : public Component, public AsyncWebHandler {
  protected:
   void save_();
   void save_dial_();
+  bool save_favorite_order_();
   void push_to_sonos_();
   bool set_password_(const std::string &current, const std::string &next, std::string &error);
   void apply_(const std::string &key, const std::string &value);
   std::string state_json_();
+  void refresh_state_(bool changed);
   void on_log_(uint8_t level, const char *tag, const char *message, size_t len);
   bool authed_(AsyncWebServerRequest *request) const;
   void send_login_(AsyncWebServerRequest *request, const char *error);
@@ -154,6 +166,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
   ESPPreferenceObject album_pref_;
   ESPPreferenceObject display_pref_;
   ESPPreferenceObject dial_pref_;
+  ESPPreferenceObject order_pref_;
   bool upside_down_{false};
   bool ring_group_{false};
   uint8_t max_volume_{100};
@@ -173,12 +186,22 @@ class PanelSettings : public Component, public AsyncWebHandler {
   uint8_t update_hour_{3};
   std::set<std::string> hidden_rooms_;
   std::set<uint32_t> hidden_favorites_;
+  ::sonos_core::FavoriteOrder favorite_order_;
   std::vector<std::function<void()>> callbacks_;
 
   // Shared with the httpd task, under io_lock_.
   Mutex io_lock_;
   std::vector<std::pair<std::string, std::string>> changes_;
   std::string state_cache_;
+  // A new order of the favorites, for the main loop. The web task waits for
+  // the result, so that the page can tell when the flash did not take it.
+  std::vector<uint32_t> new_order_;
+  bool order_waits_{false};
+  uint32_t order_asked_{0};               // counts them
+  std::atomic<uint32_t> order_done_{0};   // the last one with a result
+  std::atomic<bool> order_ok_{false};
+  void take_order_(AsyncWebServerRequest *request);  // httpd task
+  std::string order_body_;                           // httpd task only
   // Dial: the state JSON (10 KB) is only in RAM while a page asks for it.
   std::atomic<uint32_t> state_asked_{0};  // millis() of the last request, 0 = none
   std::string cached_state_();            // httpd task
