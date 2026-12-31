@@ -172,8 +172,9 @@ std::string xml_unescape(std::string_view s) {
       out += c;
       continue;
     }
-    size_t semi = s.find(';', i);
-    if (semi == std::string_view::npos || semi - i > 10) {
+    // The ; of an entity is at most 10 places after the &.
+    size_t semi = s.substr(0, i + 11).find(';', i);
+    if (semi == std::string_view::npos) {
       out += c;
       continue;
     }

@@ -1,5 +1,6 @@
 #include "services.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 #include "http.h"
@@ -171,7 +172,8 @@ bool get_eq(const std::string &ip, const std::string &eq_type, int &value, std::
 
 bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string *error, int *total,
                       std::string *update_id) {
-  static const int PAGE = 5, MAX_RESTARTS = 3;
+  // No more than MAX_ITEMS favorites are asked for.
+  static const int PAGE = 5, MAX_RESTARTS = 3, MAX_ITEMS = 1000;
   int start = 0, restarts = 0;
   std::string first_id;
   while (true) {
@@ -200,8 +202,8 @@ bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string
     int index = start;
     for (auto &i : items)
       item(index++, std::move(i));
-    start += returned;
-    if (returned == 0 || start >= all) {
+    start += std::clamp(returned, 0, MAX_ITEMS);
+    if (returned <= 0 || start >= all || start >= MAX_ITEMS) {
       if (total != nullptr)
         *total = all;
       if (update_id != nullptr)
