@@ -637,6 +637,28 @@ void test_next_alarm() {
   CHECK(r.group(D).alarm.id == "12" && !r.changed(Change::ALARM_ENDED, D) && !r.changed(Change::ALARM_STARTED, D));
 }
 
+// The full read gets no ID for an alarm that has one: it is the same alarm.
+void test_alarm_id_gone() {
+  Rig r;
+  r.net.set_alarms(H1, {{"11", "07:00:00", B}});
+  r.boot();
+  r.net.start_alarm(D, "11");
+  CHECK(r.until([](const State &s) { return s.group(D)->alarm.id == "11"; }));
+  r.net.snooze(D);
+  CHECK(r.until([](const State &s) { return s.group(D)->snooze_running; }));
+  r.settle();
+  r.changes.clear();
+  r.net.with(D, [](fake::Speaker &s) { s.alarm_id = ""; });
+  const int asked = r.count(D, "GetRunningAlarmProperties");
+  r.advance(300000);
+  r.step();
+  CHECK(r.count(D, "GetRunningAlarmProperties") > asked);
+  GroupState g = r.group(D);
+  CHECK(g.alarm_running && g.snooze_running && g.alarm.id == "11" && g.alarm.start_time == "07:00:00" &&
+        g.alarm.room_label == "Bath");
+  CHECK(!r.changed(Change::ALARM_ENDED, D) && !r.changed(Change::ALARM_STARTED, D));
+}
+
 // The speaker did not say which alarm it is when it started. The full read
 // finds that out, and it is still the same alarm.
 void test_alarm_id_later() {
@@ -3195,6 +3217,7 @@ const Test TESTS[] = {
     {"favorites_change_in_read", test_favorites_change_in_read},
     {"alarm", test_alarm},
     {"next_alarm", test_next_alarm},
+    {"alarm_id_gone", test_alarm_id_gone},
     {"alarm_id_later", test_alarm_id_later},
     {"events_after_move", test_events_after_move},
     {"new_household_address", test_new_household_address},

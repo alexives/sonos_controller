@@ -576,6 +576,7 @@ class Home {
     CHECK(ControllerTest::kept(this->ctl) <= this->uuids.size());
     for (const auto &u : this->uuids)
       this->net.with(u, [](fake::Speaker &x) { std::vector<std::string>().swap(x.calls); });
+    this->net.take_calls();
     this->bytes_ = __sanitizer_get_current_allocated_bytes();
   }
 

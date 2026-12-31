@@ -936,8 +936,8 @@ bool Controller::read_group_(const std::string &coord, const std::string &ip) {
           // The same alarm: the speaker did not say which one when it started.
           gs.alarm = this->alarm_info_(gs, ra.alarm_id);
         } else {
-          // The events between two alarms can get lost.
-          other = gs.alarm.id != ra.alarm_id;
+          // The events between two alarms can get lost. No ID says nothing.
+          other = !ra.alarm_id.empty() && gs.alarm.id != ra.alarm_id;
         }
         snooze = !other && gs.snooze_running;
       }
