@@ -698,6 +698,32 @@ static void test_ssdp_search() {
   CHECK(net.mdns.requests.empty() && net.unknown == 0);
 }
 
+// The time between two parts does not count, and nothing is left after the end.
+static void test_search_parts() {
+  Responder net({{"", mdns_answer("RINCON_A", "Kitchen", 7)}}, {{ssdp_reply("10.0.0.8", "RINCON_B", "Sonos_H1")}});
+  PlayerSearch s;
+  CHECK(!s.running() && s.receive(1000) && s.take().empty());
+  CHECK(s.start(PlayerSearch::How::MDNS, 600) && s.running() && s.how() == PlayerSearch::How::MDNS);
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  int64_t inside = 0;
+  int parts = 0;
+  for (bool over = false; !over && parts < 100; parts++) {
+    const int64_t t0 = now_ms();
+    over = s.receive(100);
+    inside += now_ms() - t0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the answer waits here
+  }
+  CHECK(parts >= 3 && inside >= 595);
+  CHECK(text(s.take()) == "10.0.0.7 RINCON_A ;" && !s.running());
+  // A new one takes nothing over from the one before.
+  CHECK(s.start(PlayerSearch::How::MDNS, 600) && s.start(PlayerSearch::How::SSDP, 600));
+  while (!s.receive(100)) {
+  }
+  CHECK(text(s.take()) == "10.0.0.8 RINCON_B Sonos_H1;");
+  net.stop();
+  CHECK(net.mdns.requests.size() == 3 && net.ssdp.requests.size() == 2);
+}
+
 static void test_discover() {
   const Responder::Answers ssdp{{ssdp_reply("10.0.0.7", "RINCON_A", "Sonos_H1")}};
   const std::string printer = header(0, 1, 0, 0) + record("_ipp._tcp.local", 12, wire_name("printer._ipp._tcp.local"));
@@ -990,6 +1016,7 @@ int main(int argc, char **argv) {
       {"ssdp_cut_off", test_ssdp_cut_off},
       {"mdns_search", test_mdns_search},
       {"ssdp_search", test_ssdp_search},
+      {"search_parts", test_search_parts},
       {"discover", test_discover},
       {"search_in_real_time", test_search_in_real_time},
       {"listener", test_listener},

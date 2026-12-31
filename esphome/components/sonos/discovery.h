@@ -64,6 +64,40 @@ std::vector<DiscoveredPlayer> ssdp_players(const std::list<SsdpPlayer> &found);
 // and collects replies for `timeout_ms`.
 std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error = nullptr);
 
+// One search in parts, so that the caller can do other work in between.
+class PlayerSearch {
+ public:
+  enum class How : uint8_t { MDNS, SSDP };
+
+  PlayerSearch() = default;
+  PlayerSearch(const PlayerSearch &) = delete;
+  PlayerSearch &operator=(const PlayerSearch &) = delete;
+  ~PlayerSearch() { this->stop(); }
+
+  // Sends the question; the second time after a part of `timeout_ms`. A search
+  // that runs already ends. Returns false if no socket opens.
+  bool start(How how, int timeout_ms, std::string *error = nullptr);
+  bool running() const { return this->fd_ >= 0; }
+  How how() const { return this->how_; }
+  // Collects answers for `wait_ms` at most. Returns true when the search is
+  // over. Only the time in here counts for its `timeout_ms`: while the caller
+  // does other work, the system keeps only a few answers.
+  bool receive(int wait_ms);
+  // The players so far, merged by IP. Ends the search and frees its memory.
+  std::vector<DiscoveredPlayer> take();
+  void stop();
+
+ private:
+  void ask_();
+
+  How how_ = How::MDNS;
+  int fd_ = -1;
+  int64_t left_ms_ = 0;       // of `timeout_ms`
+  int64_t ask_at_left_ = -1;  // asks again when only this much is left; -1: it did
+  std::list<MdnsInstance> mdns_;
+  std::list<SsdpPlayer> ssdp_;
+};
+
 // mDNS, then SSDP if mDNS found nothing. Merged by IP.
 std::vector<DiscoveredPlayer> discover(int timeout_ms, std::string *error = nullptr);
 
