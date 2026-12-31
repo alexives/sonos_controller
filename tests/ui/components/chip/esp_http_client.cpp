@@ -129,7 +129,7 @@ esp_err_t esp_http_client_open(esp_http_client_handle_t c, int write_len) {
 }
 
 int esp_http_client_write(esp_http_client_handle_t c, const char *data, int len) {
-  return fake::send_text(c->fd, std::string(data, len)) ? len : -1;
+  return !chip::http_no_write && fake::send_text(c->fd, std::string(data, len)) ? len : -1;
 }
 
 int64_t esp_http_client_fetch_headers(esp_http_client_handle_t c) {

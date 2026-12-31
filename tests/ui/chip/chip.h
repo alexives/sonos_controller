@@ -30,12 +30,15 @@ constexpr uint32_t EXAMPLE_IP = 192u << 24 | 0 << 16 | 2 << 8 | 10;  // 192.0.2.
 
 inline std::atomic<size_t> free_heap{1 << 20}, largest_block{1 << 20};
 inline std::atomic<bool> no_memory{false};  // heap_caps_malloc() gives nullptr
+inline std::atomic<size_t> largest_malloc{SIZE_MAX};  // it gives nullptr for more than this
 inline std::atomic<bool> no_task{false};    // xTaskCreate() fails
 inline std::atomic<uint32_t> slept_ms{0};   // by vTaskDelay(), all tasks together
 inline std::atomic<int> restarts{0}, nvs_erased{0};  // the program goes on after both
 
 // How long esp_http_client waits for the server. 0: as the caller asked.
 inline std::atomic<int> http_timeout_ms{0};
+// esp_http_client_write() fails, as when the connection ends there.
+inline std::atomic<bool> http_no_write{false};
 
 // What ESPHome's preferences hold. In RAM: a component that sets up again
 // finds what it saved. The host platform itself takes no more than 255 bytes.

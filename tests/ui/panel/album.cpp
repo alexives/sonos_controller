@@ -248,6 +248,10 @@ UI_TEST(album_no_connection) {
   chip::WebServer web;
   web.on(RESOLVE, {.body = resolved(R"(,"anonymousPublicAccess":{"token":"key","databasePartition":"nowhere"})")});
   CHECK(fails(fetch(), "Album list failed"));
+  // The connection ends before the request is out.
+  chip::http_no_write = true;
+  CHECK(fails(fetch(), "Album not reachable"));
+  chip::http_no_write = false;
 }
 
 // The server stops in the middle of a reply, or does not answer in time.
@@ -297,6 +301,12 @@ UI_TEST(album_no_memory) {
   chip::no_memory = true;
   CHECK(fails(fetch(), "Album not reachable"));
   chip::no_memory = false;
+  // Room for the start of a reply (32 KB), but not for all of it.
+  web.on(QUERY, {.body = R"({"other":")" + std::string(100000, 'x') + "\"," + jpegs({"u/1"}).substr(1)});
+  chip::largest_malloc = 40000;
+  CHECK(fails(fetch(), "No photos in the album"));
+  chip::largest_malloc = SIZE_MAX;
+  CHECK(fetch().urls == Urls{"u/1"});
   chip::no_task = true;
   AlbumFetcher album;
   CHECK(!album.start(LINK) && !album.busy());
