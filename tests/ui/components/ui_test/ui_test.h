@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <ctime>
 #include <functional>
 #include <future>
@@ -62,8 +63,13 @@ class UiTest : public Component {
   void drag(int x0, int y0, int x1, int y1);
   // The clock on the wall. It stands still, also for the UI.
   void set_time(time_t now);
+  // Moves millis() forward, also for LVGL: with no touch in that time, the UI
+  // does what it does when it is left alone.
+  void advance(uint32_t ms);
   void turn(int steps);
   void picture(const char *name);
+  // How often the main loop ran.
+  uint32_t passes() const { return this->passes_; }
 
   fake::Network net;
 
@@ -74,6 +80,7 @@ class UiTest : public Component {
   sensor::Sensor *ring_{nullptr};
   binary_sensor::BinarySensor *press_{nullptr};
   int ring_at_{0};
+  std::atomic<uint32_t> passes_{0};
 
   std::mutex lock_;
   std::vector<std::packaged_task<void()>> queue_;

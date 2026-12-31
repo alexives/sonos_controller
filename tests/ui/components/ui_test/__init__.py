@@ -39,11 +39,15 @@ COVERAGE_FLAGS = [
 ]
 
 
+# esphome::millis() and millis_64(), for UiTest::advance().
+CLOCK_FLAGS = ["-Wl,--wrap=_ZN7esphome6millisEv", "-Wl,--wrap=_ZN7esphome9millis_64Ev"]
+
+
 async def to_code(config):
     cg.add_build_flag(f"-I{Path(__file__).parents[2] / 'chip'}")
     if config["psram"]:
         cg.add_define("USE_PSRAM")
-    for flag in COVERAGE_FLAGS:
+    for flag in COVERAGE_FLAGS + CLOCK_FLAGS:
         cg.add_build_flag(flag)
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
