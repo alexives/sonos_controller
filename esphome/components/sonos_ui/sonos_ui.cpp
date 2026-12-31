@@ -282,6 +282,18 @@ static uint32_t hsl(float h, float s, float l) {
   return (ch(r) << 16) | (ch(g) << 8) | ch(b);
 }
 
+// A name or password in a WiFi QR code: these signs end a field there unless
+// a backslash comes before them.
+static std::string qr_escape(const std::string &s) {
+  std::string out;
+  for (char c : s) {
+    if (strchr("\\;,:\"", c) != nullptr)
+      out += '\\';
+    out += c;
+  }
+  return out;
+}
+
 // The written state of a group, as on the prototype.
 struct Info {
   enum Kind { OFFLINE, IDLE, TV, LINE_IN, MEDIA } kind;
@@ -1104,7 +1116,7 @@ void SonosUi::refresh_setup_() {
       shown += pass[i];
     }
     set_text(this->setup_pass_, shown);
-    std::string qr = "WIFI:T:" + std::string(pass.empty() ? "nopass" : "WPA") + ";S:" + ssid + ";P:" + pass + ";;";
+    std::string qr = "WIFI:T:" + std::string(pass.empty() ? "nopass" : "WPA") + ";S:" + qr_escape(ssid) + ";P:" + qr_escape(pass) + ";;";
     if (qr != this->qr_setup_text_) {
       this->qr_setup_text_ = qr;
       lv_qrcode_update(this->qr_setup_, qr.c_str(), qr.size());
@@ -1965,8 +1977,13 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
         if (this->may_send_("play_favorite", sel->coordinator))
           ctl.play_favorite(sel->coordinator, this->fav_ids_[index]);
         std::string t = f != nullptr ? f->title : "";
-        if (t.size() > 26)
-          t = t.substr(0, 24) + "\xE2\x80\xA6";
+        if (t.size() > 26) {
+          // Cut before a character, not inside one (UTF-8).
+          size_t end = 24;
+          while (end > 0 && (t[end] & 0xC0) == 0x80)
+            end--;
+          t = t.substr(0, end) + "\xE2\x80\xA6";
+        }
         this->toast_("Playing " + t);
         this->dirty_home_ = true;
         this->show_page_(HOME);

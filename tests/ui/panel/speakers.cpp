@@ -1,5 +1,8 @@
 #include "speakers.h"
 
+#include <chrono>
+#include <thread>
+
 using namespace panel;
 
 void esphome::ui_test::add_speakers(fake::Network &net) {
@@ -28,6 +31,11 @@ void esphome::ui_test::add_speakers(fake::Network &net) {
 }
 
 namespace panel {
+
+void settle() {
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  t->on_main([] {});
+}
 
 bool see(const std::string &text) {
   return t->until([&] { return t->shown(text) >= 1; });

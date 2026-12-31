@@ -1,6 +1,7 @@
 // The speakers of the Panel tests, and the steps that several files share.
 #pragma once
 
+#include "esphome/components/light/light_state.h"
 #include "esphome/components/online_image/online_image.h"
 #include "esphome/components/ui_test/ui_test.h"
 
@@ -30,6 +31,12 @@ bool rows();
 // Home for the group of another room, by the Groups page.
 bool select(const std::string &row);
 
+// Time for the UI to act on what just happened, before a check that nothing
+// changed: it reads the state ten times a second.
+void settle();
+
+// The screen's light.
+inline esphome::light::LightState *backlight = nullptr;
 // The first image that the Favorites page loads a picture into.
 inline esphome::online_image::OnlineImage *first_favorite_art = nullptr;
 
