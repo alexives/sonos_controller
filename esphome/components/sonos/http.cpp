@@ -101,10 +101,56 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
   return true;
 }
 
-// The real time: not now_ms(), which a test can stop.
+#ifndef ESP_PLATFORM
+HttpTime *g_time = nullptr;
+#endif
+
+// The real time: not now_ms(), which stands still in many tests while data
+// arrives in real time. Tests of this file set an HttpTime.
 int64_t steady_ms() {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->now_ms();
+#endif
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// recv() that waits `wait_ms` at most. `set_ms`: the limit that the socket has.
+ssize_t receive(int fd, char *buf, size_t size, int wait_ms, int &set_ms) {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->receive(fd, buf, size, wait_ms);
+#endif
+  if (wait_ms != set_ms) {
+    timeval tv{};
+    tv.tv_sec = wait_ms / 1000;
+    tv.tv_usec = (wait_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    set_ms = wait_ms;
+  }
+  return ::recv(fd, buf, size, 0);
+}
+
+// Whether a connection to the listening socket `fd` comes within `wait_ms`.
+bool wait_for_connection(int fd, int wait_ms) {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->connection(fd, wait_ms);
+#endif
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(fd, &rfds);
+  timeval tv{wait_ms / 1000, (wait_ms % 1000) * 1000};
+  return select(fd + 1, &rfds, nullptr, nullptr, &tv) > 0;
+}
+
+void sleep_ms(int ms) {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->sleep(ms);
+#endif
+  usleep(ms * 1000);
 }
 
 // Reads one message with two limits: the wait for the next bytes, and the
@@ -122,15 +168,8 @@ class Receiver {
       return -1;
     }
     const int wait_ms = static_cast<int>(std::min<int64_t>(left, this->idle_ms_));
-    if (wait_ms != this->set_ms_) {
-      timeval tv{};
-      tv.tv_sec = wait_ms / 1000;
-      tv.tv_usec = (wait_ms % 1000) * 1000;
-      setsockopt(this->fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-      this->set_ms_ = wait_ms;
-    }
     const int64_t begin = steady_ms();
-    const ssize_t n = ::recv(this->fd_, buf, size, 0);
+    const ssize_t n = receive(this->fd_, buf, size, wait_ms, this->set_ms_);
     this->waited_ms_ += steady_ms() - begin;
     // The system can end the wait a moment early, so do not ask the clock.
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_ms < this->idle_ms_)
@@ -168,7 +207,7 @@ bool wait_for_memory(size_t size, int &tries, const Receiver &in, size_t held = 
     if (tries <= 0 || in.expired())
       return false;
     tries--;
-    usleep(50000);
+    sleep_ms(50);
   }
 }
 
@@ -407,6 +446,10 @@ void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(rou
 void set_http_guard_for_test(HttpGuard guard) { guard_for_test() = std::move(guard); }
 #endif
 
+#ifndef ESP_PLATFORM
+void set_http_time_for_test(HttpTime *time) { g_time = time; }
+#endif
+
 void set_http_observer(HttpObserver *observer) { t_observer = observer; }
 
 // No route: this device has no network. lwIP gives EHOSTUNREACH for that, and
@@ -611,12 +654,7 @@ int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter 
   int64_t other_ms = this->limits_.other_ms;  // what is left of it
   int64_t last_accept = 0, end = 0;           // set with the first connection
   while (last_accept == 0 || steady_ms() < last_accept) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(this->fd_, &rfds);
-    timeval tv{wait_ms / 1000, (wait_ms % 1000) * 1000};
-    int rc = select(this->fd_ + 1, &rfds, nullptr, nullptr, &tv);
-    if (rc <= 0)
+    if (!wait_for_connection(this->fd_, wait_ms))
       return handled;
     sockaddr_in peer{};
     socklen_t len = sizeof(peer);

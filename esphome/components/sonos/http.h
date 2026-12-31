@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <sys/types.h>
 #include <utility>
 #include <vector>
 
@@ -88,6 +89,26 @@ void set_http_route_for_test(HttpRoute route);
 using HttpGuard = std::function<std::string(const std::string &host, uint16_t port, const std::string &method,
                                             const std::string &path, const Headers &headers, const std::string &body)>;
 void set_http_guard_for_test(HttpGuard guard);
+#endif
+
+#ifndef ESP_PLATFORM
+// The time that http.cpp sees and its waits for data, for tests: a test can move
+// the time by hand. Connects and sends keep the real time. Set it before any
+// thread makes a request or calls poll(); nullptr is the real time. Not in the
+// firmware.
+class HttpTime {
+ public:
+  virtual int64_t now_ms() = 0;
+  // As recv(), with this limit for the wait. After it: -1, and errno is EAGAIN.
+  virtual ssize_t receive(int fd, char *buf, size_t size, int wait_ms) = 0;
+  // Whether a connection to a listening socket comes within the time.
+  virtual bool connection(int fd, int wait_ms) = 0;
+  virtual void sleep(int ms) = 0;
+
+ protected:
+  ~HttpTime() = default;
+};
+void set_http_time_for_test(HttpTime *time);
 #endif
 
 // Splits "http://192.168.1.10:1400/xml/x.xml" into host, port and path.
