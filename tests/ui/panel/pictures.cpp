@@ -455,6 +455,66 @@ UI_TEST(pictures_photo_of_an_old_link_while_it_decodes) {
   CHECK(!photo_is(RED));
 }
 
+// ---- The 20 images of the favorites ----
+
+UI_TEST(pictures_of_twenty_other_favorites) {
+  chip::WebServer web;
+  web.on("old.example.com", png(RED));
+  web.on("new.example.com", png(GREEN));
+  web.on("third.example.com", png(BLUE));
+  auto favs = favorites("old", 20);
+  t->net.set_favorites(HOUSE, favs);
+  CHECK(home() && tap("Favorites") && t->until([] { return all_are("old", 20, RED); }));
+  // Half of them go. The others stay, and nobody asks for them again.
+  const auto more = favorites("new", 20);
+  std::copy(more.begin(), more.begin() + 10, favs.begin());
+  t->net.set_favorites(HOUSE, favs);
+  CHECK(see("new10") && t->until([] { return all_are("new", 10, GREEN); }));
+  for (int i = 11; i <= 20; i++)
+    CHECK(favorite_is("old" + std::to_string(i), RED));
+  CHECK(web.count("old.example.com") == 20 && web.count("new.example.com") == 10);
+  t->net.set_favorites(HOUSE, more);
+  CHECK(see("new20") && t->until([] { return all_are("new", 20, GREEN); }));
+  t->net.set_favorites(HOUSE, favorites("third", 20));
+  CHECK(see("third20") && t->until([] { return all_are("third", 20, BLUE); }));
+  CHECK(web.count("example.com") == 60);
+}
+
+// The picture that loads belongs to a favorite that goes away.
+UI_TEST(pictures_image_for_another_favorite_while_it_loads) {
+  for (const bool decodes : {false, true}) {
+    const std::string old = decodes ? "olda" : "oldb", other = decodes ? "newa" : "newb";
+    printf("  while it %s\n", decodes ? "decodes" : "downloads");
+    chip::WebServer web;
+    Gate gate;
+    web.on(old + ".example.com", png(BLUE));
+    web.on(other + ".example.com", png(GREEN));
+    if (decodes)
+      web.on(old + ".example.com/20.png", jpeg(1024, 1024, RED));
+    else
+      web.on(old + ".example.com/20.png", gate.before(png(RED)));
+    if (!decodes)
+      CHECK(home());
+    chip::hold_delay = decodes;
+    t->net.set_favorites(HOUSE, favorites(old, 20));
+    CHECK(t->until([] { return !t->find("Favorites").empty(); }) && tap("Favorites") && see(old + "20"));
+    CHECK(t->until([&] { return web.count("/20.png") == 1; }) && t->until(loads));
+    if (decodes)
+      CHECK(in_decode(web, old + ".example.com/20.png"));
+    t->net.set_favorites(HOUSE, favorites(other, 20));
+    CHECK(see(other + "20"));
+    settle();
+    chip::hold_delay = false;
+    bool wrong = false;
+    CHECK(t->until([&] {
+      for (int i = 1; i <= 20; i++)
+        wrong = wrong || favorite_is(other + std::to_string(i), RED) || favorite_is(other + std::to_string(i), BLUE);
+      return all_are(other, 20, GREEN);
+    }));
+    CHECK(!wrong && tap("Home") && see("Groups"));
+  }
+}
+
 // ---- Redirects, lengths and TLS ----
 
 UI_TEST(pictures_by_other_ways) {

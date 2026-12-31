@@ -116,7 +116,7 @@ class SonosUi : public Component {
   void photo_done_(PictureResult result);
   void fav_art_done_(int slot, PictureResult result);
   void drop_photo_();
-  int fav_art_slot_(const std::string &url);
+  int fav_art_slot_(const sonos_core::State &s, const std::string &url);
   // False in a dry run: the command is logged, not sent.
   bool may_send_(const char *what, const std::string &target);
   void note_(const std::string &line);

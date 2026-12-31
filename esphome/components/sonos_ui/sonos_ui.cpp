@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <set>
 
 #include <esp_heap_caps.h>
 #ifdef USE_SONOS_UI_DEBUG
@@ -1610,16 +1611,30 @@ void SonosUi::rebuild_groups_(const State &state) {
 
 // ---------------------------------------------------------------- favorites
 
-// The slot of a picture, or -1. A new address takes a free one.
-int SonosUi::fav_art_slot_(const std::string &url) {
+// The slot of a picture, or -1. A new address takes a free one, or else one
+// whose address no favorite has any more. Only for rebuild_favorites_(): the
+// old tiles are gone then, so no tile shows the picture of that slot.
+int SonosUi::fav_art_slot_(const State &s, const std::string &url) {
   if (url.empty())
     return -1;
   auto it = this->art_slot_of_.find(url);
   if (it != this->art_slot_of_.end())
     return it->second;
   int slot = this->art_slot_of_.size();
-  if (slot == (int) this->fav_art_.size())
-    return -1;
+  if (slot == (int) this->fav_art_.size()) {
+    // Those of other households and the hidden ones count too.
+    std::set<std::string> used;
+    for (const core::Favorite &f : s.favorites)
+      used.insert(f.album_art_uri);
+    auto old = std::find_if(this->art_slot_of_.begin(), this->art_slot_of_.end(),
+                            [&](const auto &entry) { return used.count(entry.first) == 0; });
+    if (old == this->art_slot_of_.end())
+      return -1;
+    slot = old->second;
+    this->art_slot_of_.erase(old);
+    if (this->job_ == PictureJob::FAVORITE && this->job_slot_ == slot)
+      this->loader_.stop();
+  }
   this->art_slot_of_[url] = slot;
   this->fav_art_url_[slot] = url;
   this->fav_art_ok_[slot] = this->fav_art_failed_[slot] = false;
@@ -1660,7 +1675,7 @@ void SonosUi::rebuild_favorites_(const State &s) {
     // Art: the image when it loaded, else a gradient square with a note.
     lv_obj_t *art = box(tile, 56, 56, CARD, 14);
     lv_obj_set_style_clip_corner(art, true, 0);
-    int slot = this->fav_art_slot_(f->album_art_uri);
+    int slot = this->fav_art_slot_(s, f->album_art_uri);
     this->fav_tile_art_.push_back(art);
     this->fav_tile_slot_.push_back(slot);
     this->fav_tile_img_.push_back(slot >= 0 && this->fav_art_ok_[slot]);
