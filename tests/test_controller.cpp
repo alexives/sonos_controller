@@ -877,6 +877,38 @@ void test_renewal_granted_time() {
   CHECK(renewals(L) == 3 && r.net.subscriptions() == r.ctl.subscription_count() && !r.logged("Lost the"));
 }
 
+// Den grants one second, and each reply takes 600 ms. The other work still
+// gets its turn: the full read, and the 60 s check that brings Office back.
+void test_renewal_short_time() {
+  for (bool ends : {false, true}) {  // whether Den ends its subscriptions after that second
+    Rig r;
+    if (ends)
+      r.net.options.clock = test_clock;
+    r.net.with(D, [](fake::Speaker &s) { s.grant = "Second-1"; });
+    for (const auto &u : {K, B, L})
+      r.net.with(u, [](fake::Speaker &s) { s.grant = "Second-300"; });  // due once in this test
+    r.net.with(O, [](fake::Speaker &s) { s.refuse_subscribe = true; });
+    r.boot();
+    CHECK(!r.group(O).subscribed);
+    r.net.with(O, [](fake::Speaker &s) { s.refuse_subscribe = false; });
+    r.answer_ms = 600;
+    const int reads = r.count(K, "GetTransportInfo"), renewals = r.count(D, "RENEW");
+    r.net.take_calls();
+    for (const int64_t end = g_now + 360000; g_now < end;) {
+      r.step();
+      const auto calls = r.net.take_calls();
+      if (std::find(calls.begin(), calls.end(), "RENEW") == calls.end())
+        r.advance(10000);  // not while renewals are left: each of them has moved the clock
+    }
+    printf("  %d full reads, %d renewals\n", r.count(K, "GetTransportInfo") - reads, r.count(D, "RENEW") - renewals);
+    CHECK(r.count(K, "GetTransportInfo") == reads + 1);
+    CHECK(r.count(D, "RENEW") > renewals && r.count(K, "RENEW") >= 3 && r.count(L, "RENEW") >= 3);
+    CHECK(r.group(K).subscribed && r.group(L).subscribed && r.group(O).subscribed);
+    CHECK(!r.logged("on 10.0.0.1;") && !r.logged("on 10.0.0.2;") && !r.logged("on 10.0.0.5;"));
+    CHECK(ends || (!r.logged("on 10.0.0.3;") && r.group(D).subscribed));
+  }
+}
+
 void test_lost_subscription() {
   Rig r;
   r.boot();
@@ -2468,6 +2500,7 @@ const Test TESTS[] = {
     {"renewal_hold", test_renewal_hold},
     {"renewal_stop", test_renewal_stop},
     {"renewal_granted_time", test_renewal_granted_time},
+    {"renewal_short_time", test_renewal_short_time},
     {"lost_subscription", test_lost_subscription},
     {"unreadable_event", test_unreadable_event},
     {"unknown_event", test_unknown_event},

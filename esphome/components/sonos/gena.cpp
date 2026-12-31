@@ -20,10 +20,11 @@ int parse_timeout(const std::string &h, int fallback) {
   return v > 0 ? v : fallback;
 }
 
-// Renew a minute early, or at 80 % for short timeouts.
+// Renew a minute early, or at 80 % for short timeouts, but not in less than
+// 30 s: other work waits while a renewal is due, so one must not always be due.
 int64_t renew_time(int timeout_s) {
   int64_t lead = timeout_s > 300 ? 60 : timeout_s / 5;
-  return now_ms() + (timeout_s - lead) * 1000;
+  return now_ms() + std::max<int64_t>(timeout_s - lead, 30) * 1000;
 }
 
 }  // namespace
