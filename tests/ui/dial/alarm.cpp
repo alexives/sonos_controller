@@ -30,6 +30,10 @@ UI_TEST(alarm) {
   settle();
   CHECK(t->shown("Snooze") == 1 && t->shown("Favorites") == 0);
   CHECK(t->net.get(K).volume == 20 && t->net.get(K).count("SetVolume") == 0 && t->net.get(K).count("Next") == 0);
+  // And no list opened under the alarm.
+  t->net.end_alarm(K);
+  CHECK(gone("Snooze"));
+  CHECK(t->shown("Favorites") == 0);
 }
 
 UI_TEST(alarm_press_snoozes) {

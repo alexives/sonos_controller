@@ -565,13 +565,15 @@ void Network::notify_volume_(const Speaker &s) {
 }
 
 void Network::notify_group_volume_(const std::string &coordinator) {
-  bool mute = true;
-  for (const Speaker *m : this->members_(coordinator))
+  bool mute = true, fixed = true;
+  for (const Speaker *m : this->members_(coordinator)) {
     mute &= m->mute;
+    fixed &= m->fixed;
+  }
   this->notify_(this->speakers_.at(coordinator), "GroupRenderingControl",
                 {{"GroupVolume", std::to_string(this->group_volume_(coordinator))},
                  {"GroupMute", mute ? "1" : "0"},
-                 {"GroupVolumeChangeable", "1"}});
+                 {"GroupVolumeChangeable", fixed ? "0" : "1"}});
 }
 
 void Network::notify_house_(const std::string &household, const std::string &service) {

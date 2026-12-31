@@ -163,16 +163,21 @@ UI_TEST(ui_demo) {
   CHECK(t->net.get(K).state == "PLAYING" && t->net.get(K).volume == 20);
 }
 
-// A room alone, shown as a group: it gets a group volume to draw.
+// A room alone with a fixed volume, shown as a group: it has no group volume,
+// so it gets one to draw.
 UI_TEST(ui_demo_group_of_one) {
   CHECK(home());
   t->net.leave(B);
   CHECK(t->until([] { return t->shown_part("Kitchen") == 0; }));
+  t->net.with(K, [](fake::Speaker &s) { s.fixed = true; });
+  t->net.set_volume(K, 20);
+  CHECK(gone("20"));
   CHECK(ui("demo=group"));
   CHECK(see("Kitchen + 2"));
   CHECK(ui("tap=120,30"));
   CHECK(see("All 3 rooms"));
-  CHECK(see("20"));
+  CHECK(ring(31, MINT));
+  CHECK(t->shown("All 3 rooms") == 1);
 }
 
 // The clock with no time yet: it draws nothing.

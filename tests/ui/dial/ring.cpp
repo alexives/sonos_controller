@@ -102,7 +102,7 @@ UI_TEST(ring_fixed_volume) {
   t->net.with(K, [](fake::Speaker &s) { s.fixed = true; });
   t->net.set_volume(K, 20);
   CHECK(gone("20"));
-  CHECK(ring(0, YELLOW) || ring(0, TRACK));
+  CHECK(ring(0, TRACK));
   CHECK(!arc().drawn);
   t->turn(1);
   CHECK(see("The volume is fixed"));
@@ -155,6 +155,24 @@ UI_TEST(ring_group_from_the_label) {
   CHECK(ring(room, YELLOW));
   t->turn(1);
   CHECK(t->until([&] { return t->net.get(K).volume == room + 2; }));
+}
+
+// The volume that the ring asked for is the room's: the group starts from its own.
+UI_TEST(ring_label_tap_drops_the_asked_volume) {
+  CHECK(home());
+  CHECK(t->quiet());
+  // The speaker reports nothing new, so only the ring's own number can change.
+  t->net.with(K, [](fake::Speaker &s) {
+    s.fault = fake::Fault::HANG;
+    s.fault_action = "SetVolume";
+  });
+  t->turn(1);
+  CHECK(t->until([] { return t->shown("22") == 2; }));
+  t->tap(120, 30);
+  CHECK(see("All 2 rooms"));
+  CHECK(arc().value == 30 && arc().color == MINT);
+  t->turn(1);
+  CHECK(ring(32, MINT));
 }
 
 UI_TEST(ring_group_setting) {

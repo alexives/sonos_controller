@@ -49,7 +49,7 @@ UI_TEST(long_room_name) {
   CHECK(home());
   // Cut before the number, which always shows.
   const std::string cut = renamed("Upstairs Reading Room", "Upstairs");
-  CHECK(cut.size() < strlen("Upstairs Reading Room + 1") && whole(cut));
+  CHECK(!cut.empty() && cut.size() < strlen("Upstairs Reading Room + 1") && whole(cut));
   // The same without a number: "only", when the ring is for the group.
   change([](auto &v) { v.ring_group = true; });
   t->tap(120, 30);
@@ -72,7 +72,7 @@ UI_TEST(long_name_keeps_what_fits) {
   CHECK(home());
   const std::string with = renamed("Ren\u00E9 Ren\u00E9 Ren\u00E9 Ren\u00E9", "Ren");
   const std::string plain = renamed("Rene Rene Rene Rene", "Rene");
-  CHECK(whole(with));
+  CHECK(!with.empty() && !plain.empty() && whole(with));
   // Both are cut after the same number of letters.
   auto letters = [](const std::string &s) {
     size_t n = 0;

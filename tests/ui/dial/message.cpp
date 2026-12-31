@@ -47,8 +47,9 @@ UI_TEST(wifi_lost) {
   CHECK(t->shown("No WiFi") == 1 && t->shown("Favorites") == 0);
   CHECK(t->net.get(K).count("Pause") == 0);
   chip::online = true;
-  CHECK(see("First"));
-  CHECK(t->shown("No WiFi") == 0);
+  CHECK(gone("No WiFi"));
+  // Home, not a list that the swipe opened under the message.
+  CHECK(t->shown("First") == 1 && t->shown("Favorites") == 0);
 }
 
 // add_speakers() takes the network away before the start.

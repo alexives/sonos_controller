@@ -35,12 +35,19 @@ inline bool home() {
 // For a check that nothing happens: time for the screen to change.
 inline void settle() { std::this_thread::sleep_for(std::chrono::milliseconds(400)); }
 
+// As t->until(), but less than the 8 s after which the Dial goes home by itself:
+// a screen that did not close must not pass as closed.
+inline bool soon(const std::function<bool()> &ok) {
+  const auto start = std::chrono::steady_clock::now();
+  return t->until(ok) && std::chrono::steady_clock::now() - start < std::chrono::seconds(5);
+}
+
 inline bool see(const std::string &text) {
-  return t->until([&] { return t->shown(text) == 1; });
+  return soon([&] { return t->shown(text) == 1; });
 }
 
 inline bool gone(const std::string &text) {
-  return t->until([&] { return t->shown(text) == 0; });
+  return soon([&] { return t->shown(text) == 0; });
 }
 
 inline void change(const std::function<void(esphome::panel_settings::Values &)> &fn) {
