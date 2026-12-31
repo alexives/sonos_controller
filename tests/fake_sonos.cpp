@@ -255,10 +255,10 @@ std::vector<std::string> Network::take_calls() {
   return std::exchange(this->calls_, {});
 }
 
-std::string Network::sid_of(const std::string &uuid) {
+std::string Network::sid_of(const std::string &uuid, const std::string &service) {
   std::lock_guard<std::mutex> g(this->lock_);
   for (const auto &s : this->subs_)
-    if (s.uuid == uuid)
+    if (s.uuid == uuid && (service.empty() || s.service == service))
       return s.sid;
   return "";
 }

@@ -149,7 +149,8 @@ class Network {
   void leave(const std::string &uuid);  // from another app; a coordinator hands its group on
 
   size_t subscriptions();  // without the ones that ended
-  std::string sid_of(const std::string &uuid);  // of one subscription on it; empty: none
+  // Of one subscription on it, for this service ("AVTransport"; empty: any). Empty: none.
+  std::string sid_of(const std::string &uuid, const std::string &service = "");
   // `calls` of all speakers in one list, in order, since the last call.
   std::vector<std::string> take_calls();
   Stats take_stats();  // since the last call

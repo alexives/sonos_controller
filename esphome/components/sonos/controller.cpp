@@ -458,10 +458,15 @@ void Controller::run_commands_() {
     }
     std::string err;
     bool ok = !this->ip_of_(cmd.target).empty();
-    if (!ok)
+    if (!ok) {
       err = "unknown speaker";
-    else
+      // The command does not take its volume, and one that waits stops every later one.
+      std::lock_guard<std::mutex> g(this->lock_);
+      this->pending_group_volume_.erase(cmd.target);
+      this->pending_room_volume_.erase(cmd.target);
+    } else {
       ok = cmd.run(err);
+    }
     if (ok) {
       this->log_(LogLevel::DEBUG, "%s on %s: OK", cmd.label.c_str(), cmd.target.c_str());
       // A group without events shows the result at once.

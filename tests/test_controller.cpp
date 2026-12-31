@@ -6,11 +6,14 @@
 //
 //   test_controller [part of a test name]
 #include <algorithm>
+#include <arpa/inet.h>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <netinet/in.h>
 #include <thread>
 
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -20,6 +23,7 @@
 #include "fake_sonos.h"
 #include "http.h"
 #include "memory.h"
+#include "xml.h"
 
 // tsan has an operator new of its own, and on Linux there can be only one. So a
 // build with tsan does not measure the RAM, and the others do.
@@ -102,6 +106,8 @@ struct ControllerTest {
   static void http(Controller &c, const std::string &ip, HttpOutcome o) { c.on_http(ip, o); }
   static ControllerConfig &config(Controller &c) { return c.cfg_; }
   static void discover(Controller &c) { c.discover_(); }
+  static void event(Controller &c, GenaEvent ev) { c.handle_event_(ev); }
+  static size_t raw_groups(Controller &c) { return c.raw_.size(); }
   static size_t last_seen(Controller &c) { return c.last_seen_.size(); }
   static int64_t last_seen(Controller &c, const std::string &uuid) { return c.last_seen_.at(uuid); }
   static std::string household_of(Controller &c, const std::string &uuid) { return c.household_of_(uuid); }
@@ -167,6 +173,8 @@ struct Rig {
   // How far a request moves the clock: with an answer, and without one.
   int64_t answer_ms = 0, silence_ms = 0;
   std::function<void()> on_request;  // before each one
+  std::string silent;                // this address gives no answer after `replies` more requests
+  int replies = 0;
 
   static ControllerConfig config() {
     ControllerConfig c;
@@ -217,6 +225,8 @@ struct Rig {
         host = "none";
         return true;
       }
+      if (host == this->silent && this->replies-- <= 0)
+        return false;
       port = this->net.port_of(host);
       host = "127.0.0.1";
       g_now += port != 0 ? this->answer_ms : this->silence_ms;
@@ -303,6 +313,17 @@ struct Rig {
     ControllerTest::ssdp(ctl, n);
     n.alive = true;
     ControllerTest::ssdp(ctl, n);
+  }
+
+  // Sends one event of a speaker, with this body, and gives the reply.
+  std::string event(const std::string &uuid, const std::string &service, const std::string &body) {
+    int fd = fake::connect_local(ctl.event_port());
+    fake::send_text(fd, "NOTIFY /notify/1 HTTP/1.1\r\nSID: " + net.sid_of(uuid, service) +
+                            "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+    step();
+    std::string reply = fake::read_all(fd);
+    ::close(fd);
+    return reply;
   }
 
   bool changed(Change kind, const std::string &id) const {
@@ -2452,6 +2473,484 @@ void test_ram_log_and_group_all() {
   CHECK_RAM(u.largest < 32 * sizeof(GroupState) / 2);
 }
 
+// ---- The real network, on this computer only ----
+
+uint16_t port_of(int fd) {
+  sockaddr_in a{};
+  socklen_t len = sizeof(a);
+  getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len);
+  return ntohs(a.sin_port);
+}
+int udp_socket(uint32_t address) {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(address);
+  CHECK(::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0);
+  return fd;
+}
+
+// No search leaves this computer: main() starts with this one.
+void no_search() {
+  set_udp_route_for_test([](std::string &host, uint16_t &port) {
+    host = "127.0.0.1";
+    port = 9;
+  });
+}
+
+// Moves on by itself with each look, so that a search takes no real time: it
+// waits for the next packet, looks at the clock, and so on.
+int64_t search_clock() { return g_now += 100; }
+
+// Answers the searches: the same packet again and again, from the first
+// question on, so that a search never waits for long.
+struct Search {
+  std::string mdns, ssdp;  // the packets
+  int mdns_fd = udp_socket(INADDR_LOOPBACK), ssdp_fd = udp_socket(INADDR_LOOPBACK);
+  std::atomic<int> mdns_asked{0}, ssdp_asked{0};
+  std::atomic<bool> stop{false};
+  std::thread thread;
+
+  Search(std::string mdns_packet, std::string ssdp_packet) : mdns(std::move(mdns_packet)), ssdp(std::move(ssdp_packet)) {
+    set_udp_route_for_test([this](std::string &host, uint16_t &port) {
+      const bool is_mdns = host == "224.0.0.251" && port == 5353, is_ssdp = host == "239.255.255.250" && port == 1900;
+      CHECK(is_mdns || is_ssdp);
+      host = "127.0.0.1";
+      port = port_of(is_mdns ? this->mdns_fd : this->ssdp_fd);
+    });
+    this->thread = std::thread([this] {
+      sockaddr_in mdns_to{}, ssdp_to{};
+      while (!this->stop) {
+        this->answer_(this->mdns_fd, this->mdns, mdns_to, this->mdns_asked);
+        this->answer_(this->ssdp_fd, this->ssdp, ssdp_to, this->ssdp_asked);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+    });
+    clock_for_test = search_clock;
+  }
+  ~Search() {
+    clock_for_test = test_clock;
+    this->stop = true;
+    this->thread.join();
+    no_search();
+    ::close(this->mdns_fd);
+    ::close(this->ssdp_fd);
+  }
+
+ private:
+  static void answer_(int fd, const std::string &packet, sockaddr_in &to, std::atomic<int> &asked) {
+    char buf[1024];
+    sockaddr_in from{};
+    socklen_t len = sizeof(from);
+    if (recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&from), &len) > 0) {
+      asked++;
+      to = from;
+    }
+    if (to.sin_port != 0)
+      sendto(fd, packet.data(), packet.size(), 0, reinterpret_cast<sockaddr *>(&to), sizeof(to));
+  }
+};
+
+std::string be16(size_t v) { return {static_cast<char>(v >> 8), static_cast<char>(v & 0xFF)}; }
+std::string dns_name(const std::vector<std::string> &labels) {
+  std::string out;
+  for (const auto &l : labels)
+    out += static_cast<char>(l.size()) + l;
+  return out + '\0';
+}
+// The records of one player at 10.0.0.<last>: PTR, SRV and A.
+std::string mdns_player(const std::string &uuid, int last) {
+  const std::string service = dns_name({"_sonos", "_tcp", "local"}), host = dns_name({uuid, "local"}),
+                    name = dns_name({uuid + "@Room", "_sonos", "_tcp", "local"});
+  auto record = [](const std::string &of, int type, const std::string &data) {
+    return of + be16(static_cast<size_t>(type)) + be16(1) + be16(0) + be16(120) + be16(data.size()) + data;
+  };
+  return record(service, 12, name) + record(name, 33, std::string(6, '\0') + host) +
+         record(host, 1, std::string("\x0a\0\0", 3) + static_cast<char>(last));
+}
+std::string mdns_packet(int players, const std::string &records) {
+  return be16(0) + be16(0x8400) + be16(0) + be16(static_cast<size_t>(3 * players)) + be16(0) + be16(0) + records;
+}
+
+void test_search_mdns() {
+  Rig r;
+  r.ctl.set_discover_for_test(nullptr);
+  {
+    // One of them does not answer: the others count.
+    Search search(mdns_packet(3, mdns_player("RINCON_X", 99) + mdns_player(D, 3) + mdns_player(O, 7)), "");
+    r.step();
+    CHECK(search.mdns_asked > 0 && search.ssdp_asked == 0);
+  }
+  CHECK(r.logged("Discovery: 3 players by mDNS in ") && r.logged("10.0.0.99: "));
+  // mDNS does not tell the household, so both were asked for it.
+  CHECK(r.count(D, "GetHouseholdID") == 1 && r.count(O, "GetHouseholdID") == 1 && r.count(K, "GetHouseholdID") == 0);
+  r.settle();
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.room(K).household_id == H1 && r.room(O).household_id == H2);
+}
+
+void test_search_ssdp() {
+  Rig r;
+  r.ctl.set_discover_for_test(nullptr);
+  {
+    Search search("no answer", "HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.7:1400/xml/device_description.xml\r\n"
+                               "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n"
+                               "USN: uuid:" + O + "::urn:schemas-upnp-org:device:ZonePlayer:1\r\n"
+                               "X-RINCON-HOUSEHOLD: " + H2 + "\r\n\r\n");
+    r.step();
+    CHECK(search.mdns_asked > 0 && search.ssdp_asked > 0);
+  }
+  CHECK(r.logged("Discovery: 1 players by SSDP in "));
+  CHECK(r.count(O, "GetHouseholdID") == 0);  // the answer has it
+  CHECK(r.ctl.snapshot().rooms.size() == 1 && r.room(O).label == "Office");
+}
+
+// The byebye of a speaker comes in through the listener.
+void test_listener() {
+  Rig r;
+  int fd = udp_socket(INADDR_LOOPBACK);
+  int free_port = udp_socket(INADDR_ANY);
+  const uint16_t port = port_of(free_port);
+  ::close(free_port);
+  set_udp_route_for_test([port](std::string &, uint16_t &to) { to = port; });
+  ControllerTest::config(r.ctl).listen_ssdp = true;
+  r.boot();
+  CHECK(!r.logged("found by timeout only") && r.room(D).online);
+  in_addr lo{htonl(INADDR_LOOPBACK)};
+  unsigned char ttl = 0;  // not past this computer
+  CHECK(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &lo, sizeof(lo)) == 0);
+  CHECK(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)) == 0);
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(port);
+  inet_pton(AF_INET, "239.255.255.250", &to.sin_addr);
+  const std::string bye = "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nNTS: ssdp:byebye\r\nUSN: uuid:" + D +
+                          "::urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n";
+  CHECK(sendto(fd, bye.data(), bye.size(), 0, reinterpret_cast<sockaddr *>(&to), sizeof(to)) > 0);
+  ::close(fd);
+  CHECK(r.until([](const State &s) { return !s.room(D)->online; }));
+  CHECK(r.logged("Den said byebye; offline") && r.room(K).online);
+  no_search();
+}
+
+void test_no_listener() {
+  Rig r;
+  set_udp_route_for_test([](std::string &group, uint16_t &port) {
+    group = "10.0.0.1";  // no group that it can join
+    port = 0;
+  });
+  ControllerTest::config(r.ctl).listen_ssdp = true;
+  r.boot();
+  CHECK(r.logged("multicast join failed; offline rooms are found by timeout only"));
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.group(K).title == "First");
+  no_search();
+}
+
+// Another program has the event port: no subscriptions, and the state is read.
+void test_no_event_port() {
+  Rig r;
+  HttpServer other;
+  CHECK(other.start(0));
+  ControllerTest::config(r.ctl).event_port = other.port();
+  r.boot();
+  CHECK(r.logged(("Could not open the event server on port " + std::to_string(other.port())).c_str()));
+  CHECK(r.ctl.event_port() == 0 && r.ctl.subscription_count() == 0 && r.net.subscriptions() == 0);
+  CHECK(!r.logged("subscriptions failed"));  // it does not try
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.group(K).title == "First" && !r.group(K).subscribed);
+  CHECK(r.room(B).volume == 40);
+  // What a command did shows at once, a change from another app with the next poll.
+  r.ctl.pause(K);
+  r.step();
+  CHECK(r.group(K).play_state == PlayState::PAUSED);
+  r.net.with(K, [](fake::Speaker &s) { s.track = 1; });
+  r.advance(9000);
+  r.step();
+  CHECK(r.group(K).title == "First");
+  r.advance(1000);
+  r.step();
+  CHECK(r.group(K).title == "Second & last");
+}
+
+void test_start_twice() {
+  Rig r;
+  r.ctl.start();
+  const uint16_t port = r.ctl.event_port();
+  CHECK(port != 0);
+  r.ctl.start();
+  CHECK(r.ctl.event_port() == port && r.log.size() == 1);
+  r.boot();
+  CHECK(r.ctl.event_port() == port && r.ctl.subscription_count() == 4 * 2 + 5 + 2 * 3);
+}
+
+void test_change_names() {
+  const std::pair<Change, const char *> names[] = {
+      {Change::TOPOLOGY, "topology"},           {Change::GROUP, "group"},
+      {Change::ROOM_VOLUME, "room_volume"},     {Change::FAVORITES, "favorites"},
+      {Change::ALARM_STARTED, "alarm_started"}, {Change::ALARM_ENDED, "alarm_ended"},
+      {Change::COMMAND_FAILED, "command_failed"}, {static_cast<Change>(99), "?"},
+  };
+  for (const auto &n : names)
+    CHECK(std::string(change_name(n.first)) == n.second);
+}
+
+// The settings page sends every setting again: no change, no new version.
+void test_same_settings() {
+  Rig r;
+  r.boot();
+  r.ctl.set_hidden_rooms({D});
+  r.ctl.set_default_room(K);
+  CHECK(r.ctl.take_changes().size() == 1 && r.room(D).hidden);
+  const uint32_t version = r.ctl.version();
+  r.ctl.set_hidden_rooms({D});
+  r.ctl.set_room_hidden(D, true);
+  r.ctl.set_default_room(K);
+  CHECK(r.ctl.version() == version && r.ctl.take_changes().empty() && r.room(D).hidden);
+}
+
+// ---- Odd events ----
+
+std::string property(const std::string &name, const std::string &value) {
+  return "<e:propertyset><e:property><" + name + ">" + xml_escape(value) + "</" + name + "></e:property></e:propertyset>";
+}
+std::string last_change(const std::string &values) {
+  return property("LastChange", "<Event><InstanceID val=\"0\">" + values + "</InstanceID></Event>");
+}
+std::string didl(const std::string &inner) {
+  return xml_escape("<DIDL-Lite><item id=\"-1\">" + inner + "</item></DIDL-Lite>");
+}
+
+// Radio with the song in one text: that is the title, and nobody is the artist.
+void test_song_on_the_radio() {
+  Rig r;
+  r.boot();
+  const std::string head = "<TransportState val=\"PLAYING\"/><AVTransportURI val=\"" + RADIO +
+                           "\"/><AVTransportURIMetaData val=\"" + didl("<dc:title>Radio One</dc:title>") +
+                           "\"/><CurrentTrackMetaData val=\"";
+  const std::string file = "<dc:title>stream.mp3</dc:title><dc:creator>Host</dc:creator><r:streamContent>";
+  CHECK(r.event(D, "AVTransport", last_change(head + didl(file + "Ann - Song</r:streamContent>") + "\"/>")).find(" 200 ") !=
+        std::string::npos);
+  GroupState g = r.group(D);
+  CHECK(g.title == "Ann - Song" && g.artist.empty() && g.station == "Radio One" && g.play_state == PlayState::PLAYING);
+}
+
+// Events with XML that is cut or that has not what the event is for: the
+// speaker gets its reply, and nothing is read again or taken away.
+void test_bad_events() {
+  Rig r;
+  r.boot();
+  const uint32_t version = r.ctl.version();
+  const std::string list = property("ZoneGroupState", "<ZoneGroupState><ZoneGroups></ZoneGroups></ZoneGroupState>");
+  const int alarms = r.count(B, "ListAlarms"), favorites_read = r.count(B, "Browse");
+  for (const char *service : {"ZoneGroupTopology", "AlarmClock", "ContentDirectory", "RenderingControl", "GroupRenderingControl"})
+    for (const std::string &body :
+         {std::string(), std::string("no XML"), property("Other", "1"), property("ZoneGroupState", "<ZoneGroupState><ZoneGr"),
+          property("LastChange", "<Event><InstanceID val=\"0\"><Volume channel=\"Mas"), list.substr(0, list.size() / 2)}) {
+      // These services are on Bath, the first player of the list, but the group is Kitchen's.
+      const std::string uuid = std::string(service) == "GroupRenderingControl" ? K : B;
+      CHECK(r.event(uuid, service, body).find("HTTP/1.1 200 ") == 0);
+    }
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.ctl.snapshot().favorites_for(K).size() == 6);
+  CHECK(r.count(B, "ListAlarms") == alarms && r.count(B, "Browse") == favorites_read);
+  CHECK(r.room(B).volume == 40 && r.group(K).group_volume == 30 && r.group(K).title == "First");
+  // The events of the group each count as a change; no other one does.
+  CHECK(r.ctl.version() == version + 6 && !r.logged("Could not read an event"));
+}
+
+// A speaker that is no coordinator (any more) still sends an event for its
+// group, and one that is in no room list sends one: they change nothing.
+void test_events_with_no_group() {
+  Rig r;
+  r.boot();
+  const uint32_t version = r.ctl.version();
+  const size_t groups = ControllerTest::raw_groups(r.ctl);
+  for (const char *ip : {"10.0.0.2", "10.0.0.99"})
+    for (Service service : {Service::AV_TRANSPORT, Service::GROUP_RENDERING_CONTROL}) {
+      GenaEvent ev;
+      ev.ip = ip;
+      ev.service = service;
+      ev.properties = {{"GroupVolume", "77"}};
+      ev.last_change = {{"TransportState", "STOPPED", ""}, {"AlarmRunning", "1", ""}};
+      ControllerTest::event(r.ctl, ev);
+    }
+  CHECK(r.ctl.version() == version && ControllerTest::raw_groups(r.ctl) == groups);
+  CHECK(r.group(K).group_volume == 30 && r.group(K).play_state == PlayState::PLAYING && !r.group(K).alarm_running);
+}
+
+// The events of a household can come from a speaker that is not the one it is
+// asked with: the room list tells the household.
+void test_household_of_other_speaker() {
+  Rig r;
+  r.boot();
+  const int read = r.count(D, "Browse"), other = r.count(O, "Browse");
+  GenaEvent ev;
+  ev.service = Service::CONTENT_DIRECTORY;
+  ev.properties = {{"FavoritesUpdateID", "new,1"}};
+  ev.ip = "10.0.0.99";  // in no list
+  ControllerTest::event(r.ctl, ev);
+  CHECK(!r.logged("Favorites changed"));
+  r.net.set_favorites(H1, {{"FV:2/9", "New", "x-sonosapi-stream:n"}});
+  ev.ip = "10.0.0.3";
+  ControllerTest::event(r.ctl, ev);
+  CHECK(r.count(D, "Browse") > read && r.count(O, "Browse") == other);
+  CHECK(r.ctl.snapshot().favorites_for(K).size() == 1 && r.ctl.snapshot().favorites_for(O).size() == 1);
+}
+
+std::string room_list(const std::vector<std::pair<std::string, std::vector<fake::Speaker>>> &groups) {
+  std::string out = "<ZoneGroupState><ZoneGroups>";
+  for (const auto &g : groups) {
+    out += "<ZoneGroup Coordinator=\"" + g.first + "\" ID=\"" + g.first + ":1\">";
+    for (const auto &s : g.second)
+      out += "<ZoneGroupMember UUID=\"" + s.uuid + "\" Location=\"http://" + s.ip +
+             ":1400/xml/device_description.xml\" ZoneName=\"" + s.name + "\" BootSeq=\"33\"/>";
+    out += "</ZoneGroup>";
+  }
+  return property("ZoneGroupState", out + "</ZoneGroups></ZoneGroupState>");
+}
+
+// A room list where the coordinator of a group is missing: its rooms and the
+// other groups still work.
+void test_group_without_coordinator() {
+  Rig r;
+  r.boot();
+  r.event(B, "ZoneGroupTopology",
+          room_list({{"RINCON_GONE", {r.net.get(B)}}, {K, {r.net.get(K)}}, {D, {r.net.get(D)}}}));
+  CHECK(r.ctl.snapshot().rooms.size() == 4 && r.ctl.snapshot().groups.size() == 4);
+  GroupState g = r.group("RINCON_GONE");
+  CHECK(!g.members.empty() && g.members.back() == B && !g.subscribed && g.transport_state.empty());
+  CHECK(r.group(K).subscribed && r.group(D).subscribed);
+  // 2 for each of the 3 groups with a coordinator, 1 for each room, 3 for each household.
+  CHECK(r.ctl.subscription_count() == 3 * 2 + 4 + 2 * 3);
+  r.advance(10000);  // the poll of groups with no events
+  r.ctl.set_room_volume(B, 12);
+  CHECK(r.until([](const State &s) { return s.room(B)->volume == 12; }));
+  CHECK(r.net.get(B).volume == 12);
+}
+
+// The volume of a room that is not in the list (any more) cannot be set. When
+// the room is back, it can.
+void test_volume_after_room_was_gone() {
+  Rig r;
+  r.boot();
+  r.event(B, "ZoneGroupTopology", room_list({{K, {r.net.get(K), r.net.get(B)}}}));
+  CHECK(r.ctl.snapshot().room(D) == nullptr);
+  r.ctl.set_room_volume(D, 11);
+  r.ctl.set_group_volume(D, 11);
+  r.step();
+  CHECK(r.changed(Change::COMMAND_FAILED, D) && r.failure(D) == "SetVolume: unknown speaker");
+  r.net.send_topology(H1);
+  CHECK(r.until([](const State &s) { return s.room(D) != nullptr && s.group(D) != nullptr; }));
+  r.settle();
+  CHECK(r.net.get(D).volume == 20);  // not the old value
+  r.ctl.set_room_volume(D, 33);
+  CHECK(r.until([](const State &s) { return s.room(D)->volume == 33; }));
+  r.ctl.set_group_volume(D, 44);
+  CHECK(r.until([](const State &s) { return s.room(D)->volume == 44; }));
+}
+
+// ---- Reads that fail ----
+
+// The volume is read, and then the speaker is silent: the mute stays as it was.
+void test_mute_not_read() {
+  Rig r;
+  r.net.with(D, [](fake::Speaker &s) { s.mute = true; });
+  r.boot();
+  CHECK(r.room(D).mute && r.room(D).volume == 20);
+  r.net.with(D, [](fake::Speaker &s) {
+    s.mute = false;
+    s.volume = 33;
+  });
+  r.silent = "10.0.0.3";
+  r.replies = 1;
+  r.advance(28000);  // a quiet room is asked after 30 s
+  CHECK(r.wait(10, [](const State &s) { return s.room(D)->volume == 33; }) > 0);
+  CHECK(r.room(D).mute && r.room(D).online && r.room(D).volume_available);
+  r.silent.clear();
+  CHECK(r.wait(20, [](const State &s) { return !s.room(D)->mute; }) > 0);
+}
+
+// The favorites change while one of them plays: only that group changes.
+void test_playing_favorite_new_id() {
+  Rig r;
+  r.boot();
+  r.ctl.play_favorite(D, "FV:2/1");
+  CHECK(r.until([](const State &s) { return s.group(D)->playing_favorite == "FV:2/1"; }));
+  r.settle();
+  r.changes.clear();
+  r.net.set_favorites(H1, {{"FV:2/20", "Radio One", RADIO}});
+  CHECK(r.until([](const State &s) { return s.group(D)->playing_favorite == "FV:2/20"; }));
+  CHECK(r.changed(Change::FAVORITES, H1) && r.changed(Change::GROUP, D) && !r.changed(Change::GROUP, K));
+}
+
+void test_alarm_list_not_read() {
+  Rig r;
+  r.boot();
+  r.net.with(B, [](fake::Speaker &s) {
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "ListAlarms";
+  });
+  r.net.set_alarms(H1, {{"11", "09:00:00", D}});
+  CHECK(r.until([&](const State &) { return r.logged("Alarms from 10.0.0.2: "); }));
+  // The old list stays.
+  r.net.start_alarm(K, "11");
+  CHECK(r.until([](const State &s) { return s.group(K)->alarm_running; }));
+  CHECK(r.group(K).alarm.start_time == "07:00:00" && r.group(K).alarm.room_label == "Bath");
+}
+
+// An alarm rings, and the speaker does not say which: it shows with the name
+// of the room, and can be stopped.
+void test_alarm_without_details() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetRunningAlarmProperties";
+  });
+  r.net.start_alarm(D, "11");
+  CHECK(r.until([](const State &s) { return s.group(D)->alarm_running; }));
+  CHECK(r.logged("Running alarm on 10.0.0.3: ") && r.changed(Change::ALARM_STARTED, D));
+  GroupState g = r.group(D);
+  CHECK(g.alarm.id.empty() && g.alarm.start_time.empty() && g.alarm.room_uuid == D && g.alarm.room_label == "Den");
+  r.ctl.stop_alarm(D);
+  CHECK(r.until([](const State &s) { return !s.group(D)->alarm_running; }));
+}
+
+// ---- Subscriptions ----
+
+void test_subscribe_errors() {
+  Rig r;
+  GenaClient gena;
+  std::string err;
+  CHECK(!gena.subscribe("10.0.0.3", Service::RENDERING_CONTROL, &err) && err == "NOTIFY server not started");
+  CHECK(!gena.subscribe("10.0.0.3", Service::RENDERING_CONTROL));
+  CHECK(gena.start(0));
+  CHECK(!gena.subscribe("kitchen", Service::RENDERING_CONTROL, &err) && err == "no local address for kitchen");
+  CHECK(!gena.subscribe("kitchen", Service::RENDERING_CONTROL));
+  CHECK(r.asked.empty() && gena.count() == 0);
+}
+
+// A subscription is renewed before the time that the speaker gave ends: 60 s
+// for a long one, a fifth for a short one. No number: the time that was asked for.
+void test_renewal_times() {
+  Rig r;
+  for (const auto &t : std::vector<std::pair<std::string, int>>{
+           {"Second-1800", 1740}, {"Second-100", 80}, {"infinite", 1140}, {"Second-x", 1140}, {"Second-0", 1140}}) {
+    r.net.with(D, [&](fake::Speaker &s) { s.grant = t.first; });
+    GenaClient gena;
+    CHECK(gena.start(0));
+    gena.set_callback_host("127.0.0.1");
+    CHECK(gena.subscribe("10.0.0.3", Service::RENDERING_CONTROL));
+    for (int i = 0; i < 2; i++) {  // a renewal gives a new time
+      r.asked.clear();
+      r.advance(t.second * 1000 - 1);
+      gena.poll(0, nullptr);
+      CHECK(r.asked["10.0.0.3"] == 0);
+      r.advance(1);
+      gena.poll(0, nullptr);
+      CHECK(r.asked["10.0.0.3"] == 1 && gena.count() == 1);
+    }
+    gena.stop();
+  }
+}
+
 const Test TESTS[] = {
     {"ram_layout", test_ram_layout},
     {"layout_keeps_values", test_layout_keeps_values},
@@ -2550,8 +3049,31 @@ const Test TESTS[] = {
     {"typed_calls", test_typed_calls},
     {"threads", test_threads},
     {"hide_race", test_hide_race},
+    {"search_mdns", test_search_mdns},
+    {"search_ssdp", test_search_ssdp},
+    {"listener", test_listener},
+    {"no_listener", test_no_listener},
+    {"no_event_port", test_no_event_port},
+    {"start_twice", test_start_twice},
+    {"change_names", test_change_names},
+    {"same_settings", test_same_settings},
+    {"song_on_the_radio", test_song_on_the_radio},
+    {"bad_events", test_bad_events},
+    {"events_with_no_group", test_events_with_no_group},
+    {"household_of_other_speaker", test_household_of_other_speaker},
+    {"group_without_coordinator", test_group_without_coordinator},
+    {"volume_after_room_was_gone", test_volume_after_room_was_gone},
+    {"mute_not_read", test_mute_not_read},
+    {"playing_favorite_new_id", test_playing_favorite_new_id},
+    {"alarm_list_not_read", test_alarm_list_not_read},
+    {"alarm_without_details", test_alarm_without_details},
+    {"subscribe_errors", test_subscribe_errors},
+    {"renewal_times", test_renewal_times},
 };
 
 }  // namespace
 
-int main(int argc, char **argv) { return run_tests(TESTS, argc > 1 ? argv[1] : nullptr); }
+int main(int argc, char **argv) {
+  no_search();
+  return run_tests(TESTS, argc > 1 ? argv[1] : nullptr);
+}
