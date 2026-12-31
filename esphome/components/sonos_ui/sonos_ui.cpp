@@ -38,6 +38,7 @@ static const Grad WARM{0xFFD36B, 0xFF9F6B, 0x2A1400}, MINT{0x6FE3B5, 0x5FE0E0, 0
 static const Grad TILE_GRADS[] = {WARM, BLUEV, MINT, CORAL};
 static const uint32_t DOTS[] = {0x7FB2FF, 0x6FE3B5, 0x5FE0E0, 0xFFB36B, 0xD6F07A, 0xFF8FA3, 0xC4A1FF, 0x9DB4FF};
 static const int SNOOZE_MINUTES = 9;
+static const uint32_t FAV_ART_RETRY_MS = 60 * 60 * 1000;
 
 enum Kind : int {
   K_SETTINGS,
@@ -486,6 +487,10 @@ void SonosUi::setup() {
   }
   this->fav_art_url_.assign(this->fav_art_.size(), "");
   this->fav_art_ok_.assign(this->fav_art_.size(), false);
+  this->fav_art_failed_.assign(this->fav_art_.size(), false);
+  this->fav_art_failed_at_.assign(this->fav_art_.size(), 0);
+  // These two only note the result, and loop() starts the next download:
+  // update() can call them before it returns.
   for (size_t i = 0; i < this->fav_art_.size(); i++) {
     this->fav_art_[i]->add_on_finished_callback([this, i](bool) {
       this->fav_art_ok_[i] = true;
@@ -493,14 +498,11 @@ void SonosUi::setup() {
         this->fav_art_busy_ = -1;
       // Not a rebuild of the grid: that deletes the tile under a finger.
       this->fav_art_new_ = true;
-      this->load_next_fav_art_();
     });
     this->fav_art_[i]->add_on_error_callback([this, i]() {
       ESP_LOGW(TAG, "Favorite art failed: %s", this->fav_art_url_[i].c_str());
       this->fav_art_ok_[i] = false;
-      if (this->fav_art_busy_ == (int) i)
-        this->fav_art_busy_ = -1;
-      this->load_next_fav_art_();
+      this->fail_fav_art_(i);
     });
   }
   this->show_page_(HOME);
@@ -896,17 +898,30 @@ void SonosUi::load_art_(const std::string &url) {
   this->art_->update();
 }
 
+void SonosUi::fail_fav_art_(int slot) {
+  this->fav_art_failed_[slot] = true;
+  this->fav_art_failed_at_[slot] = millis();
+  if (this->fav_art_busy_ == slot)
+    this->fav_art_busy_ = -1;
+}
+
+// Only loop() calls this, for one download at a time: a request can hold up
+// the main loop for 10 s, and between two of them a touch must get through.
 void SonosUi::load_next_fav_art_() {
   if (this->fav_art_busy_ >= 0)
     return;
   for (size_t i = 0; i < this->fav_art_.size(); i++) {
-    if (!this->fav_art_url_[i].empty() && !this->fav_art_ok_[i] && this->fav_art_url_[i] != "-") {
-      this->fav_art_busy_ = i;
-      this->fav_art_started_ = millis();
-      this->fav_art_[i]->set_url(this->fav_art_url_[i]);
-      this->fav_art_[i]->update();
-      return;
-    }
+    if (this->fav_art_url_[i].empty() || this->fav_art_ok_[i])
+      continue;
+    // A second try only while somebody looks at the page.
+    if (this->fav_art_failed_[i] &&
+        (this->page_now_ != FAVORITES || millis() - this->fav_art_failed_at_[i] < FAV_ART_RETRY_MS))
+      continue;
+    this->fav_art_busy_ = i;
+    this->fav_art_started_ = millis();
+    this->fav_art_[i]->set_url(this->fav_art_url_[i]);
+    this->fav_art_[i]->update();
+    return;
   }
 }
 
@@ -951,9 +966,7 @@ void SonosUi::loop() {
   // panel lesson).
   if (this->fav_art_busy_ >= 0 && now - this->fav_art_started_ > 30000) {
     ESP_LOGW(TAG, "Favorite art %d: no answer in 30 s", this->fav_art_busy_);
-    this->fav_art_url_[this->fav_art_busy_] = "-";
-    this->fav_art_busy_ = -1;
-    this->load_next_fav_art_();
+    this->fail_fav_art_(this->fav_art_busy_);
   }
 
   State s = this->sonos_->snapshot();
@@ -992,6 +1005,9 @@ void SonosUi::loop() {
     this->dirty_settings_ = false;
     this->refresh_settings_(s);
   }
+  // With no WiFi every picture would fail, and then wait for its second try.
+  if (net)
+    this->load_next_fav_art_();
 }
 
 // ESPHome writes saved preferences to flash at most once a minute
@@ -1584,7 +1600,6 @@ void SonosUi::rebuild_favorites_(const State &s) {
     lv_obj_set_height(t, lv_font_get_line_height(this->f_("f19s")) * 3);
     lv_obj_set_flex_grow(t, 1);
   }
-  this->load_next_fav_art_();
   lv_obj_update_layout(grid);
   lv_obj_scroll_to_y(grid, scroll, LV_ANIM_OFF);
 }

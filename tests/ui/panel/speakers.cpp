@@ -21,7 +21,7 @@ void esphome::ui_test::add_speakers(fake::Network &net) {
     s.uri = "x-sonosapi-stream:s1";
     s.state = "PLAYING";
   });
-  // No pictures: see favorites_art_fails.
+  // No pictures: the tests that need them add their own.
   net.set_favorites(HOUSE, {{"FV:2/1", "Jazz radio", "x-sonosapi-stream:s1", "instantPlay", "", "Radio", ""},
                             {"FV:2/2", "Morning mix", "x-rincon-cpcontainer:mix", "instantPlay", "", "Playlist", ""},
                             {"FV:2/3", "News radio", "x-sonosapi-stream:s3", "instantPlay", "", "Radio", ""}});

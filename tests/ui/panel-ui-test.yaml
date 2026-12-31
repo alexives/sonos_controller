@@ -7,6 +7,8 @@ substitutions:
 esphome:
   name: panel-ui-test
   includes: [panel]
+  on_boot:
+    - lambda: panel::first_favorite_art = id(fav_art_1);
 
 packages:
   common: !include common.yaml

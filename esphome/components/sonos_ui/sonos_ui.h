@@ -103,6 +103,7 @@ class SonosUi : public Component {
   void next_photo_();
   bool saver_ready_() const;
   void load_next_fav_art_();
+  void fail_fav_art_(int slot);
   // False in a dry run: the command is logged, not sent.
   bool may_send_(const char *what, const std::string &target);
   void note_(const std::string &line);
@@ -180,6 +181,8 @@ class SonosUi : public Component {
   std::vector<std::string> fav_ids_;       // tile index -> favorite id
   std::vector<std::string> fav_art_url_;   // pool slot -> URL loaded
   std::vector<bool> fav_art_ok_;
+  std::vector<bool> fav_art_failed_;     // tried again after FAV_ART_RETRY_MS
+  std::vector<uint32_t> fav_art_failed_at_;  // millis()
   std::map<std::string, int> art_slot_of_;  // art URL -> pool slot
   int fav_art_busy_{-1};
   uint32_t fav_art_started_{0};

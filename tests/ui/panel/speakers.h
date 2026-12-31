@@ -1,6 +1,7 @@
 // The speakers of the Panel tests, and the steps that several files share.
 #pragma once
 
+#include "esphome/components/online_image/online_image.h"
 #include "esphome/components/ui_test/ui_test.h"
 
 namespace panel {
@@ -28,5 +29,8 @@ bool home();
 bool rows();
 // Home for the group of another room, by the Groups page.
 bool select(const std::string &row);
+
+// The first image that the Favorites page loads a picture into.
+inline esphome::online_image::OnlineImage *first_favorite_art = nullptr;
 
 }  // namespace panel
