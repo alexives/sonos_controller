@@ -139,6 +139,8 @@ UI_TEST(order_on_a_dial) {
   Device d;
   d.settings.set_dial(true);
   d.start();
+  // It reads only the system of its room.
+  t->on_main([&] { d.settings.set_default_room("RINCON_K"); });
   favorites({RADIO, MIX, NEWS});
   CHECK(send(d, keys({NEWS, RADIO, MIX})).status == 200);
   auto r = d.request({.url = "/api/state", .headers = {{"Cookie", d.cookie()}}});

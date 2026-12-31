@@ -4,12 +4,14 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "esphome/components/sonos/favorite_order.h"
+#include "esphome/components/sonos/systems.h"
 #include "esphome/components/web_server_base/web_server_base.h"
 #include "esphome/core/component.h"
 #include "esphome/core/defines.h"
@@ -176,6 +178,14 @@ class PanelSettings : public Component, public AsyncWebHandler {
   bool ring_group_{false};
   uint8_t max_volume_{100};
   void save_album_();
+  // The Sonos systems (systems.cpp).
+  void setup_systems_();
+  void save_systems_();
+  bool apply_system_(const std::string &key, const std::string &value);  // false: not a key for them
+  std::map<std::string, std::string> system_types_();  // household -> "S1" or "S2", with both on
+  std::string systems_json_();  // empty: nothing to say about them
+  ESPPreferenceObject systems_pref_;
+  ::sonos_core::SonosSystems saved_systems_;
   std::string album_link_;  // under secret_lock_
   uint32_t photos_after_s_{120};
 
@@ -225,5 +235,6 @@ class PanelSettings : public Component, public AsyncWebHandler {
 };
 
 std::string random_text(size_t n);
+void json_str(std::string &out, const std::string &s);  // adds it with its quotes
 
 }  // namespace esphome::panel_settings

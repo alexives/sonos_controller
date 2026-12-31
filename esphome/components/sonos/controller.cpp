@@ -435,9 +435,11 @@ void Controller::step() {
   int64_t interval = this->cfg_.discovery_interval_ms;
   if (this->following_ && !this->room_.empty() && !this->room_here_())
     interval = std::min<int64_t>(interval, NOT_HERE_MS);
+  if (this->household_ip_.empty())
+    interval = std::min<int64_t>(interval, this->nobody_ ? 0 : READ_AGAIN_MS);
   // A full read takes long in a large home: the renewals come first.
   if (!this->reading_ && now >= this->search_again_ &&
-      (this->household_ip_.empty() ||
+      ((this->household_ip_.empty() && this->nobody_) ||
        (now >= std::min(this->read_soon_, this->last_read_ + interval) && !this->gena_.renewal_due())) &&
       !(this->following_ && (now < this->ram_wait_ || this->wait_for_ram_())))
     this->start_read_();
@@ -614,6 +616,7 @@ void Controller::use_players_(std::vector<DiscoveredPlayer> players, const char 
   this->log_(LogLevel::INFO, "Discovery: %u players by %s in %d ms", (unsigned) players.size(), how,
              (int) (now_ms() - this->search_from_));
   this->sync_ = true;
+  this->nobody_ = players.empty();
   this->found_.clear();
   this->lookups_.clear();
   this->late_lookups_.clear();

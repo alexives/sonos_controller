@@ -172,7 +172,7 @@ static bool same(const std::string &a, const std::string &b) {
   return d == 0;
 }
 
-static void json_str(std::string &out, const std::string &s) {
+void json_str(std::string &out, const std::string &s) {
   out += '"';
   for (unsigned char c : s) {
     if (c == '"' || c == '\\') {
@@ -270,6 +270,7 @@ void PanelSettings::setup() {
           static_cast<PanelSettings *>(self)->on_log_(level, tag, message, len);
         });
 #endif
+  this->setup_systems_();
   this->push_to_sonos_();
   this->diagnostics_.setup(this->version_);
 }
@@ -652,6 +653,8 @@ void PanelSettings::push_to_sonos_() {
   auto &ctl = this->sonos_->controller();
   ctl.set_default_room(this->default_room_);
   ctl.set_hidden_rooms(this->hidden_rooms_);
+  if (this->dial_)
+    ctl.follow_room(this->default_room_);  // the RAM has no place for more
 }
 
 // A change from the web page, on the main loop.
@@ -665,6 +668,7 @@ void PanelSettings::apply_(const std::string &key, const std::string &value) {
     this->set_room_hidden(key.substr(5), value == "1");
   } else if (key.rfind("fav:", 0) == 0) {
     this->set_favorite_hidden(strtoul(key.c_str() + 4, nullptr, 16), value == "1");
+  } else if (this->apply_system_(key, value)) {
   } else if (key == "default_room") {
     this->set_default_room(value);
   } else if (key == "return_timeout") {
@@ -749,10 +753,17 @@ std::string PanelSettings::state_json_() {
       break;
     }
   }
+  const std::string systems = this->systems_json_();
+  // On the Dial the controller has only one room: the choice is a list of its own.
+  ::sonos_core::RoomChoices choices;
+  if (this->dial_ && this->sonos_ != nullptr)
+    choices = this->sonos_->controller().room_choices();
   std::string j;
   // Growing it needs three times the RAM, so ask for enough at once: 2 KB is
   // more than all that is no list.
-  size_t size = 2048;
+  size_t size = 2048 + systems.size();
+  for (const auto &r : choices.rooms)
+    size += 80 + r.uuid.size() + r.label.size();
   if (this->sonos_ != nullptr)
     this->sonos_->controller().read([&size](const ::sonos_core::State &s) {
       for (const auto &r : s.rooms)
@@ -771,11 +782,25 @@ std::string PanelSettings::state_json_() {
   j += ",\"version\":";
   json_str(j, this->version_);
   j += ",\"rooms\":[";
+  int favorites_more = 0;
   if (this->sonos_ != nullptr) {
     ::sonos_core::FavoriteList favorites;
     bool first = true;
+    const auto types = this->system_types_();
+    for (const auto &r : choices.rooms) {
+      j += first ? "{" : ",{";
+      first = false;
+      j += "\"uuid\":";
+      json_str(j, r.uuid);
+      j += ",\"name\":";
+      json_str(j, r.label);
+      j += ",\"note\":\"\",\"shown\":true}";
+    }
     this->sonos_->controller().read([&](const ::sonos_core::State &s) {
       favorites = s.favorites;
+      favorites_more = s.favorites_more;
+      if (this->dial_)
+        return;
       for (const auto &r : s.rooms) {  // by label
         j += first ? "{" : ",{";
         first = false;
@@ -785,6 +810,11 @@ std::string PanelSettings::state_json_() {
         json_str(j, r.label);
         j += ",\"note\":";
         json_str(j, !r.online ? "Offline" : r.fixed_volume ? "Fixed volume" : "");
+        auto type = types.find(r.household_id);
+        if (type != types.end()) {
+          j += ",\"system\":";
+          json_str(j, type->second);
+        }
         j += ",\"shown\":";
         j += this->room_hidden(r.uuid) ? "false}" : "true}";
       }
@@ -824,6 +854,11 @@ std::string PanelSettings::state_json_() {
   j += this->favorite_order_.empty() ? "false" : "true";
   j += ",\"default_room\":";
   json_str(j, this->default_room_);
+  if (!systems.empty())
+    j += ",\"systems\":" + systems;
+  if (this->dial_)
+    j += std::string(",\"rooms_known\":") + (choices.known ? "true" : "false") + ",\"rooms_more\":" +
+         std::to_string(choices.more) + ",\"favs_more\":" + std::to_string(favorites_more);
   j += ",\"return_timeout\":" + std::to_string(this->return_timeout_s_);
   j += ",\"dim_after\":" + std::to_string(this->dim_after_s_);
   j += std::string(",\"upside_down\":") + (this->upside_down_ ? "1" : "0");

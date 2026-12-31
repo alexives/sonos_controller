@@ -152,6 +152,8 @@ void Controller::take_choices_() {
     return a.label != b.label ? a.label < b.label : a.uuid < b.uuid;
   });
   std::lock_guard<std::mutex> g(this->lock_);
+  if (!this->system_ops_.empty())
+    return;  // another system is on in a moment
   this->choices_.rooms = std::move(rooms);
   this->choices_.more = this->seen_list_.more;
   this->choices_.known = true;

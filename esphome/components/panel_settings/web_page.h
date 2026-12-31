@@ -44,6 +44,9 @@ label.c{display:flex;align-items:center;justify-content:space-between;min-height
 select,input[type=password],input[type=time]{height:44px;border-radius:12px;border:0;padding:0 12px;font:inherit;font-size:17px;background:#26306A;color:#fff;width:100%}
 button{height:48px;border-radius:24px;border:0;background:#fff;color:#1C1E4A;font:inherit;font-size:17px;font-weight:600}
 button:disabled{opacity:.6}
+button.small{height:36px;border-radius:18px;padding:0 14px;font-size:15px;flex:none;background:#26306A;color:#fff}
+input[type=radio]{width:24px;height:24px;flex:none;accent-color:#6FE3B5}
+#systems .row{padding:8px 0}#systems .n{white-space:normal}
 .msg{font-size:15px;min-height:1em}.err{color:#FF8FA3}.ok{color:#6FE3B5}
 pre{margin:0;background:#0A0F28;border-radius:14px;padding:12px;font:12px/1.5 ui-monospace,Menlo,monospace;color:#C9CFEA;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow:auto}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#fff;color:#0E1433;border-radius:24px;padding:10px 20px;font-weight:600;display:none}
@@ -80,15 +83,19 @@ static constexpr char PAGE_HEAD[] = R"HTML(<!doctype html><html lang="en"><head>
 // fails too, the text is selected for the user.
 static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <div><h1>Sonos panel</h1><div class="sub" id="info"></div></div>
+<section class="list" id="systems" style="display:none"><h2 id="systems_h">Sonos systems</h2>
+<span class="note" id="systems_n">A system that is off hides its rooms.</span>
+<div id="systems_l"></div></section>
 <section class="list" id="speakers"><h2>Speakers</h2>
 <span class="note">A hidden room does not show on the panel. New rooms show by default.</span>
 <div id="rooms"></div></section>
 <section class="list"><h2>Favorites</h2>
 <span class="note">A hidden favorite does not show on this device. Sonos artists and folders cannot play from it, so this list leaves them out. Drag the lines on the left to change the order. It changes nothing in Sonos.</span>
 <div id="favs"></div>
-<button type="button" id="fav_sonos" style="display:none;margin-top:12px">Use the order from Sonos</button></section>
+<button type="button" id="fav_sonos" style="display:none;margin-top:12px">Use the order from Sonos</button><span class="note" id="favs_more"></span></section>
 <section><h2 id="panel_h">Panel</h2>
 <label class="f"><span id="room_t">Default room</span><select id="default_room"></select></label>
+<span class="note" id="rooms_more" style="display:none"></span>
 <label class="f" id="max_l" style="display:none">Maximum volume from the ring<select id="max_volume"></select></label>
 <label class="f" id="ring_l" style="display:none">In a group, the ring changes<select id="ring_group">
 <option value="0">This room</option><option value="1">The full group</option></select></label>
@@ -182,17 +189,37 @@ function dial(s){
  $('room_t').textContent='Room';$('ring_group').value=String(s.ring_group);
  if(!$('max_volume').length)for(let v=100;v>=10;v-=5)$('max_volume').add(new Option(v==100?'No limit':v,v));
  $('max_volume').value=String(s.max_volume);
- $('default_room').options[0].textContent='Choose a room';
+ const d=$('default_room'),wait='Loading rooms\u2026';
+ d.options[0].textContent=s.rooms_known?'Choose a room':wait;
+ if(s.default_room&&!s.rooms.some(r=>r.uuid==s.default_room))d.add(new Option(s.rooms_known?'Room not found':wait,s.default_room));
+ $('rooms_more').style.display=s.rooms_more?'':'none';
+ $('rooms_more').textContent='Not all rooms fit in the memory of the Dial. '+s.rooms_more+' more are not in this list.';
+ $('favs_more').textContent=s.favs_more?'Not all favorites fit in the memory of the Dial. '+s.favs_more+' more are not in this list.':'';
+}
+function systems(s){
+ const a=s.systems||[],two=a.filter(x=>x.used).length>1;
+ $('systems').style.display=a.length?'':'none';
+ $('systems_h').textContent=s.dial?'Sonos system':'Sonos systems';
+ $('systems_n').style.display=two?'':'none';
+ if(s.dial)$('systems_n').textContent='The Dial controls a room of one system. After a change, choose the room again.';
+ $('systems_l').innerHTML=a.map(x=>'<div class="row"><span class="t"><span class="n">'+esc(x.name)+'</span><span class="s">'+esc(x.note)+'</span></span>'+
+  '<button type="button" class="small" data-'+(x.used?'forget':'again')+'="'+x.place+'">'+(x.used?'Forget':'Use again')+'</button>'+
+  (two&&x.used?'<input type="'+(s.dial?'radio" name="system':'checkbox')+'" aria-label="'+esc(x.name)+'" data-system="'+x.place+'"'+(x.on?' checked':'')+(x.can?'':' disabled')+'>':'')+'</div>').join('');
+ const all=(k,f)=>document.querySelectorAll('[data-'+k+']').forEach(f),go=(k,v)=>set(k,v).then(()=>setTimeout(load,300));
+ all('system',e=>e.onchange=()=>go('system:'+e.dataset.system,e.checked?'1':'0'));
+ all('again',e=>e.onclick=()=>go('use_again:'+e.dataset.again,'1'));
+ all('forget',e=>e.onclick=()=>{if(confirm('Forget this Sonos system? Its rooms go away, and another system can take its place.'))go('forget:'+e.dataset.forget,'1')});
 }
 function render(s){shown=s;const on=document.activeElement,k=on&&on.className=='h'&&on.parentNode.dataset.k;
+ systems(s);
  $('info').textContent='Sonos '+(s.dial?'Dial':'panel')+' \u00b7 '+s.ip+' \u00b7 version '+s.version;
- $('rooms').innerHTML=s.rooms.map(r=>'<label class="row"><span class="t"><span class="n">'+esc(r.name)+'</span><span class="s">'+esc(r.note)+'</span></span><input type="checkbox" data-room="'+esc(r.uuid)+'"'+(r.shown?' checked':'')+'></label>').join('')||'<div class="note">Looking for speakers\u2026</div>';
+ $('rooms').innerHTML=s.rooms.map(r=>'<label class="row"><span class="t"><span class="n">'+esc(r.name)+'</span><span class="s">'+esc([r.system,r.note].filter(Boolean).join(' \u00b7 '))+'</span></span><input type="checkbox" data-room="'+esc(r.uuid)+'"'+(r.shown?' checked':'')+'></label>').join('')||'<div class="note">Looking for speakers\u2026</div>';
  $('favs').innerHTML=s.favs.map((f,i)=>'<div class="row" data-k="'+f.key+'"><button type="button" class="h"></button><label>'+(f.art?'<img class="art" loading="lazy" src="'+esc(f.art)+'" alt="">':'<span class="art" style="background:'+hue(i)+'"></span>')+'<span class="t"><span class="n">'+esc(f.t)+'</span><span class="s">'+esc(f.svc)+'</span></span><input type="checkbox" data-fav="'+f.key+'"'+(f.shown?' checked':'')+'></label></div>').join('');
  names();favRows().forEach(r=>{const h=r.querySelector('.h');handle(h);if(r.dataset.k==k)h.focus({preventScroll:true})});
  $('fav_sonos').style.display=s.fav_order?'':'none';
  document.querySelectorAll('[data-room]').forEach(e=>e.onchange=()=>set('room:'+e.dataset.room,e.checked?'0':'1'));
  document.querySelectorAll('[data-fav]').forEach(e=>e.onchange=()=>set('fav:'+e.dataset.fav,e.checked?'0':'1'));
- $('default_room').innerHTML='<option value="">Last selected room</option>'+s.rooms.filter(r=>r.shown).map(r=>'<option value="'+esc(r.uuid)+'">'+esc(r.name)+'</option>').join('');
+ $('default_room').innerHTML='<option value="">Last selected room</option>'+s.rooms.filter(r=>r.shown).map(r=>'<option value="'+esc(r.uuid)+'">'+esc(r.name)+(r.system&&!r.name.endsWith(' '+r.system)?' \u00b7 '+r.system:'')+'</option>').join('');
  if(s.dial)dial(s);
  $('default_room').value=s.default_room;
  $('return_timeout').value=String(s.return_timeout);

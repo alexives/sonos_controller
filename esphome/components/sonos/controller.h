@@ -140,6 +140,7 @@ class Controller : private HttpObserver {
   // False until it is sure that the system of the default room has its place:
   // a device with an older version saved only the room.
   bool systems_settled() const { return this->settled_; }
+  size_t max_rooms() const { return this->cfg_.max_rooms; }  // 0: no limit
   // The last one that is on stays on, and one over max_rooms stays off. With
   // follow_room(), one is on: the other goes off.
   void set_system_on(size_t place, bool on);
@@ -444,6 +445,7 @@ class Controller : private HttpObserver {
   std::vector<uint32_t> ignored_players_;          // hashes of their uuids
   int unsettled_reads_ = 0;
   bool systems_changed_ = false;  // apply_systems_() makes the rest fit to them
+  bool nobody_ = true;            // the last search found no player at all
   bool list_read_ = false;       // the last room list was good
   bool speaker_offline_ = false;  // a room went offline or came back: replace_speakers_()
   int sync_untold_ = 0;           // speakers that did not answer an UNSUBSCRIBE in this pass

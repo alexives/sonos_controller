@@ -123,8 +123,24 @@ void test_systems_saved_stays() {
   r.boot();
   CHECK(shown(r).empty() && place_of(r.ctl, HA) == 0 && place_of(r.ctl, HN) == -1);
   CHECK(r.ctl.systems()[0].other_seen && !r.ctl.systems()[0].here);
-  find(r, {N1, N2, A2, A1});
-  search(r);
+  // Somebody is there, so the next search waits a moment.
+  int searches = 0;
+  std::vector<DiscoveredPlayer> all;
+  for (const auto &u : {N1, N2, A2, A1})
+    all.push_back({r.net.get(u).ip, u, ""});
+  r.ctl.set_discover_for_test([&] {
+    searches++;
+    return all;
+  });
+  for (int i = 0; i < 4; i++) {
+    r.step();
+    CHECK(searches == 0);
+    r.advance(1000);
+  }
+  r.advance(1000);
+  r.step();
+  r.settle();
+  CHECK(searches == 1);
   CHECK(shown(r) == (Labels{"Attic", "Bar"}) && r.ctl.systems()[0].here && !r.ctl.systems()[0].must_save(saved[0]));
 }
 

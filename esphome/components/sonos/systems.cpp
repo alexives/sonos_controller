@@ -56,6 +56,7 @@ void Controller::queue_op_(SystemOp::Kind kind, size_t place) {
     return;
   const std::string &household = this->systems_[place].household;
   this->system_ops_.push_back({kind, place, household.empty() ? 0 : system_hash(household)});
+  this->choices_ = RoomChoices{};  // of the system that was on
   this->note_(Change::SYSTEMS, "");
 }
 
