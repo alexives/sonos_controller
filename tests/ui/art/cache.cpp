@@ -28,7 +28,10 @@ std::vector<std::string> urls(int from, int to) {
 }
 
 // The partition with room for only `n` pictures.
-void slots(int n) { chip::flash.bytes.resize(SCRATCH + n * SLOT); }
+void slots(int n) {
+  booted();
+  chip::flash.bytes.resize(SCRATCH + n * SLOT);
+}
 
 UI_TEST(art_cache_full) {
   chip::WebServer web;
@@ -69,6 +72,19 @@ UI_TEST(art_cache_full) {
   for (int i = 0; i < 42; i++)
     if (i != 7)
       CHECK(pixel(again.art.favorite(url_of(i)), 48, 48) == pixel_of(i));
+}
+
+// A new list does not wait for the next look at the old one, a minute after
+// all of it is there. The clock stands, but for what the test moves.
+UI_TEST(art_cache_new_list) {
+  chip::WebServer web;
+  serve(web, 2);
+  Device d;
+  d.favorites(urls(0, 1));
+  CHECK(d.done(web, "/0.png"));
+  d.later(2000);
+  d.favorites(urls(0, 2));
+  CHECK(d.until([&] { return d.art.favorite(url_of(1)) != nullptr; }));
 }
 
 // An empty place goes first: a favorite that comes back is still there.
@@ -174,6 +190,7 @@ UI_TEST(art_no_flash) {
   chip::WebServer web;
   web.on("/green.png", picture(0x00FF00));
   web.on("https://pictures.example/green.png", picture(0x00FF00));
+  booted();
   for (int what = 0; what < 3; what++) {
     chip::flash.missing = what == 0;
     chip::flash.fail_map = what == 1;

@@ -93,8 +93,10 @@ esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *co
   c->method = config->method == HTTP_METHOD_POST ? "POST" : "GET";
   c->timeout_ms = config->timeout_ms != 0 ? config->timeout_ms : 5000;
   c->buffer_size_tx = config->buffer_size_tx != 0 ? config->buffer_size_tx : 512;
-  if (c->set_url(config->url))
+  if (c->set_url(config->url)) {
+    chip::http_clients++;
     return c;
+  }
   delete c;
   return nullptr;
 }
@@ -209,5 +211,6 @@ esp_err_t esp_http_client_close(esp_http_client_handle_t c) {
 esp_err_t esp_http_client_cleanup(esp_http_client_handle_t c) {
   c->close();
   delete c;
+  chip::http_clients--;
   return ESP_OK;
 }

@@ -18,10 +18,13 @@ void fails(const std::string &url, const chip::WebReply &bad) {
   chip::flash.bytes.assign(chip::flash.bytes.size(), 0xFF);
   chip::WebServer web;
   web.on(url, bad);
+  const int blocks = heap_blocks();
   Device d;
   d.favorites({url});
   CHECK(d.done(web, url));
   CHECK(!d.has(url) && d.changes == 0);
+  // Only the buffer of the home art stays.
+  CHECK(chip::http_clients == 0 && chip::heap_blocks == blocks + 1);
   web.on(url, picture(0x00FF00));
   d.later(HOUR - 120000);
   CHECK(web.count(url) == 1);
@@ -42,10 +45,12 @@ void loads(const std::string &url, const chip::WebReply &good) {
   chip::flash.bytes.assign(chip::flash.bytes.size(), 0xFF);
   chip::WebServer web;
   web.on(url, good);
+  const int blocks = heap_blocks();
   Device d;
   d.favorites({url});
   CHECK(d.done(web, url));
   CHECK(pixel(d.art.favorite(url), 48, 48) == GREEN);
+  CHECK(chip::http_clients == 0 && chip::heap_blocks == blocks + 1);
 }
 
 UI_TEST(art_fails_status) {
@@ -129,6 +134,22 @@ UI_TEST(art_size_limit) {
   reply.body.resize(SCRATCH + 100000, 0);
   reply.framing = chip::WebReply::UNTIL_CLOSE;
   fails(SECURE, reply);
+}
+
+// TLS and a decoder do not fit in RAM together: the connection is gone before
+// the file in flash decodes.
+UI_TEST(art_https_closes_first) {
+  chip::WebServer web;
+  web.on("a.png", picture(0x00FF00));
+  std::atomic<int> reads{0}, clients{0};
+  chip::flash.on_read = [&] {
+    reads++;
+    clients += chip::http_clients;
+  };
+  Device d;
+  d.favorites({SECURE});
+  CHECK(d.done(web, SECURE));
+  CHECK(d.has(SECURE) && reads > 0 && clients == 0);
 }
 
 // Only the HTTPS file goes through the flash. It starts where the one before

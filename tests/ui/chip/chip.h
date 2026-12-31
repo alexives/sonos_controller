@@ -36,6 +36,10 @@ inline std::atomic<bool> no_task{false};    // xTaskCreate() fails
 inline std::atomic<uint32_t> slept_ms{0};   // by vTaskDelay(), all tasks together
 inline std::atomic<int> restarts{0}, nvs_erased{0};  // the program goes on after both
 
+// What is not given back yet: esp_http_client clients, and blocks of
+// heap_caps_malloc(). The program ends without the leak check of asan.
+inline std::atomic<int> http_clients{0}, heap_blocks{0};
+
 // How long esp_http_client waits for the server. 0: as the caller asked.
 inline std::atomic<int> http_timeout_ms{0};
 // esp_http_client_write() fails, as when the connection ends there.

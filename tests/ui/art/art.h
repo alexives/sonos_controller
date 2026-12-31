@@ -28,6 +28,15 @@ struct Peek : DialArt {
   static uint32_t &scratch_at(DialArt &art) { return art.*&Peek::scratch_at_; }
 };
 
+// The dial_art of the build itself can set up after a test starts. It takes a
+// buffer and maps the flash, so wait before a count of the blocks, or before
+// the flash moves. The main loop runs only after every setup.
+inline void booted() { t->on_main([] {}); }
+inline int heap_blocks() {
+  booted();
+  return chip::heap_blocks;
+}
+
 // A start of the Dial. A second one, with the first at rest, is a restart: it
 // finds what the flash has.
 struct Device {

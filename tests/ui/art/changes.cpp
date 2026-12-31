@@ -78,6 +78,7 @@ UI_TEST(art_home_goes_first) {
 UI_TEST(art_in_use) {
   chip::WebServer web;
   slow_once(web);
+  const int blocks = heap_blocks();
   Device d;
   d.favorites({SLOW});
   CHECK(d.until([&] { return web.count("slow.png") == 1; }));
@@ -85,6 +86,7 @@ UI_TEST(art_in_use) {
   CHECK(d.done(web, "slow.png"));
   // It stopped on the way: the file is 11 sectors.
   CHECK(chip::flash.writes < 8);
+  CHECK(chip::http_clients == 0 && chip::heap_blocks == blocks + 1);
   d.later(120000);
   CHECK(!d.has(SLOW) && web.count("slow.png") == 1);
   d.in_use(false);
