@@ -882,7 +882,31 @@ static void test_listener() {
   CHECK(net.free());
 }
 
-// One poll reads every message that waits. Another program can listen too.
+// Messages that arrive without a break: one poll reads a part of them, and the
+// rest is still there for the next ones.
+static void test_listener_flood() {
+  ListenerPort net;
+  SsdpListener l;
+  CHECK(l.start());
+  const std::vector<std::string> many(40, notify("RINCON_A", "ssdp:alive"));
+  net.send(many);
+  size_t read = 0, sent = many.size(), most = 0;
+  for (const int64_t end = now_ms() + 5000; now_ms() < end && read < 200;) {
+    size_t in_poll = 0;
+    l.poll([&](const SsdpNotify &) {
+      in_poll++;
+      if (sent < 200) {
+        net.send({many[0]});  // one more for each that is read
+        sent++;
+      }
+    });
+    read += in_poll;
+    most = std::max(most, in_poll);
+  }
+  CHECK(most <= 32 && read == 200);
+}
+
+// One poll reads the few messages that wait. Another program can listen too.
 static void test_listener_shares_port() {
   ListenerPort net;
   SsdpListener a, b;
@@ -1023,6 +1047,7 @@ int main(int argc, char **argv) {
       {"discover", test_discover},
       {"search_in_real_time", test_search_in_real_time},
       {"listener", test_listener},
+      {"listener_flood", test_listener_flood},
       {"listener_shares_port", test_listener_shares_port},
       {"listener_errors", test_listener_errors},
       {"no_socket", test_no_socket},

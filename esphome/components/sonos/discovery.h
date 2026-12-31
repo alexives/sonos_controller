@@ -119,11 +119,14 @@ class SsdpListener {
   bool start(std::string *error = nullptr);
   void stop();
   bool running() const { return this->fd_ >= 0; }
-  // Reads the waiting messages (no wait) and calls `on_notify` for each.
+  // Reads the waiting messages (no wait), MAX_MESSAGES at most, and calls
+  // `on_notify` for each. The rest waits for the next call: messages can arrive
+  // as fast as they are read. A chip queues far fewer than this.
+  static constexpr int MAX_MESSAGES = 32;
   template<typename F> void poll(F on_notify) {
     std::string msg;
     SsdpNotify n;
-    while (this->read_(msg))
+    for (int i = 0; i < MAX_MESSAGES && this->read_(msg); i++)
       if (parse_ssdp_notify(msg, n))
         on_notify(n);
   }
