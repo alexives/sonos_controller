@@ -3,9 +3,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <string>
 #include <vector>
+
+#include "http.h"
 
 namespace sonos_core {
 
@@ -54,6 +57,9 @@ struct SsdpPlayer {
 // that are not a ZonePlayer.
 void parse_ssdp_reply(const std::string &msg, const std::string &from, std::list<SsdpPlayer> &found);
 
+// The players in the replies, merged by IP.
+std::vector<DiscoveredPlayer> ssdp_players(const std::list<SsdpPlayer> &found);
+
 // Sends SSDP M-SEARCH for urn:schemas-upnp-org:device:ZonePlayer:1 (twice)
 // and collects replies for `timeout_ms`.
 std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error = nullptr);
@@ -92,6 +98,15 @@ class SsdpListener {
   bool read_(std::string &msg);
   int fd_ = -1;
 };
+
+#ifdef SONOS_TEST_HOOKS
+// Tests send each search to a socket on this computer. The function changes
+// the address and the port that a search goes to, or the group and the port of
+// the listener, which then joins the group on the loopback interface only. An
+// empty function takes it away.
+using UdpRoute = std::function<void(std::string &host, uint16_t &port)>;
+void set_udp_route_for_test(UdpRoute route);
+#endif
 
 struct DeviceInfo {
   std::string ip;

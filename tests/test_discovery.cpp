@@ -1,11 +1,26 @@
-// Tests of the mDNS and SSDP packet parsers. No packet reaches the network.
+// Tests of the mDNS and SSDP packet parsers, the two searches, the SSDP
+// listener and the device description. Every packet stays on this computer:
+// main() sends the searches to local ports.
 #include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
+#include <functional>
 #include <list>
+#include <netinet/in.h>
 #include <string>
+#include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "check.h"
+#include "clock.h"
 #include "discovery.h"
+#include "fake_sonos.h"
+#include "http.h"
 
 using namespace sonos_core;
 
@@ -439,6 +454,31 @@ static void test_mdns_any_byte() {
   CHECK(players > static_cast<int>(pkt.size()) * 128);
 }
 
+static std::string text(const std::vector<DiscoveredPlayer> &players) {
+  std::string s;
+  for (const auto &p : players)
+    s += p.ip + " " + p.uuid + " " + p.household + ";";
+  return s;
+}
+
+// One player for each address, with what each answer said about it.
+static void test_merge() {
+  CHECK(mdns_players({}).empty() && ssdp_players({}).empty());
+  const std::string other = "RINCON_347E5CBBBBBB01400@Den." + SERVICE;
+  CHECK(text(mdns_players({{"Kitchen." + SERVICE, "10.0.0.7", "", ""},
+                           {KITCHEN, "10.0.0.9", "h", "10.0.0.7"},
+                           {other, "10.0.0.9", "h", "10.0.0.7"},
+                           {other, "10.0.0.8", "", ""},
+                           {"RINCON_1." + SERVICE, "10.0.0.6", "", ""},
+                           {"Den@RINCON_1." + SERVICE, "10.0.0.5", "", ""}})) ==
+        "10.0.0.7 RINCON_347E5CAAAAAA01400 ;10.0.0.6  ;10.0.0.5  ;");
+  CHECK(text(ssdp_players({{{"10.0.0.7", "", ""}, "10.0.0.1"},
+                           {{"10.0.0.8", "B", "H2"}, "10.0.0.1"},
+                           {{"10.0.0.7", "A", ""}, "10.0.0.2"},
+                           {{"10.0.0.7", "C", "H1"}, "10.0.0.3"},
+                           {{"10.0.0.7", "D", "H3"}, "10.0.0.4"}})) == "10.0.0.7 A H1;10.0.0.8 B H2;");
+}
+
 static void test_ssdp_cut_off() {
   const std::string uuid = "RINCON_347E5CAAAAAA01400", hh = "Sonos_H1";
   const std::string msg = ssdp_reply("10.0.0.7", uuid, hh);
@@ -477,7 +517,415 @@ static void test_ssdp_cut_off() {
   CHECK(f.size() == 1 && f.front().player.uuid == "A" && f.front().player.household == "H 1");
 }
 
+// ---- The searches ----
+
+// A UDP socket that no other can share its port with. Port 0: a free one.
+static int udp_socket(uint16_t port, uint32_t address) {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(port);
+  a.sin_addr.s_addr = htonl(address);
+  if (::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0)
+    return fd;
+  ::close(fd);
+  return -1;
+}
+static uint16_t port_of(int fd) {
+  sockaddr_in a{};
+  socklen_t len = sizeof(a);
+  getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len);
+  return ntohs(a.sin_port);
+}
+
+// The number that the next socket gets. It stays the same if nothing leaks.
+static int next_fd() {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  ::close(fd);
+  return fd;
+}
+
+// Answers the searches on two local ports. All answers come from 127.0.0.1.
+struct Responder {
+  using Answers = std::vector<std::vector<std::string>>;  // for the first request, the second, ...
+  struct Service {
+    std::string group;
+    uint16_t port = 0;
+    Answers answers = {};
+    int fd = -1;
+    std::vector<std::string> requests = {};
+    std::vector<int64_t> sent = {};  // when
+  };
+  Service mdns{"224.0.0.251", 5353}, ssdp{"239.255.255.250", 1900};
+  int unknown = 0;  // requests to any other address
+
+  Responder(Answers mdns_answers, Answers ssdp_answers) {
+    this->mdns.answers = std::move(mdns_answers);
+    this->ssdp.answers = std::move(ssdp_answers);
+    for (Service *s : {&this->mdns, &this->ssdp})
+      s->fd = udp_socket(0, INADDR_LOOPBACK);
+    set_udp_route_for_test([this](std::string &host, uint16_t &port) {
+      Service *to = nullptr;
+      for (Service *s : {&this->mdns, &this->ssdp})
+        if (host == s->group && port == s->port)
+          to = s;
+      host = "127.0.0.1";
+      if (to == nullptr) {
+        this->unknown++;
+        port = 9;
+        return;
+      }
+      port = port_of(to->fd);
+      to->sent.push_back(now_ms());
+    });
+    this->thread_ = std::thread([this] { this->run_(); });
+  }
+  // Waits for the thread, which first reads the requests that are left.
+  void stop() {
+    if (!this->thread_.joinable())
+      return;
+    this->stop_ = true;
+    this->thread_.join();
+    no_network();
+    ::close(this->mdns.fd);
+    ::close(this->ssdp.fd);
+  }
+  ~Responder() { this->stop(); }
+
+  // Between the tests, no search gets anywhere.
+  static void no_network() {
+    set_udp_route_for_test([](std::string &host, uint16_t &port) {
+      host = "127.0.0.1";
+      port = 9;
+    });
+  }
+
+ private:
+  void run_() {
+    while (true) {
+      const bool last = this->stop_;
+      fd_set set;
+      FD_ZERO(&set);
+      FD_SET(this->mdns.fd, &set);
+      FD_SET(this->ssdp.fd, &set);
+      timeval tv{0, 20000};
+      if (select(std::max(this->mdns.fd, this->ssdp.fd) + 1, &set, nullptr, nullptr, &tv) <= 0) {
+        if (last)
+          return;
+        continue;
+      }
+      for (Service *s : {&this->mdns, &this->ssdp}) {
+        if (!FD_ISSET(s->fd, &set))
+          continue;
+        char buf[2048];
+        sockaddr_in from{};
+        socklen_t len = sizeof(from);
+        ssize_t n = recvfrom(s->fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&from), &len);
+        if (n < 0)
+          continue;
+        s->requests.emplace_back(buf, static_cast<size_t>(n));
+        if (s->requests.size() <= s->answers.size())
+          for (const auto &a : s->answers[s->requests.size() - 1])
+            sendto(s->fd, a.data(), a.size(), 0, reinterpret_cast<sockaddr *>(&from), len);
+      }
+    }
+  }
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+// Long enough for an answer to arrive on a busy computer.
+static constexpr int SEARCH_MS = 1200;
+
+static std::string mdns_answer(const std::string &id, const std::string &room, int last) {
+  const std::string inst = id + "@" + room + "." + SERVICE, host = room + ".local";
+  return header(0, 1, 0, 2) + ptr(inst) + srv(inst, host) + addr(host, last);
+}
+
+static void test_mdns_search() {
+  const std::string printer = header(0, 1, 0, 0) + record("_ipp._tcp.local", 12, wire_name("printer._ipp._tcp.local"));
+  const std::string den = mdns_answer("RINCON_B", "Den", 8);
+  // A packet with no bytes, and one that is longer than the buffer, stop nothing.
+  Responder net({{printer, "", den + std::string(3000, 'x'), den},
+                 {den, mdns_answer("RINCON_A", "Kitchen", 7)}}, {});
+  std::string err;
+  const int64_t t0 = now_ms();
+  const auto players = mdns_discover(SEARCH_MS, &err);
+  const int64_t took = now_ms() - t0;
+  net.stop();
+  CHECK(text(players) == "10.0.0.8 RINCON_B ;10.0.0.7 RINCON_A ;");
+  CHECK(err.empty());
+  CHECK(took >= SEARCH_MS - 5);  // a slow player still counts
+  // One question for the PTR records of the service, sent two times.
+  const std::string query = be16(0) + be16(0) + be16(1) + be16(0) + be16(0) + be16(0) + wire_name(SERVICE) + be16(12) + be16(1);
+  CHECK(net.mdns.requests == std::vector<std::string>(2, query));
+  CHECK(net.mdns.sent.size() == 2 && net.mdns.sent[1] - net.mdns.sent[0] >= SEARCH_MS / 3 - 5);
+  CHECK(net.ssdp.requests.empty() && net.unknown == 0);
+}
+
+static void test_ssdp_search() {
+  const std::string router =
+      "HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.1:80/\r\nST: upnp:rootdevice\r\nUSN: uuid:R::upnp:rootdevice\r\n\r\n";
+  // The Kitchen answers twice, and only the second time with its household.
+  Responder net({}, {{router, "", ssdp_reply("10.0.0.7", "RINCON_A", "")},
+                     {ssdp_reply("10.0.0.7", "RINCON_A", "Sonos_H1"), ssdp_reply("10.0.0.8", "RINCON_B", "Sonos_H1")}});
+  std::string err;
+  const int64_t t0 = now_ms();
+  const auto players = ssdp_discover(SEARCH_MS, &err);
+  const int64_t took = now_ms() - t0;
+  net.stop();
+  CHECK(text(players) == "10.0.0.7 RINCON_A Sonos_H1;10.0.0.8 RINCON_B Sonos_H1;");
+  CHECK(err.empty());
+  CHECK(took >= SEARCH_MS - 5);
+  const std::string query =
+      "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n"
+      "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n";
+  CHECK(net.ssdp.requests == std::vector<std::string>(2, query));
+  CHECK(net.ssdp.sent.size() == 2 && net.ssdp.sent[1] - net.ssdp.sent[0] >= SEARCH_MS / 2 - 5);
+  CHECK(net.mdns.requests.empty() && net.unknown == 0);
+}
+
+static void test_discover() {
+  const Responder::Answers ssdp{{ssdp_reply("10.0.0.7", "RINCON_A", "Sonos_H1")}};
+  const std::string printer = header(0, 1, 0, 0) + record("_ipp._tcp.local", 12, wire_name("printer._ipp._tcp.local"));
+  {
+    // mDNS finds a player: no SSDP.
+    Responder net({{mdns_answer("RINCON_B", "Den", 8)}}, ssdp);
+    const auto players = discover(SEARCH_MS);
+    net.stop();
+    CHECK(text(players) == "10.0.0.8 RINCON_B ;");
+    CHECK(net.mdns.requests.size() == 2 && net.ssdp.requests.empty());
+  }
+  {
+    // Only a printer answers to mDNS: SSDP finds the player.
+    Responder net({{printer}, {printer}}, ssdp);
+    const auto players = discover(SEARCH_MS);
+    net.stop();
+    CHECK(text(players) == "10.0.0.7 RINCON_A Sonos_H1;");
+    CHECK(net.mdns.requests.size() == 2 && net.ssdp.requests.size() == 2);
+    CHECK(net.mdns.sent.size() == 2 && net.ssdp.sent.size() == 2 && net.mdns.sent[1] <= net.ssdp.sent[0]);
+  }
+  {
+    // Nobody answers. That is not an error.
+    Responder net({}, {});
+    std::string err;
+    const int fd = next_fd();
+    const auto players = discover(100, &err);
+    CHECK(next_fd() == fd);  // both searches closed their socket
+    net.stop();
+    CHECK(players.empty() && err.empty());
+    CHECK(net.mdns.requests.size() == 2 && net.ssdp.requests.size() == 2 && net.unknown == 0);
+  }
+}
+
+// ---- The listener ----
+
+static std::string notify(const std::string &uuid, const std::string &nts) {
+  return "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nLOCATION: http://10.0.0.7:1400/xml/device_description.xml\r\n"
+         "NTS: " + nts + "\r\nUSN: uuid:" + uuid + "::upnp:rootdevice\r\n\r\n";
+}
+
+// A free port in place of 1900, which another program can have. The listener
+// joins the group on the loopback interface, so the messages stay here too.
+struct ListenerPort {
+  uint16_t port;
+  std::string asked;  // the group and the port that the listener wanted
+  explicit ListenerPort(const std::string &group = "") {
+    int fd = udp_socket(0, INADDR_ANY);
+    this->port = port_of(fd);
+    ::close(fd);
+    set_udp_route_for_test([this, group](std::string &host, uint16_t &to) {
+      this->asked = host + ":" + std::to_string(to);
+      if (!group.empty())
+        host = group;
+      to = this->port;
+    });
+  }
+  ~ListenerPort() { Responder::no_network(); }
+
+  void send(const std::vector<std::string> &messages) const {
+    int fd = udp_socket(0, INADDR_LOOPBACK);
+    in_addr lo{htonl(INADDR_LOOPBACK)};
+    unsigned char ttl = 0;  // not past this computer
+    CHECK(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &lo, sizeof(lo)) == 0);
+    CHECK(setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl)) == 0);
+    sockaddr_in to{};
+    to.sin_family = AF_INET;
+    to.sin_port = htons(this->port);
+    inet_pton(AF_INET, "239.255.255.250", &to.sin_addr);
+    for (const auto &m : messages)
+      CHECK(sendto(fd, m.data(), m.size(), 0, reinterpret_cast<sockaddr *>(&to), sizeof(to)) ==
+            static_cast<ssize_t>(m.size()));
+    ::close(fd);
+  }
+  // True if no socket has the port any more.
+  bool free() const {
+    int fd = udp_socket(this->port, INADDR_ANY);
+    if (fd >= 0)
+      ::close(fd);
+    return fd >= 0;
+  }
+};
+
+static std::string poll_once(SsdpListener &l) {
+  std::string out;
+  l.poll([&](const SsdpNotify &n) { out += (n.alive ? "+" : "-") + n.uuid + "@" + n.ip + ";"; });
+  return out;
+}
+// Polls until `last` is there, for 5 s at most.
+static std::string poll_until(SsdpListener &l, const std::string &last) {
+  std::string out;
+  for (const int64_t end = now_ms() + 5000; now_ms() < end && out.find(last) == std::string::npos;) {
+    out += poll_once(l);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return out;
+}
+
+static void test_listener() {
+  ListenerPort net;
+  SsdpListener l;
+  CHECK(!l.running() && poll_once(l).empty());
+  std::string err;
+  CHECK(l.start(&err) && l.running() && err.empty());
+  CHECK(net.asked == "239.255.255.250:1900");
+  CHECK(poll_once(l).empty());  // no message: no wait
+  // Other messages, one with no bytes, and one longer than the buffer.
+  net.send({"M-SEARCH * HTTP/1.1\r\nST: ssdp:all\r\n\r\n", notify("RINCON_A", "ssdp:alive"), "", notify("printer", "ssdp:alive"),
+            notify("RINCON_A", "ssdp:update"),
+            notify("RINCON_B", "ssdp:alive") + std::string(3000, 'x'), notify("RINCON_A", "ssdp:byebye")});
+  CHECK(poll_until(l, "-RINCON_A") == "+RINCON_A@10.0.0.7;+RINCON_B@10.0.0.7;-RINCON_A@10.0.0.7;");
+
+  // A second start takes the place of the first.
+  CHECK(l.start() && l.running());
+  net.send({notify("RINCON_C", "ssdp:alive")});
+  CHECK(poll_until(l, "RINCON_C") == "+RINCON_C@10.0.0.7;");
+  CHECK(!net.free());
+  l.stop();
+  CHECK(!l.running() && net.free() && poll_once(l).empty());
+  l.stop();
+  CHECK(!l.running());
+  {
+    SsdpListener other;
+    CHECK(other.start() && !net.free());
+  }
+  CHECK(net.free());
+}
+
+// One poll reads every message that waits. Another program can listen too.
+static void test_listener_shares_port() {
+  ListenerPort net;
+  SsdpListener a, b;
+  CHECK(a.start() && b.start());
+  net.send({notify("RINCON_1", "ssdp:alive"), notify("RINCON_2", "ssdp:alive"), notify("RINCON_3", "ssdp:alive"),
+            notify("RINCON_4", "ssdp:alive")});
+  CHECK(!poll_until(a, "RINCON_4").empty());
+  // The last one can still be on its way to the second listener.
+  CHECK(poll_once(b).find("+RINCON_1@10.0.0.7;+RINCON_2@10.0.0.7;+RINCON_3@10.0.0.7;") == 0);
+}
+
+static void test_listener_errors() {
+  std::string err;
+  {
+    // A program that does not share the port.
+    ListenerPort net;
+    int holder = udp_socket(net.port, INADDR_ANY);
+    const int fd = next_fd();
+    SsdpListener l;
+    CHECK(holder >= 0 && !l.start(&err) && !l.running() && err == "SSDP listener: bind to port 1900 failed");
+    CHECK(!l.start() && next_fd() == fd);
+    ::close(holder);
+    CHECK(net.free() && l.start() && l.running());
+  }
+  // An address that is not a group: the join fails, and the port is free again.
+  ListenerPort net("127.0.0.1");
+  SsdpListener l;
+  CHECK(!l.start(&err) && !l.running() && err == "SSDP listener: multicast join failed");
+  CHECK(net.free());
+}
+
+// This process may open no more files: the searches fail at once.
+static void test_no_socket() {
+  Responder::no_network();
+  rlimit old{};
+  CHECK(getrlimit(RLIMIT_NOFILE, &old) == 0);
+  rlimit none = old;
+  none.rlim_cur = 0;
+  CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
+  std::string mdns, ssdp, both, listener;
+  SsdpListener l;
+  const int64_t t0 = now_ms();
+  const bool empty = mdns_discover(20000, &mdns).empty() && ssdp_discover(20000, &ssdp).empty() &&
+                     discover(20000, &both).empty() && discover(20000).empty();
+  const bool started = l.start(&listener);
+  const int64_t took = now_ms() - t0;
+  CHECK(setrlimit(RLIMIT_NOFILE, &old) == 0);
+  CHECK(empty && took < 10000);
+  CHECK(mdns == "socket failed" && ssdp == "socket failed" && both == "socket failed");
+  CHECK(!started && !l.running() && listener == "SSDP listener: socket failed");
+}
+
+// ---- The device description ----
+
+// Reads the description of 10.0.0.7 from a server that sends `reply`.
+static bool device_info(const std::string &reply, DeviceInfo &info, std::string *error, std::string *request = nullptr) {
+  uint16_t port = 0;
+  int lfd = fake::listen_local(port);
+  std::string asked;
+  set_http_route_for_test([&](std::string &host, uint16_t &to) {
+    asked = host + ":" + std::to_string(to) + " ";
+    host = "127.0.0.1";
+    to = port;
+    return true;
+  });
+  std::string got;
+  std::thread server([&] {
+    int fd = ::accept(lfd, nullptr, nullptr);
+    char buf[2048];
+    while (got.find("\r\n\r\n") == std::string::npos) {
+      ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+      if (n <= 0)
+        break;
+      got.append(buf, static_cast<size_t>(n));
+    }
+    fake::send_text(fd, reply);
+    ::close(fd);
+  });
+  const bool ok = read_device_info("10.0.0.7", info, error);
+  server.join();
+  ::close(lfd);
+  set_http_route_for_test(nullptr);
+  if (request != nullptr)
+    *request = asked + got.substr(0, got.find("\r\n"));
+  return ok;
+}
+
+static void test_device_info() {
+  const std::string head = "HTTP/1.1 200 OK\r\n\r\n";
+  const std::string xml =
+      "<root><device><modelName>Sonos Beam</modelName><modelNumber>S14</modelNumber><softwareVersion>85.0-64200</softwareVersion>"
+      "<displayVersion>27.5</displayVersion><swGen>2</swGen><UDN>uuid:RINCON_A</UDN><roomName>Kitchen</roomName>"
+      "<deviceList><device><UDN>uuid:RINCON_A_MS</UDN><serialNum>1</serialNum></device></deviceList></device></root>";
+  DeviceInfo info;
+  std::string err, request;
+  CHECK(device_info(head + xml, info, &err, &request) && err.empty());
+  CHECK(request == "10.0.0.7:1400 GET /xml/device_description.xml HTTP/1.1");
+  CHECK(info.ip == "10.0.0.7" && info.uuid == "RINCON_A" && info.room == "Kitchen" && info.model == "Sonos Beam");
+  CHECK(info.model_number == "S14" && info.software_version == "85.0-64200" && info.display_version == "27.5" && info.sw_gen == 2);
+
+  DeviceInfo bad;
+  CHECK(!device_info("HTTP/1.1 404 Not Found\r\n\r\n" + xml, bad, &err) && err == "HTTP 404" && bad.uuid.empty());
+  CHECK(!device_info(head + "<html>a router</html>", bad, &err) && err == "bad device description");
+  // Only a device inside of the player has an ID.
+  CHECK(!device_info(head + "<device><deviceList><device><UDN>uuid:X</UDN></device></deviceList></device>", bad, &err));
+  CHECK(err == "bad device description" && bad.uuid.empty());
+
+  DeviceInfo old;
+  CHECK(parse_device_description("<device><UDN>RINCON_B</UDN></device>", old) && old.uuid == "RINCON_B" && old.sw_gen == 0);
+}
+
 int main(int argc, char **argv) {
+  Responder::no_network();
   const Test tests[] = {
       {"mdns_answer", test_answer},
       {"mdns_name_length", test_name_length},
@@ -496,7 +944,16 @@ int main(int argc, char **argv) {
       {"mdns_lengths", test_mdns_lengths},
       {"mdns_pointers", test_mdns_pointers},
       {"mdns_any_byte", test_mdns_any_byte},
+      {"merge", test_merge},
       {"ssdp_cut_off", test_ssdp_cut_off},
+      {"mdns_search", test_mdns_search},
+      {"ssdp_search", test_ssdp_search},
+      {"discover", test_discover},
+      {"listener", test_listener},
+      {"listener_shares_port", test_listener_shares_port},
+      {"listener_errors", test_listener_errors},
+      {"no_socket", test_no_socket},
+      {"device_info", test_device_info},
   };
   return run_tests(tests, argc > 1 ? argv[1] : nullptr);
 }

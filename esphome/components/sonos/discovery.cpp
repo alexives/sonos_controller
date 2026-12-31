@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <iterator>
+#include <utility>
 
 #include "clock.h"
 #include "http.h"
@@ -253,7 +254,20 @@ int open_udp(std::string *error) {
   return fd;
 }
 
+#ifdef SONOS_TEST_HOOKS
+UdpRoute &udp_route_for_test() {
+  static UdpRoute route;
+  return route;
+}
+#endif
+
 void send_to(int fd, const char *group, uint16_t port, const std::string &data) {
+#ifdef SONOS_TEST_HOOKS
+  std::string to = group;
+  if (udp_route_for_test())
+    udp_route_for_test()(to, port);
+  group = to.c_str();
+#endif
   sockaddr_in dst{};
   dst.sin_family = AF_INET;
   dst.sin_port = htons(port);
@@ -275,6 +289,10 @@ void merge(std::vector<DiscoveredPlayer> &into, const DiscoveredPlayer &p) {
 }
 
 }  // namespace
+
+#ifdef SONOS_TEST_HOOKS
+void set_udp_route_for_test(UdpRoute route) { udp_route_for_test() = std::move(route); }
+#endif
 
 std::vector<DiscoveredPlayer> mdns_players(const std::list<MdnsInstance> &found) {
   std::vector<DiscoveredPlayer> out;
@@ -375,12 +393,18 @@ void parse_ssdp_reply(const std::string &s, const std::string &from, std::list<S
     found.push_back({p, from});
 }
 
-std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) {
+std::vector<DiscoveredPlayer> ssdp_players(const std::list<SsdpPlayer> &found) {
   std::vector<DiscoveredPlayer> out;
+  for (const auto &f : found)
+    merge(out, f.player);
+  return out;
+}
+
+std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) {
   std::list<SsdpPlayer> found;
   int fd = open_udp(error);
   if (fd < 0)
-    return out;
+    return {};
   const std::string msg =
       "M-SEARCH * HTTP/1.1\r\n"
       "HOST: 239.255.255.250:1900\r\n"
@@ -396,9 +420,7 @@ std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) 
   send_to(fd, "239.255.255.250", 1900, msg);
   receive_until(fd, now_ms() + timeout_ms / 2, handle);
   ::close(fd);
-  for (const auto &f : found)
-    merge(out, f.player);
-  return out;
+  return ssdp_players(found);
 }
 
 bool parse_ssdp_notify(const std::string &msg, SsdpNotify &out) {
@@ -447,6 +469,15 @@ bool parse_ssdp_notify(const std::string &msg, SsdpNotify &out) {
 
 bool SsdpListener::start(std::string *error) {
   this->stop();
+  std::string group = "239.255.255.250";
+  uint16_t port = 1900;
+  in_addr_t iface = htonl(INADDR_ANY);
+#ifdef SONOS_TEST_HOOKS
+  if (udp_route_for_test()) {
+    udp_route_for_test()(group, port);
+    iface = htonl(INADDR_LOOPBACK);
+  }
+#endif
   int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (fd < 0) {
     set_error(error, "SSDP listener: socket failed");
@@ -459,7 +490,7 @@ bool SsdpListener::start(std::string *error) {
 #endif
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_port = htons(1900);
+  addr.sin_port = htons(port);
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
     set_error(error, "SSDP listener: bind to port 1900 failed");
@@ -467,8 +498,8 @@ bool SsdpListener::start(std::string *error) {
     return false;
   }
   ip_mreq mreq{};
-  inet_pton(AF_INET, "239.255.255.250", &mreq.imr_multiaddr);
-  mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+  inet_pton(AF_INET, group.c_str(), &mreq.imr_multiaddr);
+  mreq.imr_interface.s_addr = iface;
   if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
     set_error(error, "SSDP listener: multicast join failed");
     ::close(fd);
