@@ -6,6 +6,9 @@
 #   make -C tests tsan        with data race checks
 #   make -C tests coverage    a table, and build/coverage/index.html
 #   make -C tests scale       measures two households of 32 players; not in check
+#   make -C tests chaos       many random things at once with 2 x 32 players: new seeds until
+#                             it is stopped. make check runs a short one. CHAOS="<players>
+#                             <seconds> <first seed>", and SANITIZER=tsan for data races
 #   make -C tests fake        fake speakers in the real network, for esphome/dial-fake.yaml and panel-fake.yaml
 #   make -C tests floor       raises the coverage floor to what is measured
 #   make -C tests ui          the real Dial and Panel UI and the settings page in Docker
@@ -15,7 +18,7 @@
 #   make -C tests report      the same numbers from the last coverage and ui
 #   make -C tests floor-all   raises the floor of all three
 #   make -C tests lint        the GitHub workflows (arbitre, from mise), not in check
-# TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
+# TEST=<part of a name> runs only those HTTP, controller and chaos tests (asan, tsan),
 # those of programs/ and of ui, quarantined ones too.
 #
 # Where a new test goes. A new .cpp in one of these folders is built, run and
@@ -54,6 +57,8 @@ HOUSEHOLDS ?= 2
 # SCALE=<players in each household> <ms before each reply> <ms that a speaker waits>
 SCALE ?= 32 20 15000
 PROGRAMS := test_core test_discovery test_http test_controller test_fake_network
+CHAOS ?= 32 0
+SANITIZER ?= asan
 # The recordings are private; the fixtures are made from them.
 RECORDED := $(if $(wildcard fixtures/*.xml),fixtures) $(if $(wildcard replies/*.xml),replies)
 
@@ -76,6 +81,7 @@ build/$(1)/test_fake_network.o: $(FAKE)/fake_network.h
 build/$(1)/test_fake_network: build/$(1)/fake_network.o
 build/$(1)/%.o: %.cpp $(wildcard $(CORE)/*.h) $(wildcard *.h) Makefile | build/$(1)
 	$$(CXX) -std=c++17 -g $$(WARN) $$(FLAGS_$(1)) -I$(CORE) -I$(FAKE) -I.. -c $$< -o $$@
+build/$(1)/test_chaos: build/$(1)/chaos.o
 build/$(1)/test_%: build/$(1)/test_%.o build/$(1)/fake_sonos.o $(patsubst $(CORE)/%.cpp,build/$(1)/core_%.o,$(SRCS))
 	$$(CXX) $$(FLAGS_$(1)) -pthread -o $$@ $$^
 build/$(1):
@@ -86,11 +92,13 @@ $(foreach m,asan tsan coverage,$(eval $(call MODE,$(m))))
 
 include programs/programs.mk
 
-asan tsan: %: $(foreach p,$(PROGRAMS),build/%/$(p))
+# test_chaos is not in the coverage: what it reaches is different each time.
+asan tsan: %: $(foreach p,$(PROGRAMS) test_chaos,build/%/$(p))
 	./build/$@/test_core $(RECORDED)
 	./build/$@/test_discovery
 	./build/$@/test_http $(TEST)
 	./build/$@/test_controller $(TEST)
+	./build/$@/test_chaos $(TEST)
 	./build/$@/test_fake_network
 	@for p in $(call OWN_IN,$@); do echo ./build/$@/$$p; ./build/$@/$$p $(TEST) || exit 1; done
 
@@ -121,6 +129,9 @@ fake: build/asan/fake_speakers
 
 scale: build/asan/test_scale
 	./build/asan/test_scale $(SCALE)
+
+chaos: build/$(SANITIZER)/test_chaos
+	./build/$(SANITIZER)/test_chaos long $(CHAOS)
 
 floor:
 	@$(MAKE) --no-print-directory coverage COVERAGE_ARGS=--raise
@@ -169,4 +180,4 @@ lint:
 clean:
 	rm -rf build
 
-.PHONY: check programs-list site page fake scale asan tsan coverage floor ui $(addprefix ui-,$(UI_BUILDS)) coverage-all report floor-all lint clean
+.PHONY: check programs-list site page fake scale chaos asan tsan coverage floor ui $(addprefix ui-,$(UI_BUILDS)) coverage-all report floor-all lint clean
