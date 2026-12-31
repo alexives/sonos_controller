@@ -5,7 +5,7 @@
 Merges line results, because clang (the core tests) and GCC (the UI tests, in
 Docker) write data that do not mix. A line is covered if any test program ran
 it. Reads build/coverage/lines.json (make coverage) and the coverage.json that
-ui/run.py writes. Fails when a number or a file is below its floor in
+ui/run.py writes for each build. Fails when a number or a file is below its floor in
 coverage_floor_all.json.
 
 What no test compiles stays in the numbers, as not covered: a whole file, and a
@@ -80,6 +80,17 @@ def chip_only():
     return out
 
 
+def lines_that_count(runs, text):
+    """The first that has the file says it: clang, for what it compiled. GCC
+    splits some statements in another way. The others add what the first did
+    not compile: a part behind an #if that only one build has."""
+    lines = set(runs[0]) if runs else set()
+    for run in runs[1:]:
+        new = [part for part in branches(text) if not any(part[0] <= n <= part[1] for n in lines)]
+        lines.update(n for n in run if any(first <= n <= last for first, last in new))
+    return lines
+
+
 def measure(sources):
     """{file: {line: was it run}} and {file: lines on the chip list}."""
     data = [json.loads(p.read_text()) for p in sources]
@@ -91,9 +102,7 @@ def measure(sources):
             sys.exit(f"{name} is newer than the coverage data: run make -C tests coverage-all")
         text = path.read_text()
         runs = [{int(n): c for n, c in d[name].items()} for d in data if name in d]
-        # The first that has the file says which lines count: clang for the core.
-        # GCC splits some statements in another way.
-        lines = {n: any(r.get(n) for r in runs) for n in runs[0]} if runs else {}
+        lines = {n: any(r.get(n) for r in runs) for n in lines_that_count(runs, text)}
         compiled = {n for r in runs for n in r}
         code = code_lines(text, path.suffix == ".h")
         if not runs:

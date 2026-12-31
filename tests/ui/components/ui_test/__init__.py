@@ -1,17 +1,16 @@
 """Runs the checks in ui_test.cpp against the real UI, then ends the process:
 exit code 0 when all pass."""
 
-from pathlib import Path
-
 import esphome.codegen as cg
 from esphome.components import binary_sensor, sensor
+from esphome.components.logger import request_log_listener
 from esphome.components.snapshot import Snapshot
 from esphome.components.test_touch.touchscreen import TestTouch
 import esphome.config_validation as cv
 from esphome.const import CONF_ID
 
 DEPENDENCIES = ["lvgl", "sonos"]
-AUTO_LOAD = ["binary_sensor", "sensor"]
+AUTO_LOAD = ["binary_sensor", "chip", "sensor"]
 
 UiTest = cg.esphome_ns.namespace("ui_test").class_("UiTest", cg.Component)
 SonosComponent = cg.esphome_ns.namespace("sonos").class_("SonosComponent", cg.Component)
@@ -27,6 +26,8 @@ CONFIG_SCHEMA = cv.Schema(
         # ESPHome has its PSRAM allocator for JSON behind a define of psram,
         # which needs the chip. The allocator uses plain malloc here.
         cv.Optional("psram", default=False): cv.boolean,
+        # The build has the real panel_settings (see web_server_base.h).
+        cv.Optional("real_parts", default=False): cv.boolean,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -39,15 +40,17 @@ COVERAGE_FLAGS = [
 ]
 
 
-# esphome::millis() and millis_64(), for UiTest::advance().
-CLOCK_FLAGS = ["-Wl,--wrap=_ZN7esphome6millisEv", "-Wl,--wrap=_ZN7esphome9millis_64Ev"]
-
-
 async def to_code(config):
-    cg.add_build_flag(f"-I{Path(__file__).parents[2] / 'chip'}")
     if config["psram"]:
         cg.add_define("USE_PSRAM")
-    for flag in COVERAGE_FLAGS + CLOCK_FLAGS:
+    if config["real_parts"]:
+        cg.add_build_flag("-DTEST_REAL_SETTINGS")
+        # They read what comes from the network. Not "undefined" too: JPEGDEC
+        # fails that with a good file (../programs has it for the decoders).
+        cg.add_build_flag("-fsanitize=address")
+        for _ in range(8):  # each panel_settings that a test makes takes one
+            request_log_listener()
+    for flag in COVERAGE_FLAGS:
         cg.add_build_flag(flag)
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)

@@ -1,0 +1,52 @@
+# The real panel_settings and dial_art, for which the other builds have test
+# versions. There is no UI: a test makes the component that it needs. The tests
+# are in settings/ and art/; parts/ has the speakers and the tests of the test
+# versions themselves.
+esphome:
+  name: parts-test
+  includes: [../check.h, ../fake_sonos.h, ../fake_sonos.cpp, ../pictures.h, parts, settings, art]
+
+host:
+
+logger:
+  level: DEBUG
+
+external_components:
+  - source: {type: local, path: ../../esphome/components}
+    components: [sonos, panel_settings, dial_art]
+  - source: {type: local, path: components}
+    components: [chip, test_touch, ui_test, web_server_base, wifi]
+
+wifi:
+
+time:
+  - platform: host
+    id: sntp_time
+    timezone: UTC
+
+sonos:
+  id: sonos_ctl
+
+# So that the two are in the build. The tests do not use these ones.
+panel_settings:
+dial_art:
+
+display:
+  - platform: snapshot
+    id: main_display
+    dimensions: 32x32
+    update_interval: never
+    auto_clear_enabled: false
+
+touchscreen:
+  - platform: test_touch
+    id: main_touch
+    display: main_display
+
+lvgl:
+  displays: main_display
+
+ui_test:
+  display: main_display
+  touch: main_touch
+  real_parts: true

@@ -1,6 +1,7 @@
 // The real UI and the real Controller against fake speakers
 // (../../../fake_sonos.h). The route refuses every address that is not a fake
-// speaker, and run.py's container has no network for the rest (album art).
+// speaker, and run.py's container has no network. What the UI loads from the
+// web comes from the server of a test (chip/test_web.h), or fails.
 #include "ui_test.h"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include "esphome/components/sonos/http.h"
 
 #include "check.h"
+#include "chip.h"
 
 extern "C" void __gcov_dump();
 
@@ -29,14 +31,6 @@ extern "C" time_t time(time_t *out) noexcept {
     *out = now;
   return now;
 }
-
-// The linker sends every call of esphome::millis() and millis_64() here (see
-// __init__.py), so that a test can move the clock.
-static std::atomic<uint32_t> clock_ahead{0};
-extern "C" uint32_t __real__ZN7esphome6millisEv();
-extern "C" uint64_t __real__ZN7esphome9millis_64Ev();
-extern "C" uint32_t __wrap__ZN7esphome6millisEv() { return __real__ZN7esphome6millisEv() + clock_ahead; }
-extern "C" uint64_t __wrap__ZN7esphome9millis_64Ev() { return __real__ZN7esphome9millis_64Ev() + clock_ahead; }
 
 namespace esphome::ui_test {
 
@@ -68,6 +62,7 @@ void find_labels(lv_obj_t *o, const std::string &text, std::vector<Point> &out) 
 
 struct FileTest : Test {
   const char *file;
+  std::string id() const { return std::string(this->file) + ":" + this->name; }
 };
 
 std::vector<FileTest> &all_tests() {
@@ -92,11 +87,11 @@ void UiTest::setup() {
   const char *one = getenv("UI_TEST");
   if (one == nullptr) {
     for (const auto &test : tests)
-      printf("test %s\n", test.name);
+      printf("test %s\n", test.id().c_str());
     fflush(nullptr);
     _exit(0);
   }
-  tests.erase(std::remove_if(tests.begin(), tests.end(), [&](const FileTest &f) { return strcmp(f.name, one) != 0; }),
+  tests.erase(std::remove_if(tests.begin(), tests.end(), [&](const FileTest &f) { return f.id() != one; }),
               tests.end());
   add_speakers(this->net);
   this->net.start();
@@ -105,6 +100,8 @@ void UiTest::setup() {
     host = "127.0.0.1";
     return port != 0;
   });
+  // Any free port: run.py runs several tests at the same time.
+  this->sonos_->set_event_port(0);
   auto &ctl = this->sonos_->controller();
   ctl.set_callback_host("127.0.0.1");
   ctl.set_discover_for_test([this] {
@@ -219,7 +216,7 @@ void UiTest::drag(int x0, int y0, int x1, int y1) {
 
 void UiTest::set_time(time_t now) { wall_time = now; }
 
-void UiTest::advance(uint32_t ms) { clock_ahead += ms; }
+void UiTest::advance(uint32_t ms) { chip::pass(ms); }
 
 void UiTest::turn(int steps) {
   this->ring_at_ += steps;

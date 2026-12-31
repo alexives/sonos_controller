@@ -1,4 +1,5 @@
-"""Test version of panel_settings: plain values in RAM, no web page."""
+"""Test version of panel_settings: plain values in RAM that a test sets, no web
+page. ../../parts has the tests of the real one."""
 
 import esphome.codegen as cg
 import esphome.config_validation as cv

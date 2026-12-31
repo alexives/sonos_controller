@@ -6,22 +6,34 @@
 #   make -C tests scale       measures two households of 32 players; not in check
 #   make -C tests fake        fake speakers in the real network, for esphome/dial-fake.yaml
 #   make -C tests floor       raises the coverage floor to what is measured
-#   make -C tests ui          the real Dial and Panel UI in Docker (tests/ui), not in
-#                             check; ui-dial and ui-panel run one of them
+#   make -C tests ui          the real Dial and Panel UI and the settings page in Docker
+#                             (tests/ui), not in check; ui-<name> runs one of UI_BUILDS
 #   make -C tests coverage-all  runs coverage and ui, then gives all three
 #                             numbers: Core, Screen and Combined (needs Docker)
 #   make -C tests report      the same numbers from the last coverage and ui
 #   make -C tests floor-all   raises the floor of all three
 #   make -C tests lint        the GitHub workflows (arbitre, from mise), not in check
 # TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
-# those of programs/, quarantined ones too.
+# those of programs/ and of ui, quarantined ones too.
 #
 # Where a new test goes. A new .cpp in one of these folders is built, run and
 # counted: there is no list to add it to.
+#   ui/panel, ui/dial               a screen, as in a release: UI_TEST(name) { ... }
+#   ui/panel_debug, ui/dial_debug   GET /ui of a development build
+#   ui/settings                     the real panel_settings (start from device.h)
+#   ui/art                          the real dial_art (start from art.h)
 #   programs/decoders               the picture decoders (start from decode.h), with
 #                                   asan and no Docker: TEST(name) { ... }
 #   programs/<new>                  another component that needs no ESPHome: a
 #                                   program.mk like the one of decoders
+# What a test can set, for each build in ui/ (its own components are in
+# ui/components, the headers of the chip in ui/chip):
+#   chip.h                 the clock (chip::pass), the network, RAM, flash, preferences
+#   test_web.h             a web server for what the device downloads
+#   pictures.h             PNG and JPEG files, made in the test
+#   web_server_base.h      a request to the device, and its reply
+#   wifi_component.h, panel_settings.h, dial_art.h   the state of those parts
+# ui/panel/web.cpp and ui/panel/wifi.cpp are short examples.
 CORE := ../esphome/components/sonos
 FAKE := ../esphome/components/sonos_fake
 CXX := clang++
@@ -108,20 +120,23 @@ UI_DIR := build/ui-$(UI_ARCH)
 # With the user's own ID, so that make clean can delete the build on Linux.
 UI_DOCKER = docker run --rm --platform linux/$(UI_ARCH) --user "$(shell id -u):$(shell id -g)" -e HOME=/tmp -v "$(abspath ..)":/repo:ro -v "$(abspath $(UI_DIR))":/cache
 
-DEVICES := dial panel
+# Each one is ui/<name>-ui-test.yaml or ui/<name>-test.yaml, which says what is
+# in it.
+UI_BUILDS := dial panel dial-debug panel-debug parts
+UI_NAME = $(notdir $(basename $(firstword $(wildcard ui/$(1)-ui-test.yaml ui/$(1)-test.yaml))))
 
-# One after the other, also with -j: both builds write to the same cache.
+# One after the other, also with -j: the builds write to the same cache.
 ui:
-	@for d in $(DEVICES); do $(MAKE) --no-print-directory ui-$$d || exit 1; done
+	@for b in $(UI_BUILDS); do $(MAKE) --no-print-directory ui-$$b || exit 1; done
 
-$(addprefix ui-,$(DEVICES)): ui-%:
+$(addprefix ui-,$(UI_BUILDS)): ui-%:
 	@mkdir -p $(UI_DIR)
 	@echo "$*:"
 	@$(UI_DOCKER) -e ESPHOME_DATA_DIR=/cache/data -e PYTHONDONTWRITEBYTECODE=1 $(ESPHOME) \
-	  compile /repo/tests/ui/$*-ui-test.yaml > $(UI_DIR)/build-$*.txt 2>&1 || { tail -60 $(UI_DIR)/build-$*.txt; exit 1; }
-	@$(UI_DOCKER) --network none -e TEST -e ESPHOME_SNAPSHOT_DIR=/cache/out/$* \
-	  --entrypoint python3 $(ESPHOME) /repo/tests/ui/run.py $* \
-	  /cache/data/build/$*-ui-test/.pioenvs/$*-ui-test/program /cache/out/$*
+	  compile /repo/tests/ui/$(call UI_NAME,$*).yaml > $(UI_DIR)/build-$*.txt 2>&1 || { tail -60 $(UI_DIR)/build-$*.txt; exit 1; }
+	@$(UI_DOCKER) --network none -e TEST -e UI_JOBS -e ESPHOME_SNAPSHOT_DIR=/cache/out/$* \
+	  --entrypoint python3 $(ESPHOME) /repo/tests/ui/run.py $(subst -,_,$*) \
+	  /cache/data/build/$(call UI_NAME,$*)/.pioenvs/$(call UI_NAME,$*)/program /cache/out/$*
 
 # In this order also with -j: the report reads what the other two write.
 coverage-all:
@@ -130,7 +145,7 @@ coverage-all:
 	@$(MAKE) --no-print-directory report
 
 report:
-	@python3 report.py $(foreach d,$(DEVICES),$(UI_DIR)/out/$(d)/coverage.json) $(REPORT_ARGS)
+	@python3 report.py $(foreach b,$(UI_BUILDS),$(UI_DIR)/out/$(b)/coverage.json) $(REPORT_ARGS)
 
 floor-all:
 	@$(MAKE) --no-print-directory coverage-all REPORT_ARGS=--raise
@@ -141,4 +156,4 @@ lint:
 clean:
 	rm -rf build
 
-.PHONY: check fake scale asan tsan coverage floor ui $(addprefix ui-,$(DEVICES)) coverage-all report floor-all lint clean
+.PHONY: check fake scale asan tsan coverage floor ui $(addprefix ui-,$(UI_BUILDS)) coverage-all report floor-all lint clean

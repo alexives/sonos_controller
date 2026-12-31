@@ -1,4 +1,5 @@
-// The album download never connects: a test must not reach the internet.
+// Talks to the server of the test (test_web.h), never to another computer.
+// What it gives for a short, cut or late reply is what ESP-IDF 5.5 gives.
 #pragma once
 #include <cstdint>
 #include "esp_err.h"
@@ -10,16 +11,16 @@ struct esp_http_client_config_t {
   esp_err_t (*crt_bundle_attach)(void *);
   int buffer_size, buffer_size_tx;
 };
-using esp_http_client_handle_t = void *;
-inline esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *) {
-  static int client;
-  return &client;
-}
-inline esp_err_t esp_http_client_set_header(esp_http_client_handle_t, const char *, const char *) { return ESP_OK; }
-inline esp_err_t esp_http_client_open(esp_http_client_handle_t, int) { return ESP_FAIL; }
-inline int esp_http_client_write(esp_http_client_handle_t, const char *, int) { return -1; }
-inline int64_t esp_http_client_fetch_headers(esp_http_client_handle_t) { return -1; }
-inline int esp_http_client_get_status_code(esp_http_client_handle_t) { return 0; }
-inline int esp_http_client_read(esp_http_client_handle_t, char *, int) { return -1; }
-inline esp_err_t esp_http_client_close(esp_http_client_handle_t) { return ESP_OK; }
-inline esp_err_t esp_http_client_cleanup(esp_http_client_handle_t) { return ESP_OK; }
+struct TestHttpClient;
+using esp_http_client_handle_t = TestHttpClient *;
+esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *config);
+esp_err_t esp_http_client_set_header(esp_http_client_handle_t client, const char *name, const char *value);
+esp_err_t esp_http_client_open(esp_http_client_handle_t client, int write_len);
+int esp_http_client_write(esp_http_client_handle_t client, const char *data, int len);
+int64_t esp_http_client_fetch_headers(esp_http_client_handle_t client);
+int esp_http_client_get_status_code(esp_http_client_handle_t client);
+int esp_http_client_read(esp_http_client_handle_t client, char *buffer, int len);
+bool esp_http_client_is_complete_data_received(esp_http_client_handle_t client);
+esp_err_t esp_http_client_set_redirection(esp_http_client_handle_t client);
+esp_err_t esp_http_client_close(esp_http_client_handle_t client);
+esp_err_t esp_http_client_cleanup(esp_http_client_handle_t client);

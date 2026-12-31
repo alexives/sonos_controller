@@ -1,0 +1,28 @@
+# The real Panel UI (ui.yaml, sonos_ui) and the real Sonos controller on the
+# host platform, against fake speakers. For panel-ui-test.yaml and
+# panel-debug-test.yaml.
+substitutions:
+  version: "test"
+
+packages:
+  common: !include common.yaml
+  ui: !include ../../esphome/ui.yaml
+
+# The chip's own setting, which the host platform refuses.
+http_request:
+  buffer_size_tx: !remove
+
+panel_settings:
+  default_room: RINCON_K
+
+display:
+  - platform: snapshot
+    id: main_display
+    dimensions: 480x800
+    update_interval: never
+    auto_clear_enabled: false
+
+ui_test:
+  display: main_display
+  touch: main_touch
+  psram: true

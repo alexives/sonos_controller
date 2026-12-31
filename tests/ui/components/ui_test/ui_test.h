@@ -42,6 +42,8 @@ class UiTest : public Component {
   // ---- Test thread ----
   // Runs `fn` on the main loop and waits for it.
   void on_main(const std::function<void()> &fn);
+  // The real Sonos component, for a component that the test makes.
+  sonos::SonosComponent *sonos() { return this->sonos_; }
   // How many labels with this text show now.
   int shown(const std::string &text);
   // The same for labels with this text in them.
@@ -65,7 +67,7 @@ class UiTest : public Component {
   // The clock on the wall. It stands still, also for the UI.
   void set_time(time_t now);
   // Moves millis() forward, also for LVGL: with no touch in that time, the UI
-  // does what it does when it is left alone.
+  // does what it does when it is left alone. The same as chip::pass().
   void advance(uint32_t ms);
   void turn(int steps);
   void picture(const char *name);
@@ -97,7 +99,7 @@ struct AddTest {
   AddTest(const char *file, const Test &test);
 };
 
-// A test in dial/ or panel/: UI_TEST(name) { ... }. No list to add it to.
+// A test in a folder of one of the builds (../../*-test.yaml): UI_TEST(name) { ... }. No list to add it to.
 #define UI_TEST(name) UI_TEST_QUARANTINED(name, "")
 // It fails because of a fault that is not fixed yet: only TEST=<name> runs it.
 #define UI_TEST_QUARANTINED(name, fault) \

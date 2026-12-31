@@ -1,36 +1,7 @@
-# The real Dial UI (dial-ui.yaml, sonos_dial_ui) and the real Sonos controller
-# on the host platform, against fake speakers. make -C tests ui builds and runs
-# it in Docker. The tests are in dial/, one file for each screen.
+# The Dial as in a release. The tests are in dial/, one file for each screen.
 esphome:
   name: dial-ui-test
   includes: [dial]
 
 packages:
-  common: !include common.yaml
-  ui: !include ../../esphome/dial-ui.yaml
-
-dial_art:
-
-panel_settings:
-  default_room: RINCON_K
-
-display:
-  - platform: snapshot
-    id: main_display
-    dimensions: 240x240
-    update_interval: never
-    auto_clear_enabled: false
-
-sensor:
-  - platform: template
-    id: ring
-
-binary_sensor:
-  - platform: template
-    id: ring_press
-
-ui_test:
-  display: main_display
-  touch: main_touch
-  ring: ring
-  press: ring_press
+  dial: !include dial.yaml

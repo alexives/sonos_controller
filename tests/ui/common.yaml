@@ -1,8 +1,8 @@
 # What the Dial and the Panel tests share: the host platform, the real Sonos
 # controller, and the fake speakers. components/ has test versions of what
-# needs the chip, chip/ those of its headers.
+# needs the chip, chip/ those of its headers. A test sets their state.
 esphome:
-  includes: [../check.h, ../fake_sonos.h, ../fake_sonos.cpp]
+  includes: [../check.h, ../fake_sonos.h, ../fake_sonos.cpp, ../pictures.h]
 
 host:
 
@@ -13,6 +13,7 @@ external_components:
   - source: {type: local, path: ../../esphome/components}
     components: [sonos, sonos_dial_ui, sonos_ui]
   - source: {type: local, path: components}
+    components: [chip, dial_art, panel_settings, test_touch, ui_test, web_server_base, wifi]
 
 wifi:
 

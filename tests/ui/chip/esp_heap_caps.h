@@ -1,10 +1,12 @@
-// Plain malloc: the test has no PSRAM.
+// Plain malloc: the test has no PSRAM. chip.h says how much is free.
 #pragma once
 #include <cstddef>
 #include <cstdlib>
-constexpr int MALLOC_CAP_INTERNAL = 1, MALLOC_CAP_DMA = 2, MALLOC_CAP_SPIRAM = 4;
-inline void *heap_caps_malloc(size_t n, int) { return malloc(n); }
-inline void *heap_caps_realloc(void *p, size_t n, int) { return realloc(p, n); }
+#include "chip.h"
+constexpr int MALLOC_CAP_8BIT = 1, MALLOC_CAP_INTERNAL = 2, MALLOC_CAP_DMA = 4, MALLOC_CAP_SPIRAM = 8;
+inline void *heap_caps_malloc(size_t n, int) { return chip::no_memory ? nullptr : malloc(n); }
+inline void *heap_caps_realloc(void *p, size_t n, int) { return chip::no_memory ? nullptr : realloc(p, n); }
 inline void heap_caps_free(void *p) { free(p); }
-inline size_t heap_caps_get_free_size(int) { return 1 << 20; }
-inline size_t heap_caps_get_largest_free_block(int) { return 1 << 20; }
+inline size_t heap_caps_get_free_size(int) { return chip::free_heap; }
+inline size_t heap_caps_get_minimum_free_size(int) { return chip::free_heap; }
+inline size_t heap_caps_get_largest_free_block(int) { return chip::largest_block; }
