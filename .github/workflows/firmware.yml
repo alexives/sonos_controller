@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ESPHOME_VERSION: "2026.12.1"  # as in mise.toml and release.yml
+  ESPHOME_VERSION: "2026.12.3"  # as in mise.toml and release.yml
   CCACHE_DIR: /home/runner/.cache/ccache-esphome
   CCACHE_MAXSIZE: 500M
 
