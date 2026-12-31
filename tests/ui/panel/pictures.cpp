@@ -460,64 +460,128 @@ UI_TEST(pictures_photo_of_an_old_link_while_it_decodes) {
   CHECK(!photo_is(RED));
 }
 
-// ---- The 20 images of the favorites ----
+// ---- The 70 images of the favorites ----
 
-UI_TEST(pictures_of_twenty_other_favorites) {
+// All of them load, some each second: the wait is for a part of the list.
+bool fills(const std::string &list, int from, int to, uint32_t rgb) {
+  for (int i = from; i <= to; i++)
+    if (!t->until([&] { return favorite_is(list + std::to_string(i), rgb); }))
+      return false;
+  return true;
+}
+// The numbers in the addresses, in the order in which the server got them.
+std::vector<int> numbers(chip::WebServer &web, const std::string &list) {
+  std::vector<int> out;
+  const std::string host = list + ".example.com/";
+  for (const auto &r : web.requests())
+    if (const size_t at = r.url.find(host); at != std::string::npos)
+      out.push_back(atoi(r.url.c_str() + at + host.size()));
+  return out;
+}
+
+UI_TEST(pictures_of_many_other_favorites) {
   chip::WebServer web;
   web.on("old.example.com", png(RED));
   web.on("new.example.com", png(GREEN));
   web.on("third.example.com", png(BLUE));
-  auto favs = favorites("old", 20);
+  auto favs = favorites("old", 40);
   CHECK(home());
   t->net.set_favorites(HOUSE, favs);
-  CHECK(tap("Favorites") && t->until([] { return all_are("old", 20, RED); }));
+  CHECK(tap("Favorites") && fills("old", 1, 40, RED));
   // Half of them go. The others stay, and nobody asks for them again.
-  const auto more = favorites("new", 20);
-  std::copy(more.begin(), more.begin() + 10, favs.begin());
+  const auto more = favorites("new", 40);
+  std::copy(more.begin(), more.begin() + 20, favs.begin());
   t->net.set_favorites(HOUSE, favs);
-  CHECK(see("new10") && t->until([] { return all_are("new", 10, GREEN); }));
-  for (int i = 11; i <= 20; i++)
-    CHECK(favorite_is("old" + std::to_string(i), RED));
-  CHECK(web.count("old.example.com") == 20 && web.count("new.example.com") == 10);
+  CHECK(see("new20") && fills("new", 1, 20, GREEN) && fills("old", 21, 40, RED));
+  CHECK(web.count("old.example.com") == 40 && web.count("new.example.com") == 20);
+  // More than 70 since the start.
   t->net.set_favorites(HOUSE, more);
-  CHECK(see("new20") && t->until([] { return all_are("new", 20, GREEN); }));
-  t->net.set_favorites(HOUSE, favorites("third", 20));
-  CHECK(see("third20") && t->until([] { return all_are("third", 20, BLUE); }));
-  CHECK(web.count("example.com") == 60);
+  CHECK(see("new40") && fills("new", 1, 40, GREEN));
+  t->net.set_favorites(HOUSE, favorites("third", 40));
+  CHECK(see("third40") && fills("third", 1, 40, BLUE));
+  CHECK(web.count("example.com") == 120);
+}
+
+// The places go by the order of the list.
+UI_TEST(pictures_of_more_favorites_than_images) {
+  chip::WebServer web;
+  web.on("many.example.com", png(RED));
+  auto favs = favorites("many", 75);
+  CHECK(home());
+  t->net.set_favorites(HOUSE, favs);
+  CHECK(tap("Favorites") && fills("many", 1, 70, RED) && ended());
+  settle();
+  CHECK(!favorite_is("many71", RED) && !favorite_is("many75", RED) && web.count("many.example.com") == 70);
+  // From the end to the top: the one that is number 71 now gives its place.
+  std::rotate(favs.begin(), favs.end() - 1, favs.end());
+  t->net.set_favorites(HOUSE, favs);
+  CHECK(t->until([] { return favorite_is("many75", RED); }));
+  CHECK(!favorite_is("many70", RED) && fills("many", 1, 69, RED) && web.count("many.example.com") == 71);
+  // One goes away: the next one after the others gets its place.
+  favs.erase(favs.begin() + 1);
+  t->net.set_favorites(HOUSE, favs);
+  CHECK(gone("many1") && t->until([] { return favorite_is("many70", RED); }));
+  settle();
+  CHECK(!favorite_is("many71", RED) && web.count("many.example.com") == 72);
+}
+
+UI_TEST(pictures_load_in_the_order_of_the_page) {
+  chip::WebServer web;
+  Gate gate;
+  web.on("page.example.com", png(RED));
+  web.on("other.example.com", png(GREEN));
+  web.on("other.example.com/1.png", gate.before(png(GREEN)));
+  CHECK(home());
+  t->net.set_favorites(HOUSE, favorites("page", 25));
+  CHECK(tap("Favorites") && fills("page", 1, 25, RED));
+  auto order = numbers(web, "page");
+  CHECK(order.size() == 25 && std::is_sorted(order.begin(), order.end()));
+  // Those on the screen first, here the end of the page.
+  t->net.set_favorites(HOUSE, favorites("other", 25));
+  CHECK(see("other25") && t->until([&] { return web.count("other.example.com") == 1; }));
+  for (int i = 0; i < 20 && t->find("other25").empty(); i++)
+    t->drag(240, 650, 240, 200);
+  CHECK(!t->find("other25").empty() && t->find("other2").empty());
+  settle();
+  gate.open();
+  CHECK(fills("other", 1, 25, GREEN));
+  order = numbers(web, "other");
+  CHECK(order.size() == 25 && order[0] == 1);
+  const auto at = [&](int n) { return std::find(order.begin(), order.end(), n) - order.begin(); };
+  CHECK(at(25) < at(2) && at(24) < at(2) && at(2) < at(3) && at(3) < at(10));
 }
 
 // The picture that loads belongs to a favorite that goes away.
 UI_TEST(pictures_image_for_another_favorite_while_it_loads) {
+  CHECK(home());
   for (const bool decodes : {false, true}) {
     const std::string old = decodes ? "olda" : "oldb", other = decodes ? "newa" : "newb";
     printf("  while it %s\n", decodes ? "decodes" : "downloads");
     chip::WebServer web;
     Gate gate;
-    web.on(old + ".example.com", png(BLUE));
     web.on(other + ".example.com", png(GREEN));
     if (decodes)
-      web.on(old + ".example.com/20.png", jpeg(1024, 1024, RED));
+      web.on(old + ".example.com/1.png", jpeg(1024, 1024, RED));
     else
-      web.on(old + ".example.com/20.png", gate.before(png(RED)));
-    if (!decodes)
-      CHECK(home());
+      web.on(old + ".example.com/1.png", gate.before(png(RED)));
     chip::hold_delay = decodes;
-    t->net.set_favorites(HOUSE, favorites(old, 20));
-    CHECK(t->until([] { return !t->find("Favorites").empty(); }) && tap("Favorites") && see(old + "20"));
-    CHECK(t->until([&] { return web.count("/20.png") == 1; }) && t->until(loads));
+    // As many as there are images: each one changes.
+    t->net.set_favorites(HOUSE, favorites(old, 70));
+    CHECK(tap("Favorites") && see(old + "70"));
+    CHECK(t->until([&] { return web.count("/1.png") == 1; }) && t->until(loads));
     if (decodes)
-      CHECK(in_decode(web, old + ".example.com/20.png"));
-    t->net.set_favorites(HOUSE, favorites(other, 20));
-    CHECK(see(other + "20"));
+      CHECK(in_decode(web, old + ".example.com/1.png"));
+    t->net.set_favorites(HOUSE, favorites(other, 70));
+    CHECK(see(other + "70"));
     settle();
     chip::hold_delay = false;
     bool wrong = false;
     CHECK(t->until([&] {
-      for (int i = 1; i <= 20; i++)
-        wrong = wrong || favorite_is(other + std::to_string(i), RED) || favorite_is(other + std::to_string(i), BLUE);
-      return all_are(other, 20, GREEN);
+      for (int i = 1; i <= 10; i++)
+        wrong = wrong || favorite_is(other + std::to_string(i), RED);
+      return all_are(other, 10, GREEN);
     }));
-    CHECK(!wrong && tap("Home") && see("Groups"));
+    CHECK(!wrong && web.count(old + ".example.com") == 1 && tap("Home") && see("Groups"));
   }
 }
 

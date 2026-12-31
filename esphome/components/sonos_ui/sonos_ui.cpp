@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <set>
 
 #include <esp_heap_caps.h>
 #ifdef USE_SONOS_UI_DEBUG
@@ -43,7 +42,7 @@ static const uint32_t FAV_ART_RETRY_MS = 60 * 60 * 1000;
 static const uint32_t MEMORY_RETRY_MS = 60 * 1000;  // a picture that had no RAM
 static const uint32_t TASK_RETRY_MS = 5 * 1000;
 static const uint32_t PICTURE_MS = 120 * 1000, FAV_ART_MS = 30 * 1000;  // the most that one may take
-static const size_t FAV_ART_SLOTS = 20;
+static const size_t FAV_ART_SLOTS = 70;
 
 enum Kind : int {
   K_SETTINGS,
@@ -461,13 +460,7 @@ void SonosUi::setup() {
       this->dirty_home_ = this->dirty_groups_ = this->dirty_favs_ = this->dirty_settings_ = true;
     });
 
-  for (size_t i = 0; i < FAV_ART_SLOTS; i++)
-    this->fav_art_.emplace_back(56, 56);
-  this->fav_art_url_.assign(FAV_ART_SLOTS, "");
-  this->fav_art_ok_.assign(FAV_ART_SLOTS, false);
-  this->fav_art_failed_.assign(FAV_ART_SLOTS, false);
-  this->fav_art_failed_at_.assign(FAV_ART_SLOTS, 0);
-  this->fav_art_wait_.assign(FAV_ART_SLOTS, 0);
+  this->fav_art_.resize(FAV_ART_SLOTS);
   this->show_page_(HOME);
 }
 
@@ -886,27 +879,31 @@ void SonosUi::start_picture_(uint32_t now) {
     return;
   }
   const int slot = this->next_fav_art_();
-  if (slot >= 0 && this->start_(PictureJob::FAVORITE, this->fav_art_[slot], this->fav_art_url_[slot], FAV_ART_MS))
+  if (slot >= 0 && this->start_(PictureJob::FAVORITE, this->fav_picture_,
+                                 std::string(this->fav_art_[slot].url.c_str()), FAV_ART_MS))
     this->job_slot_ = slot;
 }
 
+// The pictures on the screen first, then in the order of the page.
 int SonosUi::next_fav_art_() const {
-  for (size_t i = 0; i < this->fav_art_.size(); i++) {
-    const std::string &url = this->fav_art_url_[i];
-    if (url.empty() || this->fav_art_ok_[i])
+  int next = -1;
+  for (size_t t = 0; t < this->fav_tile_slot_.size(); t++) {
+    const int slot = this->fav_tile_slot_[t];
+    if (slot < 0 || this->fav_art_[slot].ok)
       continue;
-    // A second try only while somebody looks at the page, and only for a
-    // favorite that is still on it.
-    if (this->fav_art_failed_[i] &&
-        (this->page_now_ != FAVORITES || millis() - this->fav_art_failed_at_[i] < this->fav_art_wait_[i] ||
-         std::find(this->fav_tile_slot_.begin(), this->fav_tile_slot_.end(), (int) i) == this->fav_tile_slot_.end()))
+    const FavArt &art = this->fav_art_[slot];
+    // A second try only while somebody looks at the page.
+    if (art.failed && (this->page_now_ != FAVORITES || millis() - art.failed_at < art.wait))
       continue;
     // Two TLS connections run out of internal DMA memory.
-    if (this->album_busy_ && url.rfind("https:", 0) == 0)
+    if (this->album_busy_ && art.url.rfind("https:", 0) == 0)
       continue;
-    return i;
+    if (this->page_now_ == FAVORITES && lv_obj_is_visible(this->fav_tile_art_[t]))
+      return slot;
+    if (next < 0)
+      next = slot;
   }
-  return -1;
+  return next;
 }
 
 void SonosUi::picture_done_(PictureResult result) {
@@ -980,18 +977,33 @@ void SonosUi::photo_done_(PictureResult result) {
 void SonosUi::fav_art_done_(int slot, PictureResult result) {
   if (result == PictureResult::STOPPED)
     return;  // it gets another turn, or the slot has a new address
-  if (result == PictureResult::LOADED) {
-    this->fav_art_ok_[slot] = true;
+  FavArt &art = this->fav_art_[slot];
+  if (result == PictureResult::LOADED && this->keep_fav_art_(art)) {
     // Not a rebuild of the grid: that deletes the tile under a finger.
     this->fav_art_new_ = true;
     return;
   }
-  const bool memory = result == PictureResult::NO_MEMORY;
+  const bool memory = result != PictureResult::FAILED;
   ESP_LOGW(TAG, "Favorite art failed: %s (%s)", memory ? "no memory" : this->loader_.error().c_str(),
-           picture_host(this->fav_art_url_[slot]).c_str());
-  this->fav_art_failed_[slot] = true;
-  this->fav_art_failed_at_[slot] = millis();
-  this->fav_art_wait_[slot] = memory ? MEMORY_RETRY_MS : FAV_ART_RETRY_MS;
+           picture_host(art.url.c_str()).c_str());
+  art.failed = true;
+  art.failed_at = millis();
+  art.wait = memory ? MEMORY_RETRY_MS : FAV_ART_RETRY_MS;
+}
+
+// Takes the picture that just loaded. False when there is no memory for it.
+bool SonosUi::keep_fav_art_(FavArt &art) {
+  const lv_image_dsc_t *from = this->fav_picture_.get_lv_image_dsc();
+  // The largest one, so that the next picture fits here too.
+  if (art.pixels == nullptr)
+    art.pixels = RAMAllocator<uint8_t>().allocate(this->fav_picture_.width * this->fav_picture_.height * 2);
+  if (art.pixels == nullptr)
+    return false;
+  memcpy(art.pixels, from->data, from->data_size);
+  art.image = *from;
+  art.image.data = art.pixels;
+  art.ok = true;
+  return true;
 }
 
 // The photo that loads now or next is not wanted any more, nor the one that shows.
@@ -1611,34 +1623,45 @@ void SonosUi::rebuild_groups_(const State &state) {
 
 // ---------------------------------------------------------------- favorites
 
-// The slot of a picture, or -1. A new address takes a free one, or else one
-// whose address no favorite has any more. Only for rebuild_favorites_(): the
-// old tiles are gone then, so no tile shows the picture of that slot.
-int SonosUi::fav_art_slot_(const State &s, const std::string &url) {
-  if (url.empty())
-    return -1;
-  auto it = this->art_slot_of_.find(url);
-  if (it != this->art_slot_of_.end())
-    return it->second;
-  int slot = this->art_slot_of_.size();
-  if (slot == (int) this->fav_art_.size()) {
-    // Those of other households and the hidden ones count too.
-    std::set<std::string> used;
-    for (const core::Favorite &f : s.favorites)
-      used.insert(f.album_art_uri);
-    auto old = std::find_if(this->art_slot_of_.begin(), this->art_slot_of_.end(),
-                            [&](const auto &entry) { return used.count(entry.first) == 0; });
-    if (old == this->art_slot_of_.end())
-      return -1;
-    slot = old->second;
-    this->art_slot_of_.erase(old);
-    if (this->job_ == PictureJob::FAVORITE && this->job_slot_ == slot)
-      this->loader_.stop();
+int SonosUi::find_fav_art_(const std::string &url) const {
+  for (size_t i = 0; i < this->fav_art_.size(); i++)
+    if (!url.empty() && this->fav_art_[i].url == url.c_str())
+      return i;
+  return -1;
+}
+
+// Gives the places for pictures to the first favorites of the page. Those after
+// them keep the note, or a picture that nobody else needed. Only for
+// rebuild_favorites_(): the old tiles are gone then, so no tile shows a picture
+// that changes here.
+void SonosUi::share_fav_art_(const std::vector<const core::Favorite *> &favorites) {
+  this->fav_builds_++;
+  std::vector<const std::string *> fresh;
+  size_t used = 0;
+  for (const core::Favorite *f : favorites) {
+    const std::string &url = f->album_art_uri;
+    if (used == this->fav_art_.size())
+      break;
+    const int slot = this->find_fav_art_(url);
+    if (url.empty() || (slot >= 0 && this->fav_art_[slot].used == this->fav_builds_) ||
+        std::any_of(fresh.begin(), fresh.end(), [&](const std::string *other) { return *other == url; }))
+      continue;
+    used++;
+    if (slot >= 0)
+      this->fav_art_[slot].used = this->fav_builds_;
+    else
+      fresh.push_back(&url);
   }
-  this->art_slot_of_[url] = slot;
-  this->fav_art_url_[slot] = url;
-  this->fav_art_ok_[slot] = this->fav_art_failed_[slot] = false;
-  return slot;
+  for (const std::string *url : fresh) {
+    // A free one, or else the one that no page had for the longest time.
+    auto art = std::min_element(this->fav_art_.begin(), this->fav_art_.end(),
+                                [](const FavArt &a, const FavArt &b) { return a.used < b.used; });
+    if (this->job_ == PictureJob::FAVORITE && this->job_slot_ == art - this->fav_art_.begin())
+      this->loader_.stop();
+    art->url.assign(url->c_str(), url->size());
+    art->ok = art->failed = false;
+    art->used = this->fav_builds_;
+  }
 }
 
 void SonosUi::rebuild_favorites_(const State &s) {
@@ -1654,13 +1677,17 @@ void SonosUi::rebuild_favorites_(const State &s) {
   set_text(this->favs_title_sub_, sel != nullptr ? "Plays on " + this->group_name_(s, *sel) : "No speakers found");
   if (sel == nullptr)
     return;
-  int n = 0;
-  auto favorites = s.favorites_for(sel->coordinator);
+  std::vector<const core::Favorite *> favorites = s.favorites_for(sel->coordinator);
   if (this->settings_ != nullptr)
     this->settings_->order_favorites(favorites);
+  favorites.erase(std::remove_if(favorites.begin(), favorites.end(),
+                                 [this](const core::Favorite *f) {
+                                   return this->settings_ != nullptr && this->settings_->favorite_hidden(f->uri);
+                                 }),
+                  favorites.end());
+  this->share_fav_art_(favorites);
+  int n = 0;
   for (const core::Favorite *f : favorites) {
-    if (this->settings_ != nullptr && this->settings_->favorite_hidden(f->uri))
-      continue;
     int idx = this->fav_ids_.size();
     this->fav_ids_.push_back(f->id);
     bool playing = sel->playing_favorite == f->id;
@@ -1675,13 +1702,14 @@ void SonosUi::rebuild_favorites_(const State &s) {
     // Art: the image when it loaded, else a gradient square with a note.
     lv_obj_t *art = box(tile, 56, 56, CARD, 14);
     lv_obj_set_style_clip_corner(art, true, 0);
-    int slot = this->fav_art_slot_(s, f->album_art_uri);
+    int slot = this->find_fav_art_(f->album_art_uri);
+    const bool loaded = slot >= 0 && this->fav_art_[slot].ok;
     this->fav_tile_art_.push_back(art);
     this->fav_tile_slot_.push_back(slot);
-    this->fav_tile_img_.push_back(slot >= 0 && this->fav_art_ok_[slot]);
-    if (slot >= 0 && this->fav_art_ok_[slot]) {
+    this->fav_tile_img_.push_back(loaded);
+    if (loaded) {
       lv_obj_t *img = lv_image_create(art);
-      lv_image_set_src(img, this->fav_art_[slot].get_lv_image_dsc());
+      lv_image_set_src(img, &this->fav_art_[slot].image);
       lv_obj_center(img);
     } else {
       uint32_t hue = (idx * 47 + 200) % 360;
@@ -1707,13 +1735,13 @@ void SonosUi::rebuild_favorites_(const State &s) {
 void SonosUi::place_fav_art_() {
   for (size_t t = 0; t < this->fav_tile_art_.size(); t++) {
     int slot = this->fav_tile_slot_[t];
-    if (this->fav_tile_img_[t] || slot < 0 || !this->fav_art_ok_[slot])
+    if (this->fav_tile_img_[t] || slot < 0 || !this->fav_art_[slot].ok)
       continue;
     lv_obj_t *art = this->fav_tile_art_[t];
     lv_obj_clean(art);
     lv_obj_set_style_bg_grad_dir(art, LV_GRAD_DIR_NONE, 0);
     lv_obj_t *img = lv_image_create(art);
-    lv_image_set_src(img, this->fav_art_[slot].get_lv_image_dsc());
+    lv_image_set_src(img, &this->fav_art_[slot].image);
     lv_obj_center(img);
     this->fav_tile_img_[t] = true;
   }

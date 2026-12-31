@@ -334,20 +334,21 @@ UI_TEST(favorites_art_after_bad) {
   CHECK(p.asked() == 4);
 }
 
-// There are 20 images: the favorites after them keep the note.
+// There are 70 images: the favorites after them keep the note.
 UI_TEST(favorites_art_more_than_images) {
   auto &p = pictures();
   std::vector<fake::Favorite> favs;
-  for (int i = 1; i <= 22; i++) {
+  for (int i = 1; i <= 72; i++) {
     p.set("/" + std::to_string(i), "image/png", i % 2 ? RED : BLUE);
     favs.push_back(favorite(i, "Fav " + std::to_string(i), p.url("/" + std::to_string(i))));
   }
   t->net.set_favorites(HOUSE, favs);
   CHECK(home() && tap("Favorites"));
-  CHECK(shows("Fav 1", 0xFF0000) && shows("Fav 2", 0x0000FF) && shows("Fav 19", 0xFF0000) && shows("Fav 20", 0x0000FF));
+  CHECK(shows("Fav 1", 0xFF0000) && shows("Fav 2", 0x0000FF) && shows("Fav 35", 0xFF0000));
+  CHECK(shows("Fav 69", 0xFF0000) && shows("Fav 70", 0x0000FF));
   CHECK(t->until([] { return t->shown(NOTE) == 2; }));
   wait_for_more();
-  CHECK(color("Fav 21") == -1 && color("Fav 22") == -1 && p.asked() == 20);
+  CHECK(color("Fav 71") == -1 && color("Fav 72") == -1 && p.asked() == 70);
 }
 
 // A picture that failed is asked for again after an hour, once somebody opens

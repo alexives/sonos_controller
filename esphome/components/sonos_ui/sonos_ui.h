@@ -71,6 +71,16 @@ class SonosUi : public Component {
     std::string coordinator;
   };
   enum class PictureJob : uint8_t { NONE, HOME_ART, PHOTO, FAVORITE };
+  // The picture of a favorite. No decoder and no second buffer: those are in fav_picture_.
+  struct FavArt {
+    PString url;  // "" for a free one
+    uint8_t *pixels{nullptr};
+    lv_image_dsc_t image{};
+    bool ok{false};
+    bool failed{false};  // tried again after wait
+    uint32_t failed_at{0}, wait{0};  // millis(), ms
+    uint32_t used{0};    // the last build of the page that had this picture
+  };
 
   const lv_font_t *f_(const char *key);
   lv_obj_t *page_(Page p) { return this->pages_[p]->obj; }
@@ -108,7 +118,9 @@ class SonosUi : public Component {
   void photo_done_(PictureResult result);
   void fav_art_done_(int slot, PictureResult result);
   void drop_photo_();
-  int fav_art_slot_(const sonos_core::State &s, const std::string &url);
+  int find_fav_art_(const std::string &url) const;
+  void share_fav_art_(const std::vector<const sonos_core::Favorite *> &favorites);
+  bool keep_fav_art_(FavArt &art);
   // False in a dry run: the command is logged, not sent.
   bool may_send_(const char *what, const std::string &target);
   void note_(const std::string &line);
@@ -128,7 +140,9 @@ class SonosUi : public Component {
   int job_slot_{-1};                  // the same, for a favorite
   uint32_t no_task_at_{0};            // millis() when a picture could not start, 0 = it could
   Picture art_{256, 256};
-  std::deque<Picture> fav_art_;
+  Picture fav_picture_{56, 56};  // each one goes from here to its place in fav_art_
+  std::vector<FavArt, RAMAllocator<FavArt>> fav_art_;
+  uint32_t fav_builds_{0};
   std::map<std::string, font::Font *> fonts_;
   std::vector<lvgl::LvPageType *> pages_;
   std::string version_;
@@ -194,16 +208,10 @@ class SonosUi : public Component {
   // Favorites page.
   lv_obj_t *favs_title_sub_{nullptr}, *favs_grid_{nullptr};
   std::vector<std::string> fav_ids_;       // tile index -> favorite id
-  std::vector<std::string> fav_art_url_;   // pool slot -> URL loaded
-  std::vector<bool> fav_art_ok_;
-  std::vector<bool> fav_art_failed_;     // tried again after fav_art_wait_
-  std::vector<uint32_t> fav_art_failed_at_;  // millis()
-  std::vector<uint32_t> fav_art_wait_;       // ms
-  std::map<std::string, int> art_slot_of_;  // art URL -> pool slot
   uint32_t net_since_{0};  // millis() when WiFi came up, 0 = no WiFi
   bool fav_art_new_{false};                // an image loaded; put it in its tiles
   std::vector<lv_obj_t *> fav_tile_art_;   // tile index -> art box
-  std::vector<int> fav_tile_slot_;         // tile index -> pool slot, or -1
+  std::vector<int> fav_tile_slot_;         // tile index -> place in fav_art_, or -1
   std::vector<bool> fav_tile_img_;         // tile index -> shows the image
   void place_fav_art_();
 
