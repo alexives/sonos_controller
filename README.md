@@ -9,6 +9,8 @@ It runs on two things right now:
 - The Guition JC4880P443C, a 4.3" touchscreen. This one does the whole house: volume, groups, favorites, alarms, and it'll show photos from an iCloud album when nobody's using it.
 - The M5Stack Dial, which is a little round screen with a knob. It just does one room.
 
+Both have a settings page you can open from your phone. That's where you hide the favorites you don't want, or drag them into the order you like. It's just for that one device, so nothing changes in Sonos.
+
 ## Installing it
 
 Plug it into your computer and go to the [install page](https://alexives.github.io/sonos_controller/). It's the same page for both, and it figures out which one you plugged in. You'll need Chrome, Edge or a recent Firefox, since Safari can't talk to USB.
@@ -33,7 +35,7 @@ Those two are the dev builds. They're handy, but anyone on your network can cont
 make -C tests check
 ```
 
-This runs against fake speakers, so it won't start blasting music in your kitchen.
+This runs against fake speakers, so it won't start blasting music in your kitchen. You'll need [Node.js](https://nodejs.org) for the settings page's script.
 
 If you're fixing a bug, write the test that fails first. `make -C tests coverage-all` (needs Docker) shows the coverage of everything, screens too. The Panel's main screens and the Dial's home screen have tests too (`make -C tests ui`, needs Docker), and a new one is just a file in `tests/ui/panel` or `tests/ui/dial`.
 

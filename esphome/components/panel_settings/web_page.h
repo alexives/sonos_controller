@@ -34,6 +34,10 @@ section{background:#1B2350;border-radius:24px;padding:16px;display:flex;flex-dir
 .row .n{font-size:17px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row .s{font-size:13px;color:#AEB6D9}
 .art{width:36px;height:36px;border-radius:10px;flex:none;object-fit:cover;background:#26306A}
+.row label{flex:1;min-width:0;display:flex;align-items:center;gap:12px;min-height:50px}
+.h{width:44px;margin:0 -8px 0 -12px;background:none;display:grid;place-items:center;flex:none;touch-action:none;cursor:grab;-webkit-user-select:none;user-select:none}
+.h::before{content:"";width:18px;height:12px;border:solid #AEB6D9;border-width:2px 0;background:linear-gradient(#AEB6D9,#AEB6D9) center/100% 2px no-repeat}
+.drag{position:relative;z-index:1;background:#26306A;border-radius:12px;box-shadow:0 6px 20px #0008}
 input[type=checkbox]{width:24px;height:24px;flex:none;accent-color:#6FE3B5}
 label.f{display:flex;flex-direction:column;gap:6px;font-size:15px;font-weight:500;color:#AEB6D9}
 label.c{display:flex;align-items:center;justify-content:space-between;min-height:44px;font-size:17px;font-weight:600}
@@ -60,14 +64,24 @@ static const char LOGIN_BODY[] = R"HTML(</style></head><body><main>
 static constexpr char PAGE_HEAD[] = R"HTML(<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Sonos panel settings</title><style>)HTML";
 
+// The script, for the order of the favorites (tests/test_page.js):
+// - place() is where a row goes that moved by dy pixels: past each row whose
+//   middle its edge passed. `at` has the top and the height of each row.
+// - While a row moves, or its order is not saved yet (held()), no new data
+//   comes on the page. `turn` counts the changes: a load that began before one
+//   has old data.
+// - A drag saves when it ends, the keys when they rest. Two saves never run at
+//   the same time, or the older one could arrive last.
+// - The device keeps 256 places (FavoriteOrder::MAX).
 static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <div><h1>Sonos panel</h1><div class="sub" id="info"></div></div>
 <section class="list" id="speakers"><h2>Speakers</h2>
 <span class="note">A hidden room does not show on the panel. New rooms show by default.</span>
 <div id="rooms"></div></section>
 <section class="list"><h2>Favorites</h2>
-<span class="note">A hidden favorite does not show on this device. Sonos artists and folders cannot play from it, so this list leaves them out.</span>
-<div id="favs"></div></section>
+<span class="note">A hidden favorite does not show on this device. Sonos artists and folders cannot play from it, so this list leaves them out. Drag the lines on the left to change the order. It changes nothing in Sonos.</span>
+<div id="favs"></div>
+<button type="button" id="fav_sonos" style="display:none;margin-top:12px">Use the order from Sonos</button></section>
 <section><h2 id="panel_h">Panel</h2>
 <label class="f"><span id="room_t">Default room</span><select id="default_room"></select></label>
 <label class="f" id="max_l" style="display:none">Maximum volume from the ring<select id="max_volume"></select></label>
@@ -114,16 +128,43 @@ static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <button type="button" id="fw_btn">Upload and restart</button>
 </section>
 <section><h2>Logs</h2><pre id="log"></pre></section>
-</main><div id="toast"></div>
+</main><div id="toast" role="status"></div>
 <script>
 const $=id=>document.getElementById(id);
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 let toastT;function toast(t){const e=$('toast');e.textContent=t;e.style.display='block';clearTimeout(toastT);toastT=setTimeout(()=>e.style.display='none',2500)}
-async function post(url,data){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(data)});
+async function post(url,data){const text=typeof data=='string';
+ const r=await fetch(url,{method:'POST',headers:{'Content-Type':text?'text/plain':'application/x-www-form-urlencoded'},body:text?data:new URLSearchParams(data)});
  if(r.status==401){location.reload();throw new Error('signed out')}return r}
 async function set(k,v){try{const r=await post('/api/set',{k,v});toast(r.ok?'Saved':'Not saved')}catch(e){toast('Not saved')}}
 function hue(i){const h=(i*47+200)%360;return 'linear-gradient(135deg,hsl('+h+' 70% 62%),hsl('+((h+50)%360)+' 65% 38%))'}
-let busy=false;
+let busy=false,shown=null;
+let drag=null,order='',sending=false,turn=0,keyT,far=false;
+const held=()=>busy||drag||order||sending,favRows=()=>[...$('favs').children];
+function place(at,from,dy){const [t,h]=at[from];return at.reduce((n,[a,b],i)=>n+(i!=from&&a+b/2<t+dy+(i>from?h:0)),0)}
+function names(){const rows=favRows();rows.forEach((r,i)=>r.querySelector('.h').setAttribute('aria-label','Move '+r.querySelector('.n').textContent+', '+(i+1)+' of '+rows.length+'. Up and down keys move it.'))}
+function put(row,to){$('favs').insertBefore(row,favRows().filter(r=>r!=row)[to]||null);names();
+ order=favRows().slice(0,256).map(r=>r.dataset.k).join('');far=to>255;turn++}
+async function save(){clearTimeout(keyT);if(sending)return;sending=true;let ok=true;
+ while(ok&&order){const o=order;order='';try{ok=(await post('/api/fav_order',o)).ok}catch(e){ok=false}}
+ order='';sending=false;turn++;last='';if(!ok&&!drag&&shown)render(shown);
+ toast(!ok?'Not saved':far?'Only the first 256 keep their place':'Saved');load()}
+function follow(){const d=drag,[t,h]=d.at[d.from],[e,g]=d.at[d.at.length-1],dy=Math.max(d.at[0][0]-t,Math.min(e+g-t-h,d.y+scrollY-d.y0));
+ d.to=place(d.at,d.from,dy);
+ d.rows.forEach((r,i)=>r.style.transform='translateY('+(i==d.from?dy:i>d.from&&i<=d.to?-h:i<d.from&&i>=d.to?h:0)+'px)')}
+function step(now){if(!drag)return;const y=drag.y,end=innerHeight-70,k=Math.min(now-(drag.t||now),50)/80;drag.t=now;
+ if(y<70&&drag.to>0)scrollBy(0,(y-70)*k);if(y>end&&drag.to<drag.rows.length-1)scrollBy(0,(y-end)*k);
+ follow();requestAnimationFrame(step)}
+function drop(keep){const d=drag;if(!d)return;if(keep)follow();drag=null;d.row.classList.remove('drag');d.rows.forEach(r=>r.style.transform='');
+ if(keep&&d.to!=d.from){put(d.row,d.to);save()}else if(order)save();else load()}
+function handle(h){const row=h.parentNode;
+ h.onpointerdown=e=>{if(drag||e.button||!e.isPrimary)return;const rows=favRows(),from=rows.indexOf(row);h.setPointerCapture(e.pointerId);clearTimeout(keyT);
+  drag={id:e.pointerId,row,rows,from,to:from,at:rows.map(r=>[r.offsetTop,r.offsetHeight]),y:e.clientY,y0:e.clientY+scrollY};row.classList.add('drag');requestAnimationFrame(step)};
+ h.onpointermove=e=>{if(drag&&e.pointerId==drag.id)drag.y=e.clientY};
+ h.onpointerup=e=>{if(drag&&e.pointerId==drag.id){drag.y=e.clientY;drop(true)}};
+ h.onpointercancel=h.onlostpointercapture=e=>{if(drag&&e.pointerId==drag.id)drop(false)};
+ h.onkeydown=e=>{if(e.key=='Escape')drop(false);const d={ArrowUp:-1,ArrowDown:1}[e.key];if(!d||drag)return;e.preventDefault();
+  const rows=favRows(),to=rows.indexOf(row)+d;if(to<0||to>=rows.length)return;put(row,to);h.focus();clearTimeout(keyT);keyT=setTimeout(save,700)}}
 function dial(s){
  document.title='Sonos Dial settings';document.querySelector('h1').textContent='Sonos Dial';$('panel_h').textContent='Dial';
  for(const k of ['speakers','return_l','turn_l','photos'])$(k).style.display='none';
@@ -133,10 +174,12 @@ function dial(s){
  $('max_volume').value=String(s.max_volume);
  $('default_room').options[0].textContent='Choose a room';
 }
-function render(s){
+function render(s){shown=s;const on=document.activeElement,k=on&&on.className=='h'&&on.parentNode.dataset.k;
  $('info').textContent='Sonos '+(s.dial?'Dial':'panel')+' \u00b7 '+s.ip+' \u00b7 version '+s.version;
  $('rooms').innerHTML=s.rooms.map(r=>'<label class="row"><span class="t"><span class="n">'+esc(r.name)+'</span><span class="s">'+esc(r.note)+'</span></span><input type="checkbox" data-room="'+esc(r.uuid)+'"'+(r.shown?' checked':'')+'></label>').join('')||'<div class="note">Looking for speakers\u2026</div>';
- $('favs').innerHTML=s.favs.map((f,i)=>'<label class="row">'+(f.art?'<img class="art" loading="lazy" src="'+esc(f.art)+'" alt="">':'<span class="art" style="background:'+hue(i)+'"></span>')+'<span class="t"><span class="n">'+esc(f.t)+'</span><span class="s">'+esc(f.svc)+'</span></span><input type="checkbox" data-fav="'+f.key+'"'+(f.shown?' checked':'')+'></label>').join('');
+ $('favs').innerHTML=s.favs.map((f,i)=>'<div class="row" data-k="'+f.key+'"><button type="button" class="h"></button><label>'+(f.art?'<img class="art" loading="lazy" src="'+esc(f.art)+'" alt="">':'<span class="art" style="background:'+hue(i)+'"></span>')+'<span class="t"><span class="n">'+esc(f.t)+'</span><span class="s">'+esc(f.svc)+'</span></span><input type="checkbox" data-fav="'+f.key+'"'+(f.shown?' checked':'')+'></label></div>').join('');
+ names();favRows().forEach(r=>{const h=r.querySelector('.h');handle(h);if(r.dataset.k==k)h.focus({preventScroll:true})});
+ $('fav_sonos').style.display=s.fav_order?'':'none';
  document.querySelectorAll('[data-room]').forEach(e=>e.onchange=()=>set('room:'+e.dataset.room,e.checked?'0':'1'));
  document.querySelectorAll('[data-fav]').forEach(e=>e.onchange=()=>set('fav:'+e.dataset.fav,e.checked?'0':'1'));
  $('default_room').innerHTML='<option value="">Last selected room</option>'+s.rooms.filter(r=>r.shown).map(r=>'<option value="'+esc(r.uuid)+'">'+esc(r.name)+'</option>').join('');
@@ -157,11 +200,12 @@ function render(s){
  $('upd_none').textContent=u.state=='none'?'This panel has the newest version.':'';
 }
 let last='';
-async function load(){if(busy)return;try{const r=await fetch('/api/state');if(r.status==401){location.reload();return}
- const t=await r.text();if(t==last||(document.activeElement&&document.activeElement.tagName=='SELECT'))return;last=t;render(JSON.parse(t))}catch(e){}}
+async function load(){if(held())return;const from=turn;try{const r=await fetch('/api/state');if(r.status==401){location.reload();return}
+ const t=await r.text();if(from!=turn||held()||t==last||(document.activeElement&&document.activeElement.tagName=='SELECT'))return;last=t;render(JSON.parse(t))}catch(e){}}
 async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
 $('album_btn').onclick=()=>{const v=$('album').value.trim();if(v){set('album',v);$('album').value='';setTimeout(load,800)}};
 $('album_rm').onclick=()=>{set('album','');setTimeout(load,800)};
+$('fav_sonos').onclick=()=>{order='sonos';far=false;turn++;save()};
 for(const k of ['default_room','return_timeout','dim_after','photos_after','tz','upside_down','ring_group','max_volume'])$(k).onchange=e=>set(k,e.target.value);
 $('upd_btn').onclick=()=>{set('install','1');toast('Installing. The panel restarts when it is done.')};
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
