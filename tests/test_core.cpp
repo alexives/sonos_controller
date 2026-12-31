@@ -18,6 +18,7 @@
 #include "didl.h"
 #include "discovery.h"
 #include "fake_sonos.h"
+#include "favorite_order.h"
 #include "gena.h"
 #include "http.h"
 #include "model.h"
@@ -1194,6 +1195,111 @@ static void test_recorded(const std::string &dir) {
   printf("recorded replies: %d files\n", files);
 }
 
+static std::vector<uint32_t> keys_of(const FavoriteOrder &order) {
+  std::vector<uint32_t> out;
+  for (const auto &p : order.places())
+    out.push_back(p.key);
+  return out;
+}
+
+static std::vector<uint32_t> numbers(uint32_t from, uint32_t to) {
+  std::vector<uint32_t> out;
+  for (uint32_t i = from; i < to; i++)
+    out.push_back(i);
+  return out;
+}
+
+static void test_favorite_order() {
+  using Keys = std::vector<uint32_t>;
+  FavoriteOrder order;
+  auto sorted = [&order](Keys list) {
+    order.sort(list, [](uint32_t k) { return k; });
+    return list;
+  };
+  // None of its own: as in Sonos.
+  CHECK(order.empty() && sorted({3, 1, 2}) == Keys({3, 1, 2}));
+
+  CHECK(order.set({3, 1, 2}, {1, 2, 3}));
+  CHECK(!order.empty() && sorted({1, 2, 3}) == Keys({3, 1, 2}));
+  CHECK(!order.set({3, 1, 2}, {1, 2, 3}));
+  // New ones go to the end, as they come. Two with one key stay together.
+  CHECK(sorted({9, 1, 8, 2, 3, 7}) == Keys({3, 1, 2, 9, 8, 7}));
+  CHECK(sorted({1, 3, 1}) == Keys({3, 1, 1}) && sorted({}).empty() && sorted({2}) == Keys({2}));
+  {
+    std::vector<std::pair<uint32_t, char>> same = {{9, 'a'}, {1, 'b'}, {9, 'c'}, {1, 'd'}, {3, 'e'}};
+    order.sort(same, [](const auto &p) { return p.first; });
+    std::string text;
+    for (const auto &p : same)
+      text += p.second;
+    CHECK(text == "ebdac");
+  }
+
+  // Those that the request does not name stay behind the one before them.
+  CHECK(order.set({1, 2, 3, 4, 5}, {1, 2, 3, 4, 5}));
+  CHECK(order.set({5, 1, 4}, {1, 4, 5}));  // 2 and 3 are away
+  CHECK(keys_of(order) == Keys({5, 1, 2, 3, 4}));
+  CHECK(order.set({4, 5}, {4, 5}));
+  CHECK(keys_of(order) == Keys({4, 5, 1, 2, 3}));
+  // The first one has none before it.
+  CHECK(order.set({3, 5, 2}, {2, 3, 5}) && keys_of(order) == Keys({4, 3, 5, 1, 2}));
+  order.clear();
+  CHECK(order.empty() && order.set({1}, {}));
+
+  // With no room: first the ones that were away longest.
+  order.clear();
+  const size_t max = FavoriteOrder::MAX;
+  CHECK(order.set(numbers(0, max), numbers(0, max)));
+  CHECK(order.places().size() == max);
+  Keys known = numbers(0, max);
+  known.erase(known.begin() + 100);  // 100 goes away first
+  Keys wanted = known;
+  std::swap(wanted[0], wanted[1]);
+  CHECK(order.set(wanted, known));
+  known.erase(known.begin() + 10);  // then 10
+  wanted = known;
+  CHECK(order.set(wanted, known));
+  CHECK(order.places().size() == max && keys_of(order)[100] == 100 && keys_of(order)[10] == 10);
+  known.push_back(1000);
+  wanted = known;
+  CHECK(order.set(wanted, known));
+  Keys now = keys_of(order);
+  auto has = [&now](uint32_t k) { return std::count(now.begin(), now.end(), k) == 1; };
+  CHECK(now.size() == max && !has(100) && has(10) && now[10] == 10 && has(1000));
+  known.push_back(1001);
+  CHECK(order.set(known, known));
+  now = keys_of(order);
+  CHECK(now.size() == max && !has(10) && has(1000) && has(1001));
+  // All of them are there: the last ones get no place.
+  known.insert(known.begin(), 2000);
+  wanted = known;
+  wanted.pop_back();
+  CHECK(wanted.size() == max && order.set(wanted, known));
+  now = keys_of(order);
+  CHECK(now.size() == max && now[0] == 2000 && has(1000) && !has(1001));
+  // One that came back is as new as the others.
+  order.clear();
+  CHECK(order.set({1, 2, 3}, {2, 3}) && order.set({1, 3, 2}, {3}));
+  CHECK(order.places()[0].missed == 2 && order.places()[1].missed == 0 && order.places()[2].missed == 1);
+  CHECK(order.set({2, 1, 3}, {1, 2, 3}));
+  for (const auto &p : order.places())
+    CHECK(p.missed == 0);
+  for (int i = 0; i < 300; i++)
+    order.set(i % 2 ? Keys{1, 2} : Keys{2, 1}, {});
+  CHECK(order.places()[0].missed == 255);  // the count does not start over
+
+  // What was saved.
+  FavoriteOrder saved;
+  saved.load({{5, 0}, {4, 9}, {5, 3}, {6, 0}});
+  CHECK(keys_of(saved) == Keys({5, 4, 6}) && saved.places()[1].missed == 9);
+  std::vector<FavoriteOrder::Place> many;
+  for (uint32_t k : numbers(0, max + 5))
+    many.push_back({k, 0});
+  saved.load(many);
+  CHECK(saved.places().size() == max && keys_of(saved).back() == max - 1);
+  saved.load({});
+  CHECK(saved.empty());
+}
+
 int main(int argc, char **argv) {
   test_xml();
   test_xml_entities();
@@ -1209,6 +1315,7 @@ int main(int argc, char **argv) {
   test_favorites_inline();
   test_model();
   test_state_rules();
+  test_favorite_order();
   test_model_edges();
   test_commands();
   test_reads();
