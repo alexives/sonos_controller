@@ -105,6 +105,7 @@ class SonosDialUi : public Component {
   void snooze_();
   void stop_alarm_();
   void note_(const std::string &text);
+  void check_memory_();
   void set_dim_(bool dim);
   bool group_target_() const;
   int volume_() const;
@@ -139,6 +140,8 @@ class SonosDialUi : public Component {
   uint32_t last_tick_{0};
   uint32_t offline_since_{0};  // no WiFi since, 0 = WiFi
   bool was_online_{false};     // since the boot
+  int64_t short_since_{0};     // too little RAM for the room list since (core clock), 0 = enough
+  bool low_memory_{false};     // and for so long that the screen says it
   bool in_use_{false};
   bool dimmed_{false};
   int ring_at_{0};

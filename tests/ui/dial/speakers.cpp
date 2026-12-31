@@ -1,5 +1,10 @@
 #include "speakers.h"
 
+#include <cstdlib>
+#include <string>
+
+#include "esphome/components/sonos/memory.h"
+
 using namespace dial;
 
 void esphome::ui_test::add_speakers(fake::Network &net) {
@@ -12,4 +17,16 @@ void esphome::ui_test::add_speakers(fake::Network &net) {
     s.queue = {{"First", "Ann", "LP", "x-sonos-http:1"}};
     s.state = "PLAYING";
   });
+  // Each test runs in its own process. These two need something else from the
+  // start, before the controller reads the speakers.
+  const char *env = getenv("UI_TEST");  // "src/dial/memory.cpp:large_home", or only the name
+  std::string test = env != nullptr ? env : "";
+  test.erase(0, test.rfind(':') + 1);
+  if (test == "large_home") {
+    net.with(K, [](fake::Speaker &s) { s.queue.push_back({"Second", "Bob", "LP", "x-sonos-http:2"}); });
+    for (int i = 0; i < 32; i++)
+      net.add("RINCON_X" + std::to_string(i), "10.0.1." + std::to_string(i + 1), "Room " + std::to_string(i), house);
+  }
+  if (test == "low_memory_at_start")
+    sonos_core::memory_for_test = [](size_t, size_t) { return false; };
 }

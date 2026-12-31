@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "esphome/components/network/util.h"
+#include "esphome/components/sonos/clock.h"
 #include "esphome/components/wifi/wifi_component.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
@@ -24,6 +25,10 @@ static const uint32_t RETURN_MS = 8000, QR_MS = 60000, NUMBER_MS = 1500, NOTE_MS
 // How long the volume that the ring asked for shows in place of the one that
 // the speaker reports: its events come up to a second late.
 static const uint32_t ASKED_MS = 2500;
+// The controller tries again by itself after 5, 15 and 35 s, and most often that
+// is enough. So this is for a home that does not fit.
+static const int64_t LOW_MEMORY_MS = 30000;
+static const char *const LOW_MEMORY = "Low on memory";
 // Favorites art loads only this long after the last input.
 static const uint32_t IN_USE_MS = 30000;
 static const int VOLUME_STEP = 2, SWIPE_PX = 20, SNOOZE_MINUTES = 9;
@@ -477,6 +482,25 @@ int SonosDialUi::volume_() const {
   return this->group_target_() ? this->view_.group_volume : this->view_.room_volume;
 }
 
+// The room list did not fit in the RAM: the screen shows the old state. Home
+// says so once, because the room on it still works.
+void SonosDialUi::check_memory_() {
+  const int64_t now = core::now_ms();
+  if (!this->sonos_->controller().short_of_memory())
+    this->short_since_ = 0;
+  else if (this->short_since_ == 0)
+    this->short_since_ = now;
+  const bool low = this->short_since_ != 0 && now - this->short_since_ >= LOW_MEMORY_MS;
+  if (low == this->low_memory_)
+    return;
+  this->low_memory_ = low;
+  this->redraw_ = true;
+  if (low)
+    this->note_(LOW_MEMORY);
+  else if (this->note_text_ == LOW_MEMORY)
+    this->note_until_ = 0;
+}
+
 void SonosDialUi::loop() {
 #ifdef USE_SONOS_DIAL_UI_DEBUG
   this->run_debug_();
@@ -506,6 +530,7 @@ void SonosDialUi::loop() {
     this->asked_volume_ = -1;
     this->redraw_ = true;
   }
+  this->check_memory_();
   if (this->note_until_ != 0 && (int32_t) (now - this->note_until_) >= 0) {
     this->note_until_ = 0;
     this->redraw_ = true;
@@ -721,6 +746,8 @@ void SonosDialUi::render_message_() {
   } else if (this->offline_since_ != 0) {
     icon = ICON_WIFI_OFF;
     title = "No WiFi";
+  } else if (this->view_.kind == View::NO_ROOM && this->low_memory_) {
+    title = LOW_MEMORY;
   } else if (this->view_.kind == View::NO_ROOM) {
     icon = ICON_SPEAKER;
     color = YELLOW;

@@ -1,11 +1,5 @@
 [
   {
-    "file": "sonos/http.cpp",
-    "from": "if (size < 4096)",
-    "to": "usleep(50000);",
-    "why": "Reads the free heap of the chip, to wait until a body fits in RAM. A computer has no such limit."
-  },
-  {
     "file": "sonos/sonos_component.cpp",
     "from": "if (xTaskCreate(&SonosComponent::task_trampoline, \"sonos\", this->task_stack_size_, this, 3, &this->task_) != pdPASS) {",
     "to": "this->mark_failed();",

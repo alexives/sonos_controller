@@ -26,6 +26,9 @@ constexpr size_t HTTP_MAX_BODY = 256 * 1024;
 // An event with a filter has HTTP_MAX_BODY: only what is kept takes memory.
 constexpr size_t HTTP_MAX_EVENT = 64 * 1024;
 
+// The start of the error when a body does not fit in the RAM.
+constexpr const char *HTTP_NO_MEMORY = "no memory for a body of ";
+
 // Changes each piece of a body as it arrives, so that only what is needed
 // takes memory. Keeps its own state between the pieces of one body.
 using BodyFilter = std::function<void(std::string &piece)>;

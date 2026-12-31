@@ -13,6 +13,7 @@
 #include "check.h"
 #include "fake_sonos.h"
 #include "http.h"
+#include "memory.h"
 #include "topology.h"
 #include "xml.h"
 
@@ -530,7 +531,39 @@ void test_filter() {
   CHECK(!get({"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\ncut"}, false, "", 250, zone_group_filter()).ok);
 }
 
+// A body that does not fit in the RAM is an error, and one that fits after a
+// short wait is not. Small ones do not ask.
+std::atomic<int> g_no_memory{0};  // how many times the answer is no
+std::atomic<size_t> g_block{0}, g_total{0};
+bool some_memory(size_t block, size_t total) {
+  g_block = block;
+  g_total = total;
+  return g_no_memory == 0 || g_no_memory-- == 0;
+}
+
+void test_no_memory() {
+  HttpServer server;
+  CHECK(server.start(0));
+  auto message = [](size_t size) {
+    return "NOTIFY / HTTP/1.1\r\nContent-Length: " + std::to_string(size) + "\r\n\r\n" + std::string(size, 'x');
+  };
+  memory_for_test = some_memory;
+  g_no_memory = 1000;
+  Sent s = send_to(server, message(4000));
+  CHECK(s.handled == 1 && s.request.body.size() == 4000 && g_no_memory == 1000);
+  s = send_to(server, message(6000));
+  CHECK(s.handled == 0 && server.failed() == 1);
+  // Three times the size in all, for the parser.
+  CHECK(g_block == 6000 && g_total == 18000);
+  CHECK(1000 - g_no_memory == 61);  // 3 s, then no more
+  g_no_memory = 3;
+  s = send_to(server, message(6000));
+  CHECK(s.handled == 1 && s.request.body.size() == 6000 && g_no_memory == 0 && server.failed() == 1);
+  memory_for_test = nullptr;
+}
+
 const Test TESTS[] = {
+    {"no_memory", test_no_memory},
     {"replies", test_replies},
     {"broken_replies", test_broken_replies},
     {"no_connection", test_no_connection},

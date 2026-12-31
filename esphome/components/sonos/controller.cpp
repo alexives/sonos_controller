@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "clock.h"
+#include "memory.h"
 
 namespace sonos_core {
 
@@ -408,8 +409,8 @@ void Controller::step() {
           this->last_resubscribe_ = now_ms() - 60000 + 5000;
       });
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
-  // Not both: each can wait for a speaker, and commands run in between.
-  if (!this->run_recovery_())
+  // One of them: each can wait for a speaker, and commands run in between.
+  if (!this->retry_layout_() && !this->run_recovery_())
     this->probe_();
 
   now = now_ms();
@@ -561,10 +562,21 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
     std::string err;
     if (!get_zone_group_state(ip, list, &err)) {
       this->log_(LogLevel::WARN, "Topology from %s: %s", ip.c_str(), err.c_str());
+      if (err.find(HTTP_NO_MEMORY) != std::string::npos)
+        this->wait_for_layout_(household, "the message");
       return false;
     }
   }
   const bool same = this->topology_.count(household) != 0 && same_layout(this->topology_[household], list);
+  // All or nothing: the old list stays with the old state.
+  if (!same && !this->layout_fits_(household, list)) {
+    this->wait_for_layout_(household, "the rooms and groups");
+    return false;
+  }
+  if (this->layout_retry_.erase(household) != 0) {
+    this->log_(LogLevel::INFO, "Enough RAM for the room list again");
+    this->short_of_memory_ = !this->layout_retry_.empty();
+  }
   // No copies: with 32 rooms each one takes 10 KB.
   Topology &topo = this->topology_[household];
   const Topology old = std::move(topo);
@@ -601,6 +613,80 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
     }
   }
   return !same;
+}
+
+bool Controller::layout_fits_(const std::string &household, const Topology &list) const {
+  static const size_t TEXTS = 256;  // names and ids of one room or group
+  size_t rooms = list.rooms.size(), groups = list.groups.size();
+  for (const auto &hk : this->topology_) {
+    if (hk.first == household)
+      continue;
+    rooms += hk.second.rooms.size();
+    groups += hk.second.groups.size();
+  }
+  // As rebuild_layout_() does it: a list that grows moves to a new block. No
+  // lock, because only this thread changes the size of the two.
+  size_t block = 0, total = 0;
+  auto add = [&](const auto &have, size_t count) {
+    const size_t size = count * sizeof(have[0]);
+    if (count > have.capacity()) {
+      block = std::max(block, size);
+      total += size;
+    }
+    if (count > have.size())
+      total += (count - have.size()) * TEXTS;
+  };
+  add(this->state_.rooms, rooms);
+  add(this->state_.groups, groups);
+  return memory_free(block, total);
+}
+
+void Controller::wait_for_layout_(const std::string &household, const char *why) {
+  LayoutRetry &r = this->layout_retry_[household];
+  // Each try reads the list again, so fewer of them in a home that never fits.
+  r.wait_ms = r.wait_ms == 0 ? 5000 : std::min<int64_t>(2 * r.wait_ms, 60000);
+  r.due = now_ms() + r.wait_ms;
+  this->short_of_memory_ = true;
+  this->log_(LogLevel::WARN, "Not enough RAM for %s of a new room list; the old one stays, next try in %d s", why,
+             (int) (r.wait_ms / 1000));
+}
+
+bool Controller::retry_layout_() {
+  for (auto it = this->layout_retry_.begin(); it != this->layout_retry_.end(); ++it) {
+    if (now_ms() < it->second.due)
+      continue;
+    const std::string household = it->first;
+    auto ip = this->household_ip_.find(household);
+    if (ip == this->household_ip_.end()) {  // it is gone
+      this->layout_retry_.erase(it);
+      this->short_of_memory_ = !this->layout_retry_.empty();
+      return false;
+    }
+    it->second.due = now_ms() + 60000;  // for a speaker that does not answer
+    if (this->refresh_topology_(household, ip->second))
+      this->read_new_groups_(household);
+    return true;
+  }
+  return false;
+}
+
+void Controller::read_new_groups_(const std::string &household) {
+  const Topology &topo = this->topology_[household];
+  this->log_(LogLevel::INFO, "Group layout changed: %u groups", (unsigned) topo.groups.size());
+  this->sync_subscriptions_();
+  for (const auto &g : topo.groups) {
+    const Room *c = topo.room(g.coordinator);
+    if (c == nullptr)
+      continue;
+    bool known;
+    {
+      std::lock_guard<std::mutex> l(this->lock_);
+      const GroupState *gs = this->state_.group(c->uuid);
+      known = gs != nullptr && !gs->transport_state.empty();
+    }
+    if (!known)
+      this->read_group_(c->uuid, c->ip);
+  }
 }
 
 void Controller::rebuild_layout_() {
@@ -812,22 +898,42 @@ void Controller::derive_group_(GroupState &g, const GroupRaw &raw) {
 void Controller::read_favorites_(const std::string &household, const std::string &ip) {
   // Only what can play is kept, as it arrives.
   std::vector<Favorite> found;
+  bool fits = true;
   std::string err;
   bool ok = browse_favorites(
       ip,
       [&](int index, DidlItem &&item) {
         if (index == 0)
           found.clear();
-        if (favorite_is_playable(item))
-          found.push_back(make_favorite(std::move(item), household));
+        if (!fits || !favorite_is_playable(item))
+          return;
+        if (found.size() == found.capacity()) {
+          const size_t more = std::max<size_t>(8, 2 * found.size());
+          fits = memory_free(more * sizeof(Favorite), more * sizeof(Favorite));
+          if (!fits)
+            return;
+          found.reserve(more);
+        }
+        found.push_back(make_favorite(std::move(item), household));
       },
       &err);
+  // The new list, with a copy of what the other households have. No lock:
+  // only this thread changes it.
+  size_t others = 0;
+  for (const auto &f : this->state_.favorites)
+    others += f.household_id != household;
+  const size_t size = (found.size() + others) * sizeof(Favorite);
+  if (ok && !(fits && memory_free(size, size + others * 512))) {
+    ok = false;
+    err = "not enough RAM; the old ones stay until the next full read";
+  }
   if (!ok) {
     this->log_(LogLevel::WARN, "Favorites from %s: %s", ip.c_str(), err.c_str());
     return;
   }
   std::lock_guard<std::mutex> g(this->lock_);
   std::vector<Favorite> all;
+  all.reserve(found.size() + others);
   for (const auto &f : this->state_.favorites)
     if (f.household_id != household)
       all.push_back(f);
@@ -1173,24 +1279,8 @@ void Controller::handle_event_(GenaEvent &ev) {
         if (zgs.empty() || hh.empty() || !parse_zone_group_state(zgs, list))
           return;
       }
-      if (!this->refresh_topology_(hh, ev.ip, &list))
-        return;
-      const Topology &topo = this->topology_[hh];
-      this->log_(LogLevel::INFO, "Group layout changed: %u groups", (unsigned) topo.groups.size());
-      this->sync_subscriptions_();
-      for (const auto &g : topo.groups) {
-        const Room *c = topo.room(g.coordinator);
-        if (c == nullptr)
-          continue;
-        bool known;
-        {
-          std::lock_guard<std::mutex> l(this->lock_);
-          const GroupState *gs = this->state_.group(c->uuid);
-          known = gs != nullptr && !gs->transport_state.empty();
-        }
-        if (!known)
-          this->read_group_(c->uuid, c->ip);
-      }
+      if (this->refresh_topology_(hh, ev.ip, &list))
+        this->read_new_groups_(hh);
       break;
     }
     case Service::ALARM_CLOCK: {

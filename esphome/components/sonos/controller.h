@@ -98,6 +98,9 @@ class Controller : private HttpObserver {
   void log_state();
 
   // ---- Any thread ----
+  // True from a room list that does not fit in the RAM until one does. The
+  // state is the last one that did; the worker tries again by itself.
+  bool short_of_memory() const { return this->short_of_memory_; }
   State snapshot();  // copies every room and group: too much for a chip with no PSRAM
   RoomView view(const std::string &room_uuid);
   // Runs `use` on the state itself, with no copy. The worker waits for it, so
@@ -163,6 +166,12 @@ class Controller : private HttpObserver {
   void discover_();
   void read_household_(const std::string &household, const std::string &ip);
   bool refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed = nullptr);  // takes `parsed`
+  // Whether the RAM has room for the rooms and groups of this list.
+  bool layout_fits_(const std::string &household, const Topology &list) const;
+  void wait_for_layout_(const std::string &household, const char *why);
+  bool retry_layout_();  // false when none was due
+  // After a new list: subscribes, and reads the groups that are new.
+  void read_new_groups_(const std::string &household);
   void rebuild_layout_();  // worker only, lock held
   void apply_hidden_();    // hidden_ to the rooms and groups of state_; lock held
   bool read_room_(const std::string &uuid, const std::string &ip, bool first);  // false: no volume
@@ -212,6 +221,7 @@ class Controller : private HttpObserver {
   std::map<std::string, Alarms> alarms_;                        // by household
 
   std::atomic<bool> hold_{false}, held_{false};
+  std::atomic<bool> short_of_memory_{false};
 
   // Worker only.
   uint32_t failed_events_ = 0;
@@ -221,6 +231,11 @@ class Controller : private HttpObserver {
   std::map<std::string, std::string> household_ip_;  // household -> a speaker IP in it
   std::map<std::string, std::string> household_of_uuid_;
   std::map<std::string, Topology> topology_;            // by household
+  struct LayoutRetry {
+    int64_t due = 0;
+    int64_t wait_ms = 0;
+  };
+  std::map<std::string, LayoutRetry> layout_retry_;  // household whose room list did not fit in the RAM
   std::map<std::string, int64_t> last_seen_;            // room uuid -> ms
   std::map<std::string, int64_t> last_probe_;           // room uuid -> ms of its last volume read, or when it went offline
   std::map<std::string, int64_t> confirm_at_;           // room uuid that did not answer -> ms; an answer takes it away

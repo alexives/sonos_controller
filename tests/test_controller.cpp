@@ -18,6 +18,7 @@
 #include "controller.h"
 #include "fake_sonos.h"
 #include "http.h"
+#include "memory.h"
 
 namespace {
 
@@ -94,6 +95,7 @@ struct ControllerTest {
     std::lock_guard<std::mutex> g(c.lock_);
     return measure([&] { c.rebuild_layout_(); });
   }
+  static bool fits(Controller &c, const std::string &household, const Topology &t) { return c.layout_fits_(household, t); }
   static size_t known_players(Controller &c) { return c.household_of_uuid_.size(); }
 };
 }  // namespace sonos_core
@@ -457,6 +459,17 @@ void test_rename() {
   r.net.rename(D, "Study");
   CHECK(r.until([](const State &s) { return s.room(D)->label == "Study"; }));
   CHECK(r.group(D).display_name == "Study");
+}
+
+void test_new_address() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.ip = "10.0.0.33"; });
+  r.net.send_topology(H1);
+  CHECK(r.until([](const State &s) { return s.room(D)->ip == "10.0.0.33"; }));
+  r.settle();
+  r.ctl.set_room_volume(D, 44);
+  CHECK(r.until([](const State &s) { return s.room(D)->volume == 44; }));
 }
 
 // ---- Events ----
@@ -1475,13 +1488,14 @@ Topology room_list(int count, bool together, const std::string &prefix = "RINCON
 // A regroup changes the lists that are there; only new rooms take memory, and
 // then the exact size and not a multiple of it.
 void test_ram_layout() {
-  for (int n : {8, 32}) {
+  for (int n : {8, 32, 33}) {
     Controller ctl(Rig::config());
     const size_t one = n * sizeof(GroupState), both = one + n * sizeof(RoomState);
     const Used first = ControllerTest::layout(ctl, H1, room_list(n, false));
     CHECK(ctl.snapshot().rooms.size() == static_cast<size_t>(n) && ctl.snapshot().groups.size() == static_cast<size_t>(n));
     CHECK(first.largest == one);
     CHECK(first.peak < static_cast<long>(both + n * 512));
+    CHECK(ControllerTest::state(ctl).rooms.capacity() == static_cast<size_t>(n));
     // One group, and back.
     const Used together = ControllerTest::layout(ctl, H1, room_list(n, true));
     CHECK(ctl.snapshot().groups.size() == 1 && ctl.snapshot().groups[0].members.size() == static_cast<size_t>(n));
@@ -1665,6 +1679,248 @@ void test_ram_regroup() {
   CHECK(u.largest < 20000 && u.peak < 48000);
 }
 
+// While one of these exists, the RAM is short for every step that needs
+// `from` bytes or more in one block.
+std::atomic<bool> g_short{false};
+std::atomic<size_t> g_short_from{0}, g_block{0}, g_total{0};
+struct ShortOfMemory {
+  explicit ShortOfMemory(size_t from = 0) {
+    g_short_from = from;
+    g_short = true;
+    memory_for_test = [](size_t block, size_t total) {
+      g_block = block;
+      g_total = total;
+      return !g_short || block < g_short_from;
+    };
+  }
+  ~ShortOfMemory() { memory_for_test = nullptr; }
+  void over() { g_short = false; }
+};
+
+// What the check asks for is what the layout takes.
+void test_layout_fits() {
+  const long texts = 256;
+  const size_t room = sizeof(RoomState), group = sizeof(GroupState);
+  Controller ctl(Rig::config());
+  ShortOfMemory ram;
+  CHECK(!ControllerTest::fits(ctl, H1, room_list(8, false)));
+  CHECK(g_block == 8 * group && g_total == 8 * (room + group + 2 * texts));
+  const Used used = ControllerTest::layout(ctl, H1, room_list(8, false));
+  CHECK(used.largest <= g_block && used.peak <= static_cast<long>(g_total));
+  // One group: nothing grows, but some RAM must be free.
+  CHECK(!ControllerTest::fits(ctl, H1, room_list(8, true)) && g_block == 0 && g_total == 0);
+  // The groups come back into the block that is there.
+  ControllerTest::layout(ctl, H1, room_list(8, true));
+  CHECK(!ControllerTest::fits(ctl, H1, room_list(8, false)) && g_block == 0 && g_total == 7 * texts);
+  // A second household counts with the first one.
+  CHECK(!ControllerTest::fits(ctl, H2, room_list(4, false, "RINCON_OTHER")));
+  CHECK(g_block == 12 * room && g_total == 12 * room + 4 * texts + 4 * texts);
+  ram.over();
+  CHECK(ControllerTest::fits(ctl, H1, room_list(8, false)));
+}
+
+// Too little RAM for a new list: the old state and the chosen room stay, and
+// commands work. It tries again, less often each time, until there is enough.
+void test_short_of_memory() {
+  Rig r;
+  r.ctl.set_default_room(B);
+  r.boot();
+  CHECK(!r.ctl.short_of_memory());
+  const std::string asked = r.net.alive()[0].first;  // the speaker that gives the list
+  const int lists = r.count(asked, "GetZoneGroupState");
+  auto tries = [&] { return r.count(asked, "GetZoneGroupState") - lists; };
+  auto old_state = [&] {
+    const State s = r.ctl.snapshot();
+    const RoomView v = r.ctl.view(B);
+    return s.rooms.size() == 5 && s.groups.size() == 4 && s.default_room == B && v.found && v.room.volume == 40 &&
+           v.members == 2 && v.group.coordinator == K && v.group.display_name == "Kitchen + 1";
+  };
+  ShortOfMemory ram;
+  r.net.leave(K);  // Bath takes the music over
+  CHECK(r.until([&](const State &) { return r.ctl.short_of_memory(); }));
+  r.settle();
+  CHECK(old_state() && r.logged("Not enough RAM"));
+  CHECK(!r.changed(Change::TOPOLOGY, "") && tries() == 0);
+  r.ctl.set_room_volume(D, 33);
+  CHECK(r.until([](const State &s) { return s.room(D)->volume == 33; }));
+  // After 5, 10 and 20 s more.
+  for (int wait_s : {5, 10, 20}) {
+    const int before = tries();
+    r.advance(wait_s * 1000 - 1);
+    r.step();
+    CHECK(tries() == before);
+    r.advance(1);
+    r.step();
+    CHECK(tries() == before + 1 && old_state() && r.ctl.short_of_memory());
+  }
+  ram.over();
+  r.advance(39000);
+  r.step();
+  CHECK(old_state());
+  r.advance(1000);
+  r.step();
+  CHECK(!r.ctl.short_of_memory() && r.changed(Change::TOPOLOGY, "") && r.logged("Enough RAM"));
+  // The new group is read and subscribed in the same step.
+  CHECK(r.group(B).title == "First" && r.group(B).subscribed && r.group(K).members.size() == 1);
+  CHECK(r.ctl.snapshot().default_room == B && r.ctl.view(B).members == 1);
+  const int done = tries();
+  r.advance(60000);
+  r.step();
+  CHECK(tries() == done);
+}
+
+// The wait does not grow without end, and starts again at 5 s the next time.
+void test_short_of_memory_for_long() {
+  Rig r;
+  r.boot();
+  const std::string asked = r.net.alive()[0].first;
+  ShortOfMemory ram;
+  r.net.rename(D, "Study");
+  CHECK(r.until([&](const State &) { return r.ctl.short_of_memory(); }));
+  for (int wait_s : {5, 10, 20, 40})
+    r.wait(wait_s, [](const State &) { return false; }, wait_s);
+  for (int i = 0; i < 2; i++) {
+    const int before = r.count(asked, "GetZoneGroupState");
+    r.advance(59000);
+    r.step();
+    CHECK(r.count(asked, "GetZoneGroupState") == before);
+    r.advance(1000);
+    r.step();
+    CHECK(r.count(asked, "GetZoneGroupState") == before + 1);
+  }
+  ram.over();
+  r.advance(60000);
+  r.step();
+  CHECK(r.room(D).label == "Study" && !r.ctl.short_of_memory());
+  g_short = true;
+  r.net.rename(D, "Den");
+  CHECK(r.until([&](const State &) { return r.ctl.short_of_memory(); }));
+  g_short = false;
+  r.advance(5000);
+  r.step();
+  CHECK(r.room(D).label == "Den" && !r.ctl.short_of_memory());
+}
+
+// The list went back to what is shown: nothing to do, and no longer short.
+void test_short_of_memory_and_back() {
+  Rig r;
+  r.boot();
+  ShortOfMemory ram;
+  r.net.rename(D, "Study");
+  CHECK(r.until([&](const State &) { return r.ctl.short_of_memory(); }));
+  r.net.rename(D, "Den");
+  CHECK(r.until([&](const State &) { return !r.ctl.short_of_memory(); }));
+  CHECK(r.room(D).label == "Den" && r.ctl.snapshot().rooms.size() == 5);
+}
+
+// At the start there is no old state: the rooms come seconds later, and not
+// with the next full read after 5 minutes.
+void test_short_of_memory_at_start() {
+  Rig r;
+  ShortOfMemory ram;
+  r.step();
+  CHECK(r.ctl.snapshot().rooms.empty() && r.ctl.short_of_memory());
+  ram.over();
+  r.advance(5000);
+  r.step();
+  r.step();  // one household for each step
+  r.settle();
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && !r.ctl.short_of_memory());
+  CHECK(r.group(K).title == "First" && r.group(K).subscribed && r.group(O).subscribed);
+  CHECK(r.room(B).volume == 40 && r.room(L).fixed_volume);
+}
+
+// The same when the message with the list does not fit.
+void test_short_of_memory_for_message() {
+  Rig r(16);
+  ShortOfMemory ram(4096);
+  r.step();
+  CHECK(r.ctl.snapshot().rooms.empty() && r.ctl.short_of_memory() && r.logged("no memory for a body"));
+  ram.over();
+  r.advance(5000);
+  r.step();
+  CHECK(r.ctl.snapshot().rooms.size() == 16 && !r.ctl.short_of_memory());
+}
+
+// The speaker does not give the list: the next try is after a minute, because
+// each one can hold the worker for seconds.
+void test_short_of_memory_no_answer() {
+  Rig r;
+  r.boot();
+  const std::string asked = r.net.alive()[0].first;
+  ShortOfMemory ram;
+  r.net.rename(D, "Study");
+  CHECK(r.until([&](const State &) { return r.ctl.short_of_memory(); }));
+  ram.over();
+  r.net.with(asked, [](fake::Speaker &s) {
+    s.fault = fake::Fault::UPNP;
+    s.fault_action = "GetZoneGroupState";
+  });
+  const int before = r.count(asked, "GetZoneGroupState");
+  r.advance(5000);
+  r.step();
+  CHECK(r.count(asked, "GetZoneGroupState") == before + 1 && r.ctl.short_of_memory());
+  r.net.with(asked, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  r.advance(59000);
+  r.step();
+  CHECK(r.room(D).label == "Den");
+  r.advance(1000);
+  r.step();
+  CHECK(r.room(D).label == "Study" && !r.ctl.short_of_memory());
+}
+
+// A household that is gone has no list to wait for.
+void test_short_of_memory_household_gone() {
+  Rig r;
+  r.boot();
+  ShortOfMemory ram;
+  r.net.rename(O, "Studio");
+  CHECK(r.until([&](const State &) { return r.ctl.short_of_memory(); }));
+  r.net.with(O, [](fake::Speaker &s) { s.dead = true; });
+  r.advance(300000);
+  r.step();
+  r.step();
+  CHECK(!r.ctl.short_of_memory());
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.room(O).label == "Office");
+}
+
+// Favorites that do not fit: the old ones stay until the next full read.
+void test_short_of_memory_favorites() {
+  Rig r;
+  r.boot();
+  std::vector<fake::Favorite> many;
+  for (int i = 0; i < 20; i++)
+    many.push_back({"FV:2/" + std::to_string(i + 20), "New " + std::to_string(i), "x-sonosapi-stream:n" + std::to_string(i)});
+  auto shown = [&](const std::string &room) { return r.ctl.snapshot().favorites_for(room).size(); };
+  {
+    // Enough for the first 8, and not for 16.
+    ShortOfMemory ram(9 * sizeof(Favorite));
+    r.net.set_favorites(H1, many);
+    CHECK(r.until([&](const State &) { return r.logged("Favorites from"); }));
+    r.settle();
+    CHECK(shown(K) == 6 && shown(O) == 1 && !r.changed(Change::FAVORITES, H1));
+    CHECK(g_block == 16 * sizeof(Favorite));  // it asked before the list grew
+  }
+  {
+    // Enough for each list, but not for both together.
+    r.log.clear();
+    ShortOfMemory ram(33 * sizeof(Favorite) - 1);
+    g_short_from = 21 * sizeof(Favorite);
+    r.net.set_favorites(H1, std::vector<fake::Favorite>(many.begin(), many.begin() + 16));
+    CHECK(r.until([&](const State &) { return shown(K) == 16; }));
+    CHECK(g_block == 17 * sizeof(Favorite) && g_total == 17 * sizeof(Favorite) + 512);
+    g_short_from = 17 * sizeof(Favorite);
+    r.net.set_favorites(H1, std::vector<fake::Favorite>(many.begin() + 1, many.begin() + 17));
+    r.settle();
+    r.net.set_favorites(H1, std::vector<fake::Favorite>(many.begin() + 2, many.begin() + 18));
+    CHECK(r.until([&](const State &) { return r.logged("Favorites from"); }));
+    CHECK(shown(K) == 16 && shown(O) == 1 && r.ctl.snapshot().favorites_for(K)[0]->title == "New 0");
+  }
+  r.advance(300000);
+  r.step();
+  CHECK(shown(K) == 16 && r.ctl.snapshot().favorites_for(K)[0]->title == "New 2");
+}
+
 // The log and "group all" copy no list of rooms or groups.
 void test_ram_log_and_group_all() {
   Controller ctl(Rig::config());
@@ -1688,6 +1944,15 @@ const Test TESTS[] = {
     {"view", test_view},
     {"hidden_rooms_at_once", test_hidden_rooms_at_once},
     {"ram_regroup", test_ram_regroup},
+    {"layout_fits", test_layout_fits},
+    {"short_of_memory", test_short_of_memory},
+    {"short_of_memory_for_long", test_short_of_memory_for_long},
+    {"short_of_memory_and_back", test_short_of_memory_and_back},
+    {"short_of_memory_at_start", test_short_of_memory_at_start},
+    {"short_of_memory_for_message", test_short_of_memory_for_message},
+    {"short_of_memory_no_answer", test_short_of_memory_no_answer},
+    {"short_of_memory_household_gone", test_short_of_memory_household_gone},
+    {"short_of_memory_favorites", test_short_of_memory_favorites},
     {"ram_log_and_group_all", test_ram_log_and_group_all},
     {"start", test_start},
     {"no_speakers_then_one", test_no_speakers_then_one},
@@ -1700,6 +1965,7 @@ const Test TESTS[] = {
     {"group_all", test_group_all},
     {"coordinator_leaves", test_coordinator_leaves},
     {"rename", test_rename},
+    {"new_address", test_new_address},
     {"track_event", test_track_event},
     {"favorites_event", test_favorites_event},
     {"favorites_change_in_read", test_favorites_change_in_read},

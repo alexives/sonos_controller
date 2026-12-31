@@ -13,9 +13,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#ifdef ESP_PLATFORM
-#include <esp_heap_caps.h>
-#endif
+#include "memory.h"
 
 namespace sonos_core {
 
@@ -150,25 +148,16 @@ class Receiver {
 // allocation restarts the chip, so ask first. `held`: what the body already
 // uses of that. `size` is at most HTTP_MAX_BODY, so the sums cannot overflow.
 bool wait_for_memory(size_t size, int &tries, const Receiver &in, size_t held = 0) {
-#ifdef ESP_PLATFORM
   if (size < 4096)
     return true;
   while (true) {
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) > size + 1024 &&
-        heap_caps_get_free_size(MALLOC_CAP_8BIT) + held > 3 * size + 8192)
+    if (memory_free(size, 3 * size - std::min(held, size)))
       return true;
     if (tries <= 0 || in.expired())
       return false;
     tries--;
     usleep(50000);
   }
-#else
-  (void) size;
-  (void) tries;
-  (void) in;
-  (void) held;
-  return true;
-#endif
 }
 
 // Makes room in `body` for `more` bytes, or returns false: the body is over
@@ -185,7 +174,7 @@ bool make_room(std::string &body, size_t more, size_t max_body, int &tries, cons
   const size_t size = (need + 4095) / 4096 * 4096;
   // A small body needs no check: `need`, because `size` is never under 4 KB.
   if (need >= 4096 && !wait_for_memory(size, tries, in, body.capacity())) {
-    set_error(error, "no memory for a body of " + std::to_string(need) + " bytes");
+    set_error(error, HTTP_NO_MEMORY + std::to_string(need) + " bytes");
     return false;
   }
   std::string bigger;
@@ -215,7 +204,7 @@ class BodyWriter {
     if (this->filter_ || size > this->max_body_)
       return this->expect(size);
     if (!wait_for_memory(size, this->tries_, this->in_)) {
-      set_error(this->error_, "no memory for a body of " + std::to_string(size) + " bytes");
+      set_error(this->error_, HTTP_NO_MEMORY + std::to_string(size) + " bytes");
       return false;
     }
     // Growth by doubling needs up to three times the size.

@@ -2,6 +2,7 @@
 
 #include <cstring>
 
+#include "esphome/components/sonos/memory.h"
 #include "esphome/components/sonos/sonos_component.h"
 #include "esphome/components/network/util.h"
 #include "esphome/core/application.h"
@@ -298,6 +299,8 @@ void PanelSettings::loop() {
   if (!changes.empty() || now - this->last_state_ > 2000) {
     this->last_state_ = now;
     std::string json = this->state_json_();
+    if (json.empty())
+      return;  // short of RAM: the page keeps the last one
     LockGuard guard(this->io_lock_);
     this->state_cache_.swap(json);
   }
@@ -631,7 +634,8 @@ void PanelSettings::check_auto_update_() {
 }
 #endif
 
-// The data the settings page shows, on the main loop.
+// The data the settings page shows, on the main loop. Empty when the RAM is
+// short.
 std::string PanelSettings::state_json_() {
   std::string ip;
   for (const auto &a : network::get_ip_addresses()) {
@@ -643,7 +647,22 @@ std::string PanelSettings::state_json_() {
     }
   }
   std::string j;
-  j.reserve(this->state_cache_.size() + 128);  // growing it needs three times the RAM
+  // Growing it needs three times the RAM, so ask for enough at once: 2 KB is
+  // more than all that is no list.
+  size_t size = 2048;
+  if (this->sonos_ != nullptr)
+    this->sonos_->controller().read([&size](const ::sonos_core::State &s) {
+      for (const auto &r : s.rooms)
+        size += 80 + r.uuid.size() + r.label.size();
+      for (const auto &f : s.favorites)
+        size += 80 + f.title.size() + f.description.size() + f.album_art_uri.size();
+    });
+  // The web server sends a copy.
+  if (!::sonos_core::memory_free(size, 2 * size)) {
+    ESP_LOGW(TAG, "Not enough RAM for the settings page");
+    return "";
+  }
+  j.reserve(size);
   j = "{\"ip\":";
   json_str(j, ip);
   j += ",\"version\":";
