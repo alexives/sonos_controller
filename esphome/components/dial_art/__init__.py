@@ -21,9 +21,9 @@ dial_art_ns = cg.esphome_ns.namespace("dial_art")
 DialArt = dial_art_ns.class_("DialArt", cg.Component)
 
 # The name and sizes in dial_art.cpp. 704 KB for one download (a 3000 px
-# JPEG), then 20 KB for each of 41 pictures. Another size: flash over USB.
+# JPEG), then 20 KB for each of 70 pictures. Another size: flash over USB.
 PARTITION = "dial_art"
-PARTITION_SIZE = 704 * 1024 + 41 * 20 * 1024
+PARTITION_SIZE = 704 * 1024 + 70 * 20 * 1024
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(

@@ -70,7 +70,7 @@ UI_TEST(chip_preferences) {
 
 UI_TEST(chip_flash) {
   const auto *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "dial_art");
-  CHECK(part != nullptr && part->size == 1524 * 1024);
+  CHECK(part != nullptr && part->size == 2104 * 1024);
   uint8_t value = 0x0F;
   CHECK(esp_partition_write(part, 4096, &value, 1) == ESP_OK);
   value = 0xF1;

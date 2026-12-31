@@ -73,7 +73,7 @@ inline Nvs nvs;
 // The data partition that esp_partition_find_first() finds. As in real flash,
 // a write only clears bits: without an erase first, the data is wrong.
 struct Flash {
-  std::vector<uint8_t> bytes = std::vector<uint8_t>(704 * 1024 + 41 * 20 * 1024, 0xFF);  // dial_art/__init__.py
+  std::vector<uint8_t> bytes = std::vector<uint8_t>(704 * 1024 + 70 * 20 * 1024, 0xFF);  // dial_art/__init__.py
   bool missing = false;
   std::atomic<bool> fail_map{false}, fail_erase{false}, fail_write{false}, fail_read{false};
   std::atomic<int> erases{0}, writes{0};
