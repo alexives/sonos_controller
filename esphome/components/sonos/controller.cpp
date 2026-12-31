@@ -438,7 +438,7 @@ void Controller::discover_() {
   int64_t t0 = now_ms();
   std::vector<DiscoveredPlayer> players;
   const char *how = "mDNS";
-#ifndef ESP_PLATFORM
+#ifdef SONOS_TEST_HOOKS
   if (this->discover_for_test_) {
     players = this->discover_for_test_();
     how = "test";

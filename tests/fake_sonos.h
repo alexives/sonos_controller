@@ -52,6 +52,7 @@ struct Speaker {
   int volume = 20;
   bool mute = false;
   std::string coordinator;  // own uuid when not grouped
+  uint16_t port = 0;        // set before start(); 0: a free one
 
   // Playback, on the coordinator.
   std::string state = "STOPPED";
@@ -76,10 +77,45 @@ struct Speaker {
   bool hidden() const { return !this->pair_of.empty() || !this->satellite_of.empty(); }
 };
 
+// How the network behaves. Set before start().
+struct Options {
+  // A room list with every attribute, and an event with every other value: as
+  // large as the ones of a real speaker.
+  bool full_topology = false;
+  // Each speaker sends its own events, one after the other, at the same time
+  // as the other speakers. False: one speaker at a time, for every speaker.
+  bool parallel_events = false;
+  int event_timeout_ms = 2000;  // for the connection, and again for the reply; then the event is lost
+  // A Mac resets a connection when too many wait to be accepted. The chip
+  // (lwIP) ignores it, and the speaker's system tries again after 1, 2, 4 s.
+  // True: a reset connection is tried again at those times.
+  bool retry_reset = false;
+  // A real speaker sends an event again 4 s after it gave up (seen
+  // 2026-12-30; not known: how often, and if later events wait for it. Here:
+  // once, and they wait). 0: no second try.
+  int resend_after_ms = 0;
+  int reply_delay_ms = 0;       // before each reply
+  bool art = true;              // songs and favorites have a picture (which no fake speaker serves)
+  std::string listen_host = "127.0.0.1";  // where the speakers listen
+};
+
+struct Stats {
+  size_t requests = 0;
+  size_t events = 0, lost = 0;       // sent, and those of them with no reply
+  size_t retried = 0;                // connections tried again (retry_reset)
+  size_t resent = 0;                 // events sent a second time (resend_after_ms)
+  size_t largest_event = 0;          // body, bytes
+  size_t largest_reply = 0;          // body, bytes
+  int64_t longest_event_ms = 0;      // from the connection to the reply
+  int64_t first_subscribe_ms = 0, last_subscribe_ms = 0;  // steady clock; new ones only
+};
+
 class Network {
  public:
   Network();
   ~Network();
+
+  Options options;
 
   Speaker &add(const std::string &uuid, const std::string &ip, const std::string &name, const std::string &household);
   void start();
@@ -109,6 +145,7 @@ class Network {
   void leave(const std::string &uuid);  // from another app; a coordinator hands its group on
 
   size_t subscriptions();
+  Stats take_stats();  // since the last call
   bool idle();  // no event waits to go out
 
  private:
@@ -118,7 +155,7 @@ class Network {
     uint32_t seq;
   };
   struct Notify {
-    std::string sid, body;
+    std::string sid, body, uuid;
   };
   struct House {
     std::vector<Favorite> favorites, next_favorites;
@@ -149,7 +186,7 @@ class Network {
   Reply handle_(Speaker &s, const Request &rq);
   Reply soap_(Speaker &s, const std::string &service, const std::string &action, const std::string &body);
   Reply subscribe_(Speaker &s, const std::string &service, const Request &rq);
-  void send_loop_();
+  void send_loop_(const std::string &uuid);  // the events of this speaker; empty: of all
 
   Speaker &coord_(Speaker &s) { return this->speakers_.at(s.coordinator); }
   std::vector<Speaker *> members_(const std::string &coordinator);
@@ -180,14 +217,22 @@ class Network {
   std::vector<Sub> subs_;
   std::deque<Notify> out_;
   std::string only_sid_;  // notify_() for one new subscriber
-  bool sending_ = false;
+  int sending_ = 0;
+  Stats stats_;
   uint32_t next_sid_ = 1;
-  std::thread sender_;
+  std::vector<std::thread> senders_;
 };
 
 // Raw sockets, also for the HTTP tests.
-int listen_local(uint16_t &port);  // on 127.0.0.1, a free port; -1 on failure
+int listen_on(const std::string &host, uint16_t &port);  // port 0: a free one; -1 on failure
+int listen_local(uint16_t &port);                        // on 127.0.0.1, a free port
+int connect_to(const std::string &host, uint16_t port, int timeout_ms = 0);  // 0: the limit of the system
 int connect_local(uint16_t port);
+
+// Households "Sonos_S1", "Sonos_S2" and so on, with `players` rooms each at
+// 10.0.<household>.<player>, one song each and 20 favorites. Before start().
+// Returns the uuids.
+std::vector<std::string> add_large(Network &net, int players, int households = 2);
 bool send_text(int fd, const std::string &data);
 std::string read_all(int fd, int timeout_ms = 3000);  // to close or timeout
 

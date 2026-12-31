@@ -73,10 +73,11 @@ class Controller : private HttpObserver {
   // The address the speakers send events to. Empty: found per speaker.
   void set_callback_host(const std::string &ip) { this->gena_.set_callback_host(ip); }
 
-#ifndef ESP_PLATFORM
-  // Tests give the players here, in place of mDNS and SSDP.
+#ifdef SONOS_TEST_HOOKS
+  // Tests give the players here, in place of mDNS and SSDP. Before start().
   void set_discover_for_test(std::function<std::vector<DiscoveredPlayer>()> fn) {
     this->discover_for_test_ = std::move(fn);
+    this->cfg_.listen_ssdp = false;
   }
 #endif
 
@@ -128,7 +129,7 @@ class Controller : private HttpObserver {
   void stop_alarm(const std::string &coordinator);
 
  private:
-#ifndef ESP_PLATFORM
+#ifdef SONOS_TEST_HOOKS
   friend struct ControllerTest;  // tests/test_controller.cpp
   std::function<std::vector<DiscoveredPlayer>()> discover_for_test_;
 #endif

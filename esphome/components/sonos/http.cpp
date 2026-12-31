@@ -382,7 +382,7 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
 
 thread_local HttpObserver *t_observer = nullptr;
 
-#ifndef ESP_PLATFORM
+#ifdef SONOS_TEST_HOOKS
 HttpRoute &route_for_test() {
   static HttpRoute route;
   return route;
@@ -391,7 +391,7 @@ HttpRoute &route_for_test() {
 
 }  // namespace
 
-#ifndef ESP_PLATFORM
+#ifdef SONOS_TEST_HOOKS
 void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(route); }
 #endif
 
@@ -418,7 +418,7 @@ bool send_request(const std::string &host, uint16_t port, const std::string &met
   out = HttpResponse{};
   std::string to_host = host;
   uint16_t to_port = port;
-#ifndef ESP_PLATFORM
+#ifdef SONOS_TEST_HOOKS
   if (route_for_test() && !route_for_test()(to_host, to_port)) {
     outcome = HttpOutcome::NO_ANSWER;
     set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");

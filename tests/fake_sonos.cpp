@@ -2,10 +2,13 @@
 
 #include <arpa/inet.h>
 #include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -82,33 +85,60 @@ void set_timeout(int fd, int ms) {
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+int64_t steady_ms() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 }  // namespace
 
 // ---- Sockets ----
 
-int listen_local(uint16_t &port) {
+int listen_on(const std::string &host, uint16_t &port) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in a{};
   a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = htons(port);
+  const bool valid = inet_pton(AF_INET, host.c_str(), &a.sin_addr) == 1;  // else it would be every address
   socklen_t len = sizeof(a);
-  if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 || ::listen(fd, 16) != 0 ||
+  int yes = 1;
+  if (port != 0)
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  if (fd < 0 || !valid || ::bind(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 || ::listen(fd, 16) != 0 ||
       ::getsockname(fd, reinterpret_cast<sockaddr *>(&a), &len) != 0)
     return -1;
   port = ntohs(a.sin_port);
   return fd;
 }
 
-int connect_local(uint16_t port) {
+int listen_local(uint16_t &port) {
+  port = 0;
+  return listen_on("127.0.0.1", port);
+}
+
+int connect_local(uint16_t port) { return connect_to("127.0.0.1", port); }
+
+int connect_to(const std::string &host, uint16_t port, int timeout_ms) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in a{};
   a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  inet_pton(AF_INET, host.c_str(), &a.sin_addr);
   a.sin_port = htons(port);
-  if (::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0) {
+  const int flags = fcntl(fd, F_GETFL, 0);
+  if (timeout_ms > 0)
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  bool ok = ::connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0;
+  if (!ok && timeout_ms > 0 && errno == EINPROGRESS) {
+    pollfd p{fd, POLLOUT, 0};
+    int err = 0;
+    socklen_t len = sizeof(err);
+    ok = ::poll(&p, 1, timeout_ms) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+  }
+  if (!ok) {
     ::close(fd);
     return -1;
   }
+  fcntl(fd, F_SETFL, flags);
   return fd;
 }
 
@@ -149,8 +179,8 @@ Network::~Network() {
   for (auto &s : this->servers_)
     if (s.second.thread.joinable())
       s.second.thread.join();
-  if (this->sender_.joinable())
-    this->sender_.join();
+  for (auto &t : this->senders_)
+    t.join();
   for (auto &s : this->servers_)
     ::close(s.second.fd);
 }
@@ -169,12 +199,18 @@ Speaker &Network::add(const std::string &uuid, const std::string &ip, const std:
 void Network::start() {
   for (auto &kv : this->speakers_) {
     Server &srv = this->servers_[kv.first];
-    srv.fd = listen_local(srv.port);
+    srv.port = kv.second.port;
+    srv.fd = listen_on(this->options.listen_host, srv.port);
     if (srv.fd < 0)
       abort();
     srv.thread = std::thread([this, uuid = kv.first, fd = srv.fd] { this->serve_(uuid, fd); });
   }
-  this->sender_ = std::thread([this] { this->send_loop_(); });
+  if (!this->options.parallel_events) {
+    this->senders_.emplace_back([this] { this->send_loop_(""); });
+    return;
+  }
+  for (auto &kv : this->speakers_)
+    this->senders_.emplace_back([this, uuid = kv.first] { this->send_loop_(uuid); });
 }
 
 void Network::with(const std::string &uuid, const std::function<void(Speaker &)> &fn) {
@@ -214,7 +250,12 @@ size_t Network::subscriptions() {
 
 bool Network::idle() {
   std::lock_guard<std::mutex> g(this->lock_);
-  return this->out_.empty() && !this->sending_;
+  return this->out_.empty() && this->sending_ == 0;
+}
+
+Stats Network::take_stats() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return std::exchange(this->stats_, Stats{});
 }
 
 // ---- Changes that a person or another app makes ----
@@ -296,6 +337,27 @@ void Network::send_topology(const std::string &household) {
   this->notify_topology_(household);
 }
 
+std::vector<std::string> add_large(Network &net, int players, int households) {
+  std::vector<std::string> uuids;
+  for (int h = 1; h <= households; h++) {
+    const std::string house = "Sonos_S" + std::to_string(h);
+    for (int i = 1; i <= players; i++) {
+      char uuid[32], name[32];
+      snprintf(uuid, sizeof(uuid), "RINCON_5CAAFD%02X%04X01400", h, i);
+      snprintf(name, sizeof(name), "S%d Living Room %02d", h, i);
+      auto &s = net.add(uuid, "10.0." + std::to_string(h) + "." + std::to_string(i), name, house);
+      s.uri = std::string("x-rincon-queue:") + uuid + "#0";
+      s.queue = {{"First", "Ann", "LP", "x-sonos-http:1"}, {"Second", "Bob", "LP", "x-sonos-http:2"}};
+      uuids.push_back(uuid);
+    }
+    std::vector<Favorite> favs;
+    for (int f = 1; f <= 20; f++)
+      favs.push_back({"FV:2/" + std::to_string(f), "Radio " + std::to_string(f), "x-sonosapi-stream:s" + std::to_string(f)});
+    net.set_favorites(house, favs);
+  }
+  return uuids;
+}
+
 // ---- State ----
 
 std::vector<Speaker *> Network::members_(const std::string &coordinator) {
@@ -341,11 +403,20 @@ void Network::leave_(Speaker &s) {
 }
 
 std::string Network::topology_(const std::string &household) {
-  auto member = [](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
+  // The rest of what a player of today sends, with values of the usual length.
+  const std::string rest =
+      !this->options.full_topology
+          ? ""
+          : " MinCompatibleVersion=\"84.0-00000\" LegacyCompatibleVersion=\"58.0-00000\" TVConfigurationError=\"0\" "
+            "HdmiCecAvailable=\"0\" ConnectionType=\"1\" ChannelFreq=\"5180\" BehindWifiExtender=\"0\" "
+            "WifiEnabled=\"1\" EthLink=\"0\" Orientation=\"0\" RoomCalibrationState=\"4\" SecureRegState=\"3\" "
+            "VoiceConfigState=\"0\" MicEnabled=\"0\" HeadphoneSwapActive=\"0\" AirPlayEnabled=\"1\" "
+            "LineInActiveMask=\"0\" MoreInfo=\"\" SSLPort=\"1443\" HHSSLPort=\"1843\"";
+  auto member = [&rest](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
     return std::string("<") + tag + " UUID=\"" + s.uuid + "\" Location=\"http://" + s.ip +
            ":1400/xml/device_description.xml\" ZoneName=\"" + esc(s.name) +
            "\" Icon=\"\" Configuration=\"1\" SoftwareVersion=\"85.0-64200\" SWGen=\"2\"" + more +
-           " BootSeq=\"" + std::to_string(s.boot_seq) + "\" WirelessMode=\"1\" IdleState=\"1\"" +
+           " BootSeq=\"" + std::to_string(s.boot_seq) + "\" WirelessMode=\"1\" IdleState=\"1\"" + rest +
            (inner.empty() ? "/>" : ">" + inner + "</" + tag + ">");
   };
   std::string out = "<ZoneGroupState><ZoneGroups>";
@@ -378,8 +449,9 @@ std::string Network::track_meta_(const Speaker &s) {
   if (s.track < s.queue.size() && starts(s.uri, "x-rincon-queue:")) {
     const Track &t = s.queue[s.track];
     return didl("<item id=\"-1\" parentID=\"-1\" restricted=\"true\"><res protocolInfo=\"http:*:audio/mp4:*\">" +
-                esc(t.uri) + "</res><r:streamContent></r:streamContent><upnp:albumArtURI>/getaa?s=1&amp;u=" +
-                esc(t.uri) + "</upnp:albumArtURI><dc:title>" + esc(t.title) +
+                esc(t.uri) + "</res><r:streamContent></r:streamContent>" +
+                (this->options.art ? "<upnp:albumArtURI>/getaa?s=1&amp;u=" + esc(t.uri) + "</upnp:albumArtURI>" : "") +
+                "<dc:title>" + esc(t.title) +
                 "</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><dc:creator>" + esc(t.artist) +
                 "</dc:creator><upnp:album>" + esc(t.album) + "</upnp:album></item>");
   }
@@ -424,8 +496,22 @@ std::string Network::volume_values_(const Speaker &s) {
 
 Network::Vars Network::house_vars_(const Speaker &s, const std::string &service) {
   const House &h = this->houses_.at(s.household);
-  if (service == "ZoneGroupTopology")
-    return {{"ZoneGroupState", this->topology_(s.household)}};
+  if (service == "ZoneGroupTopology") {
+    if (!this->options.full_topology)
+      return {{"ZoneGroupState", this->topology_(s.household)}};
+    // The other values have a fixed size (seen 2026-12-30, 11 players).
+    return {{"ZoneGroupState", this->topology_(s.household)},
+            {"ThirdPartyMediaServersX", "2:" + std::string(4184, 'x')},
+            {"AvailableSoftwareUpdate", std::string(517, 'x')},
+            {"AlarmRunSequence", s.uuid + ":1:0"},
+            {"ZoneGroupName", s.name},
+            {"ZoneGroupID", s.coordinator + ":1"},
+            {"ZonePlayerUUIDsInGroup", s.uuid},
+            {"MuseHouseholdId", s.household},
+            {"AreasUpdateID", s.uuid + ",1"},
+            {"SourceAreasUpdateID", ""},
+            {"NetsettingsUpdateID", "1"}};
+  }
   if (service == "AlarmClock")
     return {{"AlarmListVersion", s.household + ":" + std::to_string(h.alarms_version)}};
   if (service == "ContentDirectory")
@@ -442,7 +528,7 @@ void Network::notify_(const Speaker &s, const std::string &service, const Vars &
   body += "</e:propertyset>";
   for (const auto &sub : this->subs_)
     if (sub.uuid == s.uuid && sub.service == service && (this->only_sid_.empty() || this->only_sid_ == sub.sid))
-      this->out_.push_back({sub.sid, body});
+      this->out_.push_back({sub.sid, body, sub.uuid});
   this->wake_.notify_all();
 }
 
@@ -495,35 +581,78 @@ void Network::initial_event_(Speaker &s, const std::string &service, const std::
   this->only_sid_.clear();
 }
 
-// One thread sends every event, so that a speaker's own replies never wait
-// for the controller to read an event.
-void Network::send_loop_() {
+// Threads of their own send the events, so that a speaker's own replies never
+// wait for the controller to read an event.
+void Network::send_loop_(const std::string &uuid) {
   std::unique_lock<std::mutex> g(this->lock_);
   while (true) {
-    this->sending_ = false;
-    this->wake_.wait(g, [this] { return this->stop_ || !this->out_.empty(); });
+    auto next = this->out_.end();
+    this->wake_.wait(g, [&] {
+      next = std::find_if(this->out_.begin(), this->out_.end(),
+                          [&](const Notify &n) { return uuid.empty() || n.uuid == uuid; });
+      return this->stop_ || next != this->out_.end();
+    });
     if (this->stop_)
       return;
-    Notify n = std::move(this->out_.front());
-    this->out_.pop_front();
+    Notify n = std::move(*next);
+    this->out_.erase(next);
     auto sub = std::find_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.sid == n.sid; });
     if (sub == this->subs_.end())
       continue;
-    this->sending_ = true;
+    this->sending_++;
     std::string msg = "NOTIFY " + sub->path + " HTTP/1.1\r\nHOST: " + sub->host + ":" + std::to_string(sub->port) +
                       "\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: " + sub->sid +
                       "\r\nSEQ: " + std::to_string(sub->seq++) + "\r\nCONTENT-LENGTH: " +
                       std::to_string(n.body.size()) + "\r\nConnection: close\r\n\r\n" + n.body;
-    uint16_t port = sub->port;
+    const uint16_t port = sub->port;
+    const std::string host = sub->host;
     g.unlock();
     std::string reply;
-    int fd = connect_local(port);
-    if (fd >= 0) {
-      if (send_text(fd, msg))
-        reply = read_all(fd, 2000);
-      ::close(fd);
+    const int64_t t0 = steady_ms();
+    size_t retried = 0, resent = 0;
+    int64_t begin = t0;  // of this try
+    for (int64_t wait = 1000;; wait *= 2, retried++) {
+      const int64_t tried = steady_ms();
+      int fd = connect_to(host, port, this->options.event_timeout_ms);
+      if (fd >= 0) {
+        set_timeout(fd, this->options.event_timeout_ms);
+        if (send_text(fd, msg))
+          reply = read_all(fd, this->options.event_timeout_ms);
+        ::close(fd);
+      }
+      // Not by errno: a reset can also look like a failed connect or a close.
+      const bool reset = reply.empty() && steady_ms() - tried < this->options.event_timeout_ms;
+      auto pause = [&](int64_t ms) {  // false: the network stops
+        g.lock();
+        const bool stop = this->wake_.wait_for(g, std::chrono::milliseconds(ms), [this] { return this->stop_; });
+        g.unlock();
+        return !stop;
+      };
+      if (reset && this->options.retry_reset && steady_ms() - begin + wait <= this->options.event_timeout_ms) {
+        if (!pause(wait))
+          break;
+        continue;
+      }
+      if (!reply.empty() || this->options.resend_after_ms == 0 || resent > 0)
+        break;
+      // It gives up when its time is over, not at the last reset.
+      if (!pause(std::max<int64_t>(0, begin + this->options.event_timeout_ms - steady_ms()) +
+                 this->options.resend_after_ms))
+        break;
+      resent++;
+      begin = steady_ms();
+      wait = 500;  // the loop doubles it
     }
+    const int64_t took = steady_ms() - t0;
     g.lock();
+    this->sending_--;
+    this->stats_.events++;
+    this->stats_.largest_event = std::max(this->stats_.largest_event, n.body.size());
+    this->stats_.longest_event_ms = std::max(this->stats_.longest_event_ms, took);
+    this->stats_.retried += retried - resent;
+    this->stats_.resent += resent;
+    // 412: a device that restarted does not know this subscription.
+    this->stats_.lost += reply.find(" 200 ") == std::string::npos && reply.find(" 412 ") == std::string::npos;
     if (reply.find(" 412 ") != std::string::npos)
       this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(),
                                        [&](const Sub &s) { return s.sid == n.sid; }),
@@ -583,12 +712,16 @@ void Network::handle_client_(const std::string &uuid, int fd) {
     buf.append(chunk, static_cast<size_t>(n));
   }
   rq.body = buf.substr(head + 4, want);
+  if (this->options.reply_delay_ms > 0)
+    std::this_thread::sleep_for(std::chrono::milliseconds(this->options.reply_delay_ms));
 
   Reply rp;
   {
     std::unique_lock<std::mutex> g(this->lock_);
     Speaker &s = this->speakers_.at(uuid);
     rp = this->handle_(s, rq);
+    this->stats_.requests++;
+    this->stats_.largest_reply = std::max(this->stats_.largest_reply, rp.body.size());
     if (rp.fault == Fault::HANG) {
       this->wake_.wait(g, [&] { return this->stop_ || s.fault != Fault::HANG; });
       return;
@@ -709,6 +842,9 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
     sid = "uuid:" + s.uuid + "_sub" + std::to_string(this->next_sid_++);
     this->subs_.push_back({sid, s.uuid, service, cb.substr(8, colon - 8), cb.substr(slash, cb.size() - slash - 1),
                            static_cast<uint16_t>(atoi(cb.c_str() + colon + 1)), 0});
+    this->stats_.last_subscribe_ms = steady_ms();
+    if (this->stats_.first_subscribe_ms == 0)
+      this->stats_.first_subscribe_ms = this->stats_.last_subscribe_ms;
     this->initial_event_(s, service, sid);
   }
   rp.headers = {{"SID", sid}, {"TIMEOUT", header("timeout")}};
@@ -815,7 +951,8 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
                "</dc:title><upnp:class>object.itemobject.item.sonos-favorite</upnp:class><r:ordinal>" +
                std::to_string(i) + "</r:ordinal>" +
                (f.uri.empty() ? "" : "<res protocolInfo=\"sonos.com-http:*:*:*\">" + esc(f.uri) + "</res>") +
-               (f.art.empty() ? "" : "<upnp:albumArtURI>" + esc(f.art) + "?f=" + f.id + "</upnp:albumArtURI>") +
+               (f.art.empty() || !this->options.art ? ""
+                                                    : "<upnp:albumArtURI>" + esc(f.art) + "?f=" + f.id + "</upnp:albumArtURI>") +
                "<r:type>" + f.type +
                "</r:type><r:description>" + esc(f.description) + "</r:description><r:resMD>" + esc(f.res_md) +
                "</r:resMD></item>";

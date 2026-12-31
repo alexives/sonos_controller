@@ -17,7 +17,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "build/coverage"
 FLOOR = HERE / "coverage_floor.json"
 COMPONENTS = HERE.parent / "esphome/components"
-PROGRAMS = ["test_core", "test_http", "test_controller"]
+PROGRAMS = ["test_core", "test_http", "test_controller", "test_fake_network"]
 
 
 def main():
@@ -31,16 +31,16 @@ def main():
     data = OUT / "all.profdata"
     tool("llvm-profdata", "merge", *sorted(OUT.glob("*.profraw")), "-o", data)
     objects = [OUT / PROGRAMS[0]] + [a for p in PROGRAMS[1:] for a in ("-object", OUT / p)]
-    core = COMPONENTS / "sonos"
-    report = json.loads(tool("llvm-cov", "export", "-summary-only", f"-instr-profile={data}", *objects, core))
-    tool("llvm-cov", "show", "-format=html", f"-output-dir={OUT}", f"-instr-profile={data}", *objects, core)
+    core = [COMPONENTS / "sonos", COMPONENTS / "sonos_fake"]
+    report = json.loads(tool("llvm-cov", "export", "-summary-only", f"-instr-profile={data}", *objects, *core))
+    tool("llvm-cov", "show", "-format=html", f"-output-dir={OUT}", f"-instr-profile={data}", *objects, *core)
 
     # Each line, for report.py.
     lines, name = {}, None
-    for row in tool("llvm-cov", "export", "-format=lcov", f"-instr-profile={data}", *objects, core).splitlines():
+    for row in tool("llvm-cov", "export", "-format=lcov", f"-instr-profile={data}", *objects, *core).splitlines():
         kind, _, value = row.partition(":")
         if kind == "SF":
-            name = f"sonos/{pathlib.Path(value).name}"
+            name = pathlib.Path(value).resolve().relative_to(COMPONENTS).as_posix()
         elif kind == "DA":
             number, count = value.split(",")[:2]
             lines.setdefault(name, {})[number] = int(count)
