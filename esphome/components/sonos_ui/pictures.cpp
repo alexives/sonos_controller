@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include <fcntl.h>
 #include <strings.h>
@@ -72,24 +73,76 @@ std::string follow(const Address &from, const std::string &location) {
   return from.origin + (from.folder.empty() ? "/" : from.folder) + location;
 }
 
-// The file in RAM, for the JPEG decoder.
-class FileSource : public runtime_image::DecodeSource {
+// A JPEG in RAM as the decoder gets it: of the header only the segments that the picture needs, each with a length that
+// fits its kind. Metadata (EXIF, comments) is left out. From the data of the first scan on, it is the file as it is.
+class JpegSource : public runtime_image::DecodeSource {
  public:
-  FileSource(const uint8_t *data, size_t size) : data_(data), size_(size) {}
+  JpegSource(const uint8_t *data, size_t size) : data_(data), end_(size) {}
+
+  // False for a file that is not good.
+  bool read_header() {
+    // JPEGDEC takes a file for bad when it has less than 256 bytes, which a small one can have without its metadata. So
+    // the header starts with a comment of zeros.
+    static const uint8_t START[] = {0xFF, 0xD8, 0xFF, 0xFE, (FILL + 2) >> 8, (FILL + 2) & 0xFF};
+    this->header_.assign(START, START + sizeof(START));
+    this->header_.resize(sizeof(START) + FILL);
+    size_t at = 2;
+    while (true) {
+      // As JPEGDEC does, skip what is between the segments.
+      while (at < this->end_ && this->data_[at] != 0xFF)
+        at++;
+      while (at < this->end_ && this->data_[at] == 0xFF)
+        at++;
+      if (at + 3 > this->end_)
+        return false;
+      const uint8_t marker = this->data_[at];
+      const uint8_t *segment = this->data_ + at + 1;  // its length, then the rest
+      at++;
+      if (marker < 0xC0 || (marker >= 0xD0 && marker <= 0xD9))
+        continue;
+      const size_t size = segment[0] << 8 | segment[1];
+      if (size < 2 || size > this->end_ - at)
+        return false;
+      at += size;
+      // SOF0 to SOF3, DHT, SOS, DQT and DRI.
+      const bool frame = marker <= 0xC3;
+      if (!frame && marker != 0xC4 && marker != 0xDA && marker != 0xDB && marker != 0xDD)
+        continue;
+      // A frame has 8 bytes and 3 for each of 1 to 4 components. The others are far shorter than the limit.
+      if (frame ? size < 11 || size > 20 || size != 8u + 3 * segment[7] : size > MAX_SEGMENT)
+        return false;
+      if (this->header_.size() > MAX_HEADER)
+        return false;
+      this->header_.push_back(0xFF);
+      this->header_.push_back(marker);
+      this->header_.insert(this->header_.end(), segment, segment + size);
+      if (marker == 0xDA)
+        break;
+    }
+    this->scan_ = at;
+    return true;
+  }
+  size_t size() const { return this->header_.size() + this->end_ - this->scan_; }
+
   int32_t read(uint8_t *buf, uint32_t len) override {
-    const size_t n = std::min<size_t>(len, this->size_ - this->at_);
-    memcpy(buf, this->data_ + this->at_, n);
+    const size_t header = this->header_.size();
+    const bool in_header = this->at_ < header;
+    const size_t n = std::min<size_t>(len, (in_header ? header : this->size()) - this->at_);
+    memcpy(buf, in_header ? this->header_.data() + this->at_ : this->data_ + this->scan_ + this->at_ - header, n);
     this->at_ += n;
-    return n;
+    // The decoder takes a short read for the end of the file.
+    return in_header && n < len ? n + this->read(buf + n, len - n) : n;
   }
   bool seek(uint32_t position) override {
-    this->at_ = std::min<size_t>(position, this->size_);
-    return position <= this->size_;
+    this->at_ = std::min<size_t>(position, this->size());
+    return position <= this->size();
   }
 
  protected:
+  static constexpr size_t FILL = 256, MAX_SEGMENT = 1000, MAX_HEADER = 16 * 1024;
+  std::vector<uint8_t> header_;
   const uint8_t *data_;
-  size_t size_, at_{0};
+  size_t end_, scan_{0}, at_{0};  // scan_: where the data of the first scan is in the file
 };
 
 }  // namespace
@@ -354,9 +407,11 @@ PictureResult PictureLoader::read_body_(esp_http_client_handle_t client, int64_t
 }
 
 PictureResult PictureLoader::decode_jpeg_() {
-  if (!this->image_->begin_decode(this->size_, runtime_image::JPEG))
+  JpegSource source(this->data_, this->size_);
+  if (!source.read_header())
+    return this->fail_("bad JPEG header");
+  if (!this->image_->begin_decode(source.size(), runtime_image::JPEG))
     return PictureResult::NO_MEMORY;
-  FileSource source(this->data_, this->size_);
   int step = this->image_->begin_source(&source);
   if (step == 0) {
     // A few rows at a time: the picture can be out of date before it is ready.

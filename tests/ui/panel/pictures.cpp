@@ -595,6 +595,91 @@ UI_TEST(pictures_with_no_end_of_the_handshake) {
   CHECK(tap("Favorites") && t->until([] { return favorite_is("two", GREEN); }) && !favorite_is("one", RED));
 }
 
+// ---- What a JPEG holds besides the picture ----
+
+std::string segment(int marker, const std::string &data) {
+  const size_t n = data.size() + 2;
+  return std::string{char(0xFF), char(marker), char(n >> 8), char(n)} + data;
+}
+// What a camera writes: how it was held, and a small picture of the photo.
+std::string exif() {
+  const std::string small = pictures::jpeg(16, 16, BLUE);
+  std::string tiff("MM\0*\0\0\0\x08\0\x01", 10);
+  tiff += std::string("\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\x1A", 16);  // orientation; the next list is at 26
+  tiff += std::string("\0\x02\x02\x01\0\x04\0\0\0\x01\0\0\0\x38\x02\x02\0\x04\0\0\0\x01", 22);
+  tiff += std::string{0, 0, char(small.size() >> 8), char(small.size()), 0, 0, 0, 0};
+  return segment(0xE1, std::string("Exif\0\0", 6) + tiff + small);
+}
+
+std::string art_pixels() {
+  std::string out;
+  t->on_main([&] {
+    auto *image = find_picture(lv_screen_active(), 256, 256);
+    if (image == nullptr)
+      return;
+    const auto *dsc = static_cast<const lv_image_dsc_t *>(lv_image_get_src(image));
+    out.assign(reinterpret_cast<const char *>(dsc->data), dsc->header.h * dsc->header.stride);
+  });
+  return out;
+}
+
+// All of it goes, and the pixels stay the same.
+UI_TEST(pictures_jpeg_with_metadata) {
+  chip::WebServer web;
+  const std::string plain = pictures::jpeg(256, 256, [](int bx, int by) { return 0x102030u + bx * 0x060000 + by * 0x0600; });
+  const std::string start = plain.substr(0, 2), rest = plain.substr(2);
+  // The tables are one segment of 69 bytes, and the frame follows.
+  const std::vector<std::string> files{
+      start + exif() + rest,
+      start + segment(0xE0, std::string("JFIF\0\1\1\0\0\1\0\1\0\0", 14)) + segment(0xFE, std::string(60000, 'x')) +
+          segment(0xE2, std::string(65000, 'y')) + rest,
+      start + rest.substr(0, 69) + exif() + std::string(3, char(0xFF)) + rest.substr(69),
+  };
+  web.on("x-sonos-http:1", {.type = "image/jpeg", .body = plain});
+  CHECK(home());
+  t->net.play_track(K, 0);
+  std::string pixels;
+  CHECK(see("First") && t->until([&] { return !(pixels = art_pixels()).empty(); }));
+  for (const auto &file : files) {
+    web.on("x-sonos-http:3", {.type = "image/jpeg", .body = file});
+    t->net.play_track(K, 2);
+    CHECK(see("Third") && t->until([&] { return art_on(); }));
+    CHECK(art_pixels() == pixels);
+    t->net.play_track(K, 0);
+    CHECK(see("First") && t->until([&] { return art_on(); }));
+  }
+}
+
+// Less than 256 bytes in all.
+UI_TEST(pictures_small_jpeg) {
+  chip::WebServer web;
+  web.on("small.example.com", jpeg(8, 8, GREEN));
+  t->net.set_favorites(HOUSE, favorites("small", 1));
+  CHECK(home() && tap("Favorites") && t->until([] { return favorite_is("small1", GREEN); }));
+}
+
+UI_TEST(pictures_jpeg_with_a_header_that_does_not_fit) {
+  chip::WebServer web;
+  auto &log = *new Log;
+  const std::string good = pictures::jpeg(64, 64, RED), start = good.substr(0, 2), rest = good.substr(2);
+  const size_t frame = good.find("\xFF\xC0");
+  std::string long_frame = good, short_frame = good, many_parts = good;
+  long_frame[frame + 3]++;
+  short_frame[frame + 3]--;
+  many_parts[frame + 9] = 9;
+  const std::vector<std::string> files{
+      start + segment(0xDB, std::string(1200, 8)) + rest, start + segment(0xC4, std::string(1200, 0)) + rest,
+      long_frame, short_frame, many_parts, good.substr(0, frame + 6), good.substr(0, 30) + std::string(300, 'x')};
+  std::vector<fake::Favorite> favs = favorites("file", files.size());
+  for (size_t i = 0; i < files.size(); i++)
+    web.on("file.example.com/" + std::to_string(i + 1) + ".png", {.type = "image/jpeg", .body = files[i]});
+  web.on("good.example.com", {.type = "image/jpeg", .body = good});
+  favs.push_back(favorites("good", 1)[0]);
+  t->net.set_favorites(HOUSE, favs);
+  CHECK(home() && tap("Favorites") && t->until([] { return favorite_is("good1", RED); }));
+  CHECK(log.count("bad JPEG header (file.example.com)") == int(files.size()));
+}
+
 // ---- Failures, and what the log says ----
 
 // The address of a picture can open it for everybody, so only its host is in
@@ -623,7 +708,7 @@ UI_TEST(pictures_addresses_stay_out_of_the_log) {
       {"http://a9.example.com/SECRET", "the download stopped (a9.example.com)", cut},
       {"http://a10.example.com/SECRET", "larger than 16 MB (a10.example.com)", huge},
       {"http://a11.example.com/SECRET", "not a JPEG or PNG (a11.example.com)", {.type = "image/png", .body = "SECRET"}},
-      {"http://a12.example.com/SECRET", "bad JPEG (a12.example.com)",
+      {"http://a12.example.com/SECRET", "bad JPEG header (a12.example.com)",
        {.type = "image/jpeg", .body = "\xFF\xD8" + std::string(400, 'x')}},
       {"http://a13.example.com/SECRET", "bad PNG (a13.example.com)", broken_png},
   };
