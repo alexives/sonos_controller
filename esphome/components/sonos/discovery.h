@@ -106,6 +106,13 @@ class SsdpListener {
 // empty function takes it away.
 using UdpRoute = std::function<void(std::string &host, uint16_t &port)>;
 void set_udp_route_for_test(UdpRoute route);
+#ifndef ESP_PLATFORM
+// Takes the place of each wait for an answer to a search: whether one is there
+// within the time. With clock_for_test, a test moves the time by hand. An empty
+// function takes it away. Not in the firmware.
+using UdpWait = std::function<bool(int fd, int64_t ms)>;
+void set_udp_wait_for_test(UdpWait wait);
+#endif
 #endif
 
 struct DeviceInfo {

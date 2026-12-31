@@ -28,6 +28,26 @@ void set_error(std::string *error, const std::string &msg) {
     *error = msg;
 }
 
+#ifndef ESP_PLATFORM
+UdpWait &udp_wait_for_test() {
+  static UdpWait wait;
+  return wait;
+}
+#endif
+
+// Whether a datagram is there within `ms`.
+bool wait_for_data(int fd, int64_t ms) {
+#ifndef ESP_PLATFORM
+  if (udp_wait_for_test())
+    return udp_wait_for_test()(fd, ms);
+#endif
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(fd, &rfds);
+  timeval tv{static_cast<long>(ms / 1000), static_cast<int>((ms % 1000) * 1000)};
+  return select(fd + 1, &rfds, nullptr, nullptr, &tv) > 0;
+}
+
 // Receives datagrams on `fd` until `deadline`, calling `on_packet` for each.
 template<typename F> void receive_until(int fd, int64_t deadline, F on_packet) {
   uint8_t buf[2048];
@@ -35,11 +55,7 @@ template<typename F> void receive_until(int fd, int64_t deadline, F on_packet) {
     int64_t left = deadline - now_ms();
     if (left <= 0)
       return;
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(fd, &rfds);
-    timeval tv{static_cast<long>(left / 1000), static_cast<int>((left % 1000) * 1000)};
-    if (select(fd + 1, &rfds, nullptr, nullptr, &tv) <= 0)
+    if (!wait_for_data(fd, left))
       return;
     sockaddr_in from{};
     socklen_t len = sizeof(from);
@@ -292,6 +308,9 @@ void merge(std::vector<DiscoveredPlayer> &into, const DiscoveredPlayer &p) {
 
 #ifdef SONOS_TEST_HOOKS
 void set_udp_route_for_test(UdpRoute route) { udp_route_for_test() = std::move(route); }
+#ifndef ESP_PLATFORM
+void set_udp_wait_for_test(UdpWait wait) { udp_wait_for_test() = std::move(wait); }
+#endif
 #endif
 
 std::vector<DiscoveredPlayer> mdns_players(const std::list<MdnsInstance> &found) {
