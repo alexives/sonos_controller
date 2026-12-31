@@ -737,6 +737,10 @@ void Network::handle_client_(const std::string &uuid, int fd) {
   {
     std::unique_lock<std::mutex> g(this->lock_);
     Speaker &s = this->speakers_.at(uuid);
+    if (s.dead) {  // a device in the real network connects anyway: no answer
+      this->wake_.wait(g, [&] { return this->stop_ || !s.dead; });
+      return;
+    }
     rp = this->handle_(s, rq);
     this->stats_.requests++;
     this->stats_.largest_reply = std::max(this->stats_.largest_reply, rp.body.size());
@@ -981,7 +985,7 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
                "</dc:title><upnp:class>object.itemobject.item.sonos-favorite</upnp:class><r:ordinal>" +
                std::to_string(i) + "</r:ordinal>" +
                (f.uri.empty() ? "" : "<res protocolInfo=\"sonos.com-http:*:*:*\">" + esc(f.uri) + "</res>") +
-               (f.art.empty() || !this->options.art ? ""
+               (f.art.empty() || (!this->options.art && f.art[0] == '/') ? ""
                                                     : "<upnp:albumArtURI>" + esc(f.art) + "?f=" + f.id + "</upnp:albumArtURI>") +
                "<r:type>" + f.type +
                "</r:type><r:description>" + esc(f.description) + "</r:description><r:resMD>" + esc(f.res_md) +

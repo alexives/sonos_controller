@@ -97,6 +97,7 @@ struct Options {
   int resend_after_ms = 0;
   int reply_delay_ms = 0;       // before each reply
   bool art = true;              // songs and favorites have a picture (which no fake speaker serves)
+                                // false: only favorites with a full address have one
   std::string listen_host = "127.0.0.1";  // where the speakers listen
   // Milliseconds. With it, a subscription ends when its time is over and
   // nobody renewed it. Without it, it never ends.
