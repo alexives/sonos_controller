@@ -526,7 +526,8 @@ void test_others_without_end() {
     for (int i = 0; i < 20 && most < 5; i++) {
       std::vector<int> fds;
       auto connect = [&] {
-        int fd = fake::connect_local(server.port());
+        // Not for long: on Linux a full queue lets the next one wait for minutes.
+        int fd = fake::connect_to("127.0.0.1", server.port(), 5);
         if (fd >= 0) {
           fake::send_text(fd, message);
           fds.push_back(fd);
