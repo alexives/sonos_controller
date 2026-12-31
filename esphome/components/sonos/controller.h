@@ -162,7 +162,7 @@ class Controller : private HttpObserver {
 
   void discover_();
   void read_household_(const std::string &household, const std::string &ip);
-  bool refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed = nullptr);
+  bool refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed = nullptr);  // takes `parsed`
   void rebuild_layout_();  // worker only, lock held
   void apply_hidden_();    // hidden_ to the rooms and groups of state_; lock held
   bool read_room_(const std::string &uuid, const std::string &ip, bool first);  // false: no volume
@@ -176,7 +176,7 @@ class Controller : private HttpObserver {
   // again. One room per call, so that commands run in between.
   // Returns false when no room was due.
   bool run_recovery_();
-  void handle_event_(const GenaEvent &ev);
+  void handle_event_(GenaEvent &ev);
   void handle_ssdp_(const SsdpNotify &n);
   void poll_unsubscribed_();
   // Reads the volume of the one room that is due most: a quiet one, one that

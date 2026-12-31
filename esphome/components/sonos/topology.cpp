@@ -137,13 +137,14 @@ bool parse_zone_group_state(const std::string &xml, Topology &out) {
   XmlElement groups_el;
   if (!xml_first(xml, "ZoneGroups", groups_el))
     return false;
-  for (const auto &zg : xml_children(groups_el.inner)) {
+  XmlElement zg, m;
+  for (size_t at = 0; xml_next_child(groups_el.inner, zg, at);) {
     if (zg.name != "ZoneGroup")
       continue;
     Group group;
     group.id = zg.attr("ID");
     group.coordinator = zg.attr("Coordinator");
-    for (const auto &m : xml_children(zg.inner)) {
+    for (size_t in_group = 0; xml_next_child(zg.inner, m, in_group);) {
       if (m.name != "ZoneGroupMember")
         continue;
       Room room;

@@ -58,17 +58,17 @@ T &entry(std::vector<T> &list, std::string T::*key, const std::string &id, const
   return list.back();
 }
 
-std::string room_names(const Topology &t) {
-  std::string s;
-  for (const auto &g : t.groups) {
-    s += g.coordinator + ":";
-    for (const auto &m : g.members) {
-      const Room *r = t.room(m);
-      s += m + "=" + (r ? r->name + "@" + r->ip : "") + ",";
-    }
-    s += ";";
-  }
-  return s;
+// Whether two lists have the same groups, with the same rooms, names and addresses.
+bool same_layout(const Topology &a, const Topology &b) {
+  auto same_room = [&](const std::string &x, const std::string &y) {
+    const Room *r = a.room(x), *s = b.room(y);
+    return x == y && (r == nullptr || s == nullptr ? r == s : r->name == s->name && r->ip == s->ip);
+  };
+  return std::equal(a.groups.begin(), a.groups.end(), b.groups.begin(), b.groups.end(),
+                    [&](const Group &x, const Group &y) {
+                      return x.coordinator == y.coordinator &&
+                             std::equal(x.members.begin(), x.members.end(), y.members.begin(), y.members.end(), same_room);
+                    });
 }
 
 }  // namespace
@@ -390,7 +390,7 @@ void Controller::step() {
   this->run_commands_();
 
   this->gena_.poll(
-      200, [this](const GenaEvent &ev) { this->handle_event_(ev); },
+      200, [this](GenaEvent &ev) { this->handle_event_(ev); },
       [this](const std::string &ip, Service svc) {
         this->log_(LogLevel::WARN, "Lost the %s subscription on %s; polling", service_info(svc).name, ip.c_str());
         std::string coord = this->coordinator_of_ip_(ip);
@@ -553,40 +553,38 @@ void Controller::read_household_(const std::string &household, const std::string
   }
 }
 
-bool Controller::refresh_topology_(const std::string &household, const std::string &ip, const Topology *parsed) {
-  Topology topo;
+bool Controller::refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed) {
+  Topology list;
   if (parsed != nullptr) {
-    topo = *parsed;
+    list = std::move(*parsed);
   } else {
     std::string err;
-    if (!get_zone_group_state(ip, topo, &err)) {
+    if (!get_zone_group_state(ip, list, &err)) {
       this->log_(LogLevel::WARN, "Topology from %s: %s", ip.c_str(), err.c_str());
       return false;
     }
   }
-  auto old = this->topology_.find(household);
-  bool same = old != this->topology_.end() && room_names(old->second) == room_names(topo);
-  std::map<std::string, Room> known;
-  if (old != this->topology_.end())
-    for (const auto &r : old->second.rooms)
-      known[r.uuid] = r;
-  this->topology_[household] = topo;
+  const bool same = this->topology_.count(household) != 0 && same_layout(this->topology_[household], list);
+  // No copies: with 32 rooms each one takes 10 KB.
+  Topology &topo = this->topology_[household];
+  const Topology old = std::move(topo);
+  topo = std::move(list);
   for (const auto &r : topo.rooms) {
     this->household_of_uuid_[r.uuid] = household;
     if (!this->last_seen_.count(r.uuid))
       this->last_seen_[r.uuid] = now_ms();
     // A restart without a byebye: the room never went offline.
-    auto was = known.find(r.uuid);
-    if (was == known.end())
+    const Room *was = old.room(r.uuid);
+    if (was == nullptr)
       continue;
     const bool restarted =
-        !was->second.boot_seq.empty() && !r.boot_seq.empty() && was->second.boot_seq != r.boot_seq;
+        !was->boot_seq.empty() && !r.boot_seq.empty() && was->boot_seq != r.boot_seq;
     if (restarted) {
       this->log_(LogLevel::INFO, "%s restarted", r.name.c_str());
       this->recover_[r.uuid] = Recovery{};
     }
     // An offline room gets no recovery until it answers: ask it at once.
-    if ((restarted || was->second.ip != r.ip) && this->offline_ips_().count(was->second.ip)) {
+    if ((restarted || was->ip != r.ip) && this->offline_ips_().count(was->ip)) {
       this->last_probe_[r.uuid] = now_ms() - this->cfg_.offline_probe_ms;
       this->last_offline_probe_ = now_ms() - this->cfg_.offline_gap_ms;
     }
@@ -597,7 +595,7 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
   }
   // Volume and fixed volume of rooms seen for the first time.
   for (const auto &r : topo.rooms) {
-    if (!known.count(r.uuid)) {
+    if (old.room(r.uuid) == nullptr) {
       this->confirm_at_.erase(r.uuid);  // from before it left the list
       this->read_room_(r.uuid, r.ip, true);
     }
@@ -924,7 +922,7 @@ void Controller::set_alarm_running_(const std::string &coord, const std::string 
 bool Controller::sync_subscriptions_(const std::string &only_ip) {
   if (this->gena_.port() == 0)
     return true;  // no events at all; state is polled
-  std::vector<std::pair<std::string, Service>> want;
+  std::deque<std::pair<std::string, Service>> want;  // no large block
   for (const auto &hk : this->topology_) {
     for (const auto &g : hk.second.groups) {
       const Room *c = hk.second.room(g.coordinator);
@@ -1041,7 +1039,7 @@ bool Controller::run_recovery_() {
   return true;
 }
 
-void Controller::handle_event_(const GenaEvent &ev) {
+void Controller::handle_event_(GenaEvent &ev) {
   this->seen_(ev.ip);
   size_t &largest = this->largest_event_[ev.service];
   if (ev.size > largest) {
@@ -1168,13 +1166,16 @@ void Controller::handle_event_(const GenaEvent &ev) {
       break;
     }
     case Service::ZONE_GROUP_TOPOLOGY: {
-      std::string zgs = ev.property("ZoneGroupState");
       std::string hh = this->household_of_ip_(ev.ip);
-      Topology topo;
-      if (zgs.empty() || hh.empty() || !parse_zone_group_state(zgs, topo))
+      Topology list;
+      {
+        const std::string zgs = ev.take_property("ZoneGroupState");
+        if (zgs.empty() || hh.empty() || !parse_zone_group_state(zgs, list))
+          return;
+      }
+      if (!this->refresh_topology_(hh, ev.ip, &list))
         return;
-      if (!this->refresh_topology_(hh, ev.ip, &topo))
-        return;
+      const Topology &topo = this->topology_[hh];
       this->log_(LogLevel::INFO, "Group layout changed: %u groups", (unsigned) topo.groups.size());
       this->sync_subscriptions_();
       for (const auto &g : topo.groups) {

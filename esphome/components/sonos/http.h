@@ -100,7 +100,8 @@ struct HttpRequest {
 // connection; the handler returns the status code to send.
 class HttpServer {
  public:
-  using Handler = std::function<int(const HttpRequest &)>;
+  // It may take the body away, to have more RAM.
+  using Handler = std::function<int(HttpRequest &)>;
   // The filter for a request, from its headers; an empty one keeps the body as it is.
   using ChooseFilter = std::function<BodyFilter(const std::map<std::string, std::string> &headers)>;
 

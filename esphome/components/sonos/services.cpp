@@ -52,7 +52,7 @@ bool get_zone_group_state(const std::string &ip, Topology &out, std::string *err
       *error = "GetZoneGroupState: " + r.error;
     return false;
   }
-  if (!parse_zone_group_state(r.get("ZoneGroupState"), out)) {
+  if (!parse_zone_group_state(r.out["ZoneGroupState"], out)) {
     if (error != nullptr)
       *error = "GetZoneGroupState: no ZoneGroups in reply";
     return false;

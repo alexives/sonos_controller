@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
 #include <utility>
@@ -35,6 +36,13 @@ struct GenaEvent {
         return p.second;
     return "";
   }
+  // The same without a copy: the event does not have it after that.
+  std::string take_property(const std::string &name) {
+    for (auto &p : this->properties)
+      if (p.first == name)
+        return std::move(p.second);
+    return "";
+  }
   std::string change(const std::string &name, const std::string &channel = "") const {
     for (const auto &c : this->last_change)
       if (c.name == name && (channel.empty() || c.channel == channel))
@@ -48,7 +56,7 @@ void parse_notify_body(const std::string &body, GenaEvent &ev);
 
 class GenaClient {
  public:
-  using Callback = std::function<void(const GenaEvent &)>;
+  using Callback = std::function<void(GenaEvent &)>;
 
   // Opens the NOTIFY server. Port 0 picks a free port.
   bool start(uint16_t port = 0);
@@ -83,6 +91,7 @@ class GenaClient {
   size_t count() const { return this->subs_.size(); }
   std::vector<std::pair<std::string, Service>> subscriptions() const {
     std::vector<std::pair<std::string, Service>> out;
+    out.reserve(this->subs_.size());
     for (const auto &s : this->subs_)
       out.emplace_back(s.ip, s.service);
     return out;
@@ -100,7 +109,7 @@ class GenaClient {
 
   HttpServer server_;
   std::string callback_host_;
-  std::vector<Sub> subs_;
+  std::deque<Sub> subs_;  // 200 of them in one block are too large for a chip with no PSRAM
   uint32_t next_path_ = 1;
 };
 

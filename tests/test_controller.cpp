@@ -136,6 +136,12 @@ struct Rig {
     return c;
   }
 
+  // One household of `players` rooms, with room lists as large as real ones.
+  explicit Rig(int players) : ctl(config()) {
+    net.options.full_topology = true;
+    fake::add_large(net, players, 1);
+    begin();
+  }
   Rig() : ctl(config()) {
     net.add(K, "10.0.0.1", "\xF0\x9F\x8D\xB3 Kitchen", H1).volume = 20;
     net.add(B, "10.0.0.2", "Bath", H1).coordinator = K;
@@ -153,6 +159,9 @@ struct Rig {
     net.set_favorites(H1, favorites());
     net.set_favorites(H2, {{"FV:2/1", "Office radio", "x-sonosapi-stream:o1"}});
     net.set_alarms(H1, {{"11", "07:00:00", B}});
+    begin();
+  }
+  void begin() {
     net.start();
     set_http_route_for_test([this](std::string &host, uint16_t &port) {
       this->asked[host]++;
@@ -1631,6 +1640,31 @@ void test_hidden_rooms_at_once() {
   CHECK(!r.room(K).hidden && !r.group(K).hidden);
 }
 
+// All that an event with a new room list takes: the message, its text, the
+// parsed list and the new layout. One group of all rooms is the worst case.
+void test_ram_regroup() {
+  Rig r(32);
+  const std::string lead = r.net.alive()[0].first, last = r.net.alive()[31].first;
+  for (const auto &p : r.net.alive())
+    r.net.with(p.first, [&](fake::Speaker &s) { s.coordinator = lead; });
+  r.boot();
+  CHECK(r.group(lead).members.size() == 32);
+  r.net.leave(last);
+  Used u{};
+  CHECK(r.until([&](const State &s) {
+    if (s.group(last) != nullptr)
+      return true;
+    const Used step = measure([&] { r.step(); });
+    u.largest = std::max(u.largest, step.largest);
+    u.peak = std::max(u.peak, step.peak);
+    return false;
+  }));
+  CHECK(r.group(lead).members.size() == 31);
+  printf("    32 rooms: %zu/%ld bytes (largest block/peak)\n", u.largest, u.peak);
+  // The message is 16 KB after the filter, and is read in steps of 4 KB.
+  CHECK(u.largest < 20000 && u.peak < 48000);
+}
+
 // The log and "group all" copy no list of rooms or groups.
 void test_ram_log_and_group_all() {
   Controller ctl(Rig::config());
@@ -1653,6 +1687,7 @@ const Test TESTS[] = {
     {"ram_view", test_ram_view},
     {"view", test_view},
     {"hidden_rooms_at_once", test_hidden_rooms_at_once},
+    {"ram_regroup", test_ram_regroup},
     {"ram_log_and_group_all", test_ram_log_and_group_all},
     {"start", test_start},
     {"no_speakers_then_one", test_no_speakers_then_one},

@@ -91,6 +91,8 @@ static void test_notify() {
   CHECK(ev.change("Volume", "LF") == "100");
   CHECK(ev.change("Mute") == "0");
   CHECK(ev.property("GroupVolume") == "40");
+  CHECK(ev.take_property("GroupVolume") == "40" && ev.property("GroupVolume").empty());
+  CHECK(ev.take_property("GroupMute").empty() && ev.property("GroupMute").empty());
   // AVTransport: metadata is DIDL escaped twice.
   std::string av =
       "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property><LastChange>"

@@ -39,7 +39,8 @@ void parse_notify_body(const std::string &body, GenaEvent &ev) {
         // <Event><InstanceID val="0"><TransportState val="PLAYING"/>...</InstanceID></Event>
         XmlElement inst;
         if (xml_first(value, "InstanceID", inst)) {
-          for (const auto &c : xml_children(inst.inner))
+          XmlElement c;
+          for (size_t at = 0; xml_next_child(inst.inner, c, at);)
             ev.last_change.push_back({c.name, c.attr("val"), c.attr("channel")});
         }
       }
@@ -150,7 +151,7 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
         return zone_group_filter();
     return nullptr;
   };
-  this->server_.poll(timeout_ms, [&](const HttpRequest &req) {
+  this->server_.poll(timeout_ms, [&](HttpRequest &req) {
     if (req.method != "NOTIFY")
       return 405;
     std::string sid = req.headers.count("sid") ? req.headers.at("sid") : "";
@@ -165,6 +166,7 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
       ev.size = req.received;
       ev.kept = req.body.size();
       parse_notify_body(req.body, ev);
+      std::string().swap(req.body);  // on_event() can need the RAM
       if (on_event)
         on_event(ev);
       return 200;

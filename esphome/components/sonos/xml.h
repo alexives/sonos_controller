@@ -35,7 +35,12 @@ bool xml_first(std::string_view doc, std::string_view name, XmlElement &out);
 // Text of the first element with local name `name`; empty if none.
 std::string xml_text(std::string_view doc, std::string_view name);
 
-// The direct child elements of a fragment (for example an element's inner).
+// The next direct child element of a fragment (for example an element's inner)
+// at or after `pos`. Moves `pos` past its end tag. One at a time, because the
+// attributes of all of them take far more RAM than their text.
+bool xml_next_child(std::string_view fragment, XmlElement &out, size_t &pos);
+
+// All of them.
 std::vector<XmlElement> xml_children(std::string_view fragment);
 
 }  // namespace sonos_core
