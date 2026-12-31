@@ -43,6 +43,7 @@ COVERAGE_FLAGS = [
 async def to_code(config):
     if config["psram"]:
         cg.add_define("USE_PSRAM")
+    request_log_listener()  # for a test that reads the log
     if config["real_parts"]:
         cg.add_build_flag("-DTEST_REAL_SETTINGS")
         # They read what comes from the network. Not "undefined" too: JPEGDEC
