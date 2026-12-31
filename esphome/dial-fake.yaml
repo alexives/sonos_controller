@@ -15,5 +15,11 @@ packages:
 esphome:
   build_path: build/dial-fake
 
-sonos:
-  fake_network: ${fake_host}
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [sonos_fake]
+
+sonos_fake:
+  host: ${fake_host}

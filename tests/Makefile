@@ -16,6 +16,7 @@
 # TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
 # quarantined ones too.
 CORE := ../esphome/components/sonos
+FAKE := ../esphome/components/sonos_fake
 CXX := clang++
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
 WARN := -Wall -Wextra -Wno-unused-parameter
@@ -30,7 +31,7 @@ DELAY ?= 0
 HOUSEHOLDS ?= 2
 # SCALE=<players in each household> <ms before each reply> <ms that a speaker waits>
 SCALE ?= 32 20 15000
-PROGRAMS := test_core test_discovery test_http test_controller
+PROGRAMS := test_core test_discovery test_http test_controller test_fake_network
 # The recordings are private; the fixtures are made from them.
 RECORDED := $(if $(wildcard fixtures/*.xml),fixtures) $(if $(wildcard replies/*.xml),replies)
 
@@ -41,8 +42,12 @@ check:
 define MODE
 build/$(1)/core_%.o: $(CORE)/%.cpp $(wildcard $(CORE)/*.h) Makefile | build/$(1)
 	$$(CXX) -std=c++17 -g $$(WARN) $$(FLAGS_$(1)) -I$(CORE) -c $$< -o $$@
+build/$(1)/fake_network.o: $(FAKE)/fake_network.cpp $(FAKE)/fake_network.h $(wildcard $(CORE)/*.h) Makefile | build/$(1)
+	$$(CXX) -std=c++17 -g $$(WARN) $$(FLAGS_$(1)) -I$(CORE) -I.. -c $$< -o $$@
+build/$(1)/test_fake_network.o: $(FAKE)/fake_network.h
+build/$(1)/test_fake_network: build/$(1)/fake_network.o
 build/$(1)/%.o: %.cpp $(wildcard $(CORE)/*.h) $(wildcard *.h) Makefile | build/$(1)
-	$$(CXX) -std=c++17 -g $$(WARN) $$(FLAGS_$(1)) -I$(CORE) -c $$< -o $$@
+	$$(CXX) -std=c++17 -g $$(WARN) $$(FLAGS_$(1)) -I$(CORE) -I$(FAKE) -I.. -c $$< -o $$@
 build/$(1)/test_%: build/$(1)/test_%.o build/$(1)/fake_sonos.o $(patsubst $(CORE)/%.cpp,build/$(1)/core_%.o,$(SRCS))
 	$$(CXX) $$(FLAGS_$(1)) -pthread -o $$@ $$^
 build/$(1):
@@ -56,6 +61,7 @@ asan tsan: %: $(foreach p,$(PROGRAMS),build/%/$(p))
 	./build/$@/test_discovery
 	./build/$@/test_http $(TEST)
 	./build/$@/test_controller $(TEST)
+	./build/$@/test_fake_network
 
 # Only what is in git counts here, so that CI measures the same.
 coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
@@ -64,6 +70,7 @@ coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
 	LLVM_PROFILE_FILE=build/coverage/discovery.profraw ./build/coverage/test_discovery
 	LLVM_PROFILE_FILE=build/coverage/http.profraw ./build/coverage/test_http
 	LLVM_PROFILE_FILE=build/coverage/controller.profraw ./build/coverage/test_controller
+	LLVM_PROFILE_FILE=build/coverage/fake_network.profraw ./build/coverage/test_fake_network
 	python3 coverage.py $(CXX) $(COVERAGE_ARGS)
 
 # The core is not in it: it only pretends to be the speakers.

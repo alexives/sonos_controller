@@ -4,7 +4,6 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
-#include <cstdio>
 #include <cstring>
 #ifdef USE_HOST
 #include <thread>
@@ -45,43 +44,6 @@ void SonosComponent::setup() {
 #endif
 }
 
-#ifdef SONOS_FAKE_NETWORK
-// A setter, so it runs before anything makes the controller.
-void SonosComponent::set_fake_network(const std::string &host) {
-  static const uint16_t CONTROL_PORT = 20000;
-  this->config_.listen_ssdp = false;
-  // 10.0.<household>.<player> is port 20000 + 100 * (household - 1) + player.
-  core::set_http_route_for_test([host](std::string &to, uint16_t &port) {
-    // Only that port: the computer can have the address of a fake speaker.
-    if (to == host && port == CONTROL_PORT)
-      return true;
-    unsigned house = 0, player = 0;
-    if (sscanf(to.c_str(), "10.0.%u.%u", &house, &player) != 2 || house < 1 || house > 9 || player < 1 || player > 99)
-      return false;
-    to = host;
-    port = static_cast<uint16_t>(CONTROL_PORT + 100 * (house - 1) + player);
-    return true;
-  });
-  this->controller().set_discover_for_test([host] {
-    std::vector<core::DiscoveredPlayer> out;
-    core::HttpResponse resp;
-    std::string error;
-    if (!core::http_request(host, CONTROL_PORT, "GET", "/players", {}, "", resp, 4000, &error)) {
-      ESP_LOGW(TAG, "No fake speakers: %s", error.c_str());
-      return out;
-    }
-    // A line for each one: "<address> <uuid>".
-    for (size_t pos = 0, end; (end = resp.body.find('\n', pos)) != std::string::npos; pos = end + 1) {
-      const std::string line = resp.body.substr(pos, end - pos);
-      const size_t space = line.find(' ');
-      if (space != std::string::npos)
-        out.push_back({line.substr(0, space), line.substr(space + 1), ""});
-    }
-    return out;
-  });
-}
-#endif
-
 void SonosComponent::loop() {
   if (this->controller_ == nullptr)
     return;
@@ -103,9 +65,6 @@ void SonosComponent::dump_config() {
                 "  Task stack: %" PRIu32 " bytes",
                 this->config_.discovery_interval_ms / 1000, this->config_.event_port,
                 this->config_.poll_interval_ms / 1000, this->config_.offline_after_ms / 1000, this->task_stack_size_);
-#ifdef SONOS_FAKE_NETWORK
-  ESP_LOGW(TAG, "  TEST BUILD: fake speakers only");
-#endif
 }
 
 void SonosComponent::task_trampoline(void *arg) {

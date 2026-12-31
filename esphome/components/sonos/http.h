@@ -11,7 +11,7 @@
 #include <vector>
 
 // The hooks for fake speakers: in the tests on a computer, and on a chip only
-// with `fake_network:` in the YAML. No normal or release build has them.
+// with the sonos_fake component. No normal or release build has them.
 #if !defined(ESP_PLATFORM) || defined(SONOS_FAKE_NETWORK)
 #define SONOS_TEST_HOOKS
 #endif

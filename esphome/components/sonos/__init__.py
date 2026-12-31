@@ -19,7 +19,6 @@ CONF_EVENT_PORT = "event_port"
 CONF_POLL_INTERVAL = "poll_interval"
 CONF_TASK_STACK_SIZE = "task_stack_size"
 CONF_OFFLINE_AFTER = "offline_after"
-CONF_FAKE_NETWORK = "fake_network"
 
 sonos_ns = cg.esphome_ns.namespace("sonos")
 SonosComponent = sonos_ns.class_("SonosComponent", cg.Component)
@@ -62,9 +61,6 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_TASK_STACK_SIZE, default=16384): cv.int_range(
             min=8192, max=65536
         ),
-        # Test builds only: the address of the computer that runs
-        # tests/fake_speakers.cpp. No real speaker is found or contacted.
-        cv.Optional(CONF_FAKE_NETWORK): cv.ipv4address,
         **{
             cv.Optional(name): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(ChangeTrigger)}
@@ -83,9 +79,6 @@ async def to_code(config):
     cg.add(var.set_poll_interval(config[CONF_POLL_INTERVAL]))
     cg.add(var.set_offline_after(config[CONF_OFFLINE_AFTER]))
     cg.add(var.set_task_stack_size(config[CONF_TASK_STACK_SIZE]))
-    if CONF_FAKE_NETWORK in config:
-        cg.add_build_flag("-DSONOS_FAKE_NETWORK")
-        cg.add(var.set_fake_network(str(config[CONF_FAKE_NETWORK])))
     for name, kind in TRIGGERS.items():
         for conf in config.get(name, []):
             trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var, getattr(Change, kind))

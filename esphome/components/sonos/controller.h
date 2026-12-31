@@ -65,9 +65,10 @@ class Controller {
   void set_callback_host(const std::string &ip) { this->gena_.set_callback_host(ip); }
 
 #ifdef SONOS_TEST_HOOKS
-  // Tests give the players here, in place of mDNS and SSDP.
+  // Tests give the players here, in place of mDNS and SSDP. Before start().
   void set_discover_for_test(std::function<std::vector<DiscoveredPlayer>()> fn) {
     this->discover_for_test_ = std::move(fn);
+    this->cfg_.listen_ssdp = false;
   }
 #endif
 
