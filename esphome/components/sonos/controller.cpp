@@ -585,6 +585,18 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
       return false;
     }
   }
+  // After a change of addresses, a speaker of another household can answer at
+  // the one that is known for this household.
+  bool own = false, other = false;
+  for (const auto &r : list.rooms) {
+    const std::string hh = this->household_of_(r.uuid);
+    own |= hh == household;
+    other |= !hh.empty() && hh != household;
+  }
+  if (other && !own) {
+    this->log_(LogLevel::WARN, "Topology from %s is of another household", ip.c_str());
+    return false;
+  }
   const bool same = this->topology_.count(household) != 0 && same_layout(this->topology_[household], list);
   // All or nothing: the old list stays with the old state.
   if (!same && !this->layout_fits_(household, list)) {
@@ -611,6 +623,16 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
         !was->boot_seq.empty() && !r.boot_seq.empty() && was->boot_seq != r.boot_seq;
     if (restarted) {
       this->log_(LogLevel::INFO, "%s restarted", r.name.c_str());
+      this->recover_[r.uuid] = Recovery{};
+    }
+    // The subscriptions are known by address: the ones on both addresses can
+    // belong to another speaker now. A speaker drops them when its next event
+    // is refused.
+    if (was->ip != r.ip) {
+      this->log_(LogLevel::INFO, "%s moved from %s to %s", r.name.c_str(), was->ip.c_str(), r.ip.c_str());
+      for (const auto &sub : this->gena_.subscriptions())
+        if (sub.first == was->ip || sub.first == r.ip)
+          this->gena_.unsubscribe(sub.first, sub.second, false);
       this->recover_[r.uuid] = Recovery{};
     }
     // An offline room gets no recovery until it answers: ask it at once.
@@ -892,12 +914,16 @@ bool Controller::read_group_(const std::string &coord, const std::string &ip) {
   }
   if (ra_ok) {
     // A poll does not tell a snooze apart: keep what events said.
-    bool snooze = false;
+    bool snooze = false, other = false;
     {
       std::lock_guard<std::mutex> g(this->lock_);
       const GroupState *gs = this->state_.group(coord);
-      snooze = ra.running && gs != nullptr && gs->snooze_running;
+      // The events between two alarms can get lost.
+      other = ra.running && gs != nullptr && gs->alarm_running && gs->alarm.id != ra.alarm_id;
+      snooze = ra.running && !other && gs != nullptr && gs->snooze_running;
     }
+    if (other)
+      this->set_alarm_running_(coord, ip, false, false);
     this->set_alarm_running_(coord, ip, ra.running, snooze);
   }
   return complete;

@@ -616,7 +616,122 @@ void test_alarm() {
   CHECK(r.until([](const State &s) { return !s.group(K)->alarm_running; }));
 }
 
+// The events between two alarms got lost: the full read finds the new one.
+void test_next_alarm() {
+  Rig r;
+  r.net.set_alarms(H1, {{"11", "07:00:00", B}, {"12", "08:30:00", D}});
+  r.boot();
+  r.net.start_alarm(D, "11");
+  CHECK(r.until([](const State &s) { return s.group(D)->alarm.id == "11"; }));
+  r.changes.clear();
+  r.net.with(D, [](fake::Speaker &s) { s.alarm_id = "12"; });
+  r.advance(300000);
+  r.step();
+  GroupState g = r.group(D);
+  CHECK(g.alarm_running && g.alarm.id == "12" && g.alarm.start_time == "08:30:00" && g.alarm.room_label == "Den");
+  CHECK(r.changed(Change::ALARM_ENDED, D) && r.changed(Change::ALARM_STARTED, D));
+  // The same alarm again is no change.
+  r.changes.clear();
+  r.advance(300000);
+  r.step();
+  CHECK(r.group(D).alarm.id == "12" && !r.changed(Change::ALARM_ENDED, D) && !r.changed(Change::ALARM_STARTED, D));
+}
+
+// ---- Addresses ----
+
+// The router gives a speaker another address. It keeps its subscriptions.
+void test_events_after_move() {
+  Rig r;
+  r.boot();
+  const size_t subscriptions = r.ctl.subscription_count();
+  r.net.set_ip(D, "10.0.0.33");
+  r.net.send_topology(H1);
+  r.settle();
+  CHECK(r.room(D).ip == "10.0.0.33" && r.room(D).online);
+  r.asked.clear();
+  r.net.set_volume(D, 61);
+  r.net.play_queue(D, {{"New", "Ann", "LP", "x-sonos-http:9"}}, 0);
+  r.ctl.set_crossfade(D, true);
+  r.settle();
+  CHECK(r.room(D).volume == 61 && r.group(D).title == "New" && r.group(D).crossfade);
+  CHECK(r.asked["10.0.0.3"] == 0);
+  CHECK(r.ctl.subscription_count() == subscriptions);
+}
+
+// Two rooms swap their addresses: each one keeps its own state and events.
+void test_address_swap() {
+  Rig r;
+  r.boot();
+  r.net.swap_ips(D, B);
+  r.net.send_topology(H1);
+  r.settle();
+  CHECK(r.room(D).ip == "10.0.0.2" && r.room(B).ip == "10.0.0.3");
+  CHECK(r.room(D).volume == 20 && r.room(B).volume == 40);
+  r.net.set_volume(D, 61);
+  r.net.set_volume(B, 72);
+  r.settle();
+  CHECK(r.room(D).volume == 61 && r.room(B).volume == 72);
+  r.net.play_queue(D, {{"New", "Ann", "LP", "x-sonos-http:9"}}, 0);
+  r.settle();
+  CHECK(r.group(D).title == "New" && r.group(K).title == "First");
+}
+
+// The same with the speakers that send the room lists of two households.
+void test_address_swap_households() {
+  Rig r;
+  r.boot();
+  r.net.swap_ips(B, O);  // B is the first in the player list, so H1 is read from it
+  // The one that has the address of B now is asked for the room list of H1.
+  r.net.send_topology(H2);
+  r.net.send_topology(H1);
+  r.settle();
+  // The favorites can be the ones of the other household until the next full read.
+  auto apart = [&] {
+    return r.ctl.snapshot().rooms.size() == 5 && r.room(K).household_id == H1 && r.room(B).household_id == H1 &&
+           r.room(O).household_id == H2;
+  };
+  CHECK(apart());
+  r.advance(300000);
+  r.step();
+  r.settle();
+  CHECK(apart() && r.room(B).ip == "10.0.0.7" && r.room(O).ip == "10.0.0.2");
+  State s = r.ctl.snapshot();
+  CHECK(s.favorites_for(K).size() == 6 && s.favorites_for(O).size() == 1);
+  r.net.set_volume(B, 61);
+  r.net.set_volume(O, 72);
+  r.net.rename(O, "Study");
+  r.settle();
+  CHECK(apart() && r.room(B).volume == 61 && r.room(O).volume == 72 && r.room(O).label == "Study");
+}
+
+// Two rooms have swapped their addresses, and no room list has said so yet.
+void test_command_after_swap() {
+  Rig r;
+  r.boot();
+  r.net.swap_ips(D, B);
+  r.ctl.set_room_volume(D, 5);
+  r.settle();
+  CHECK(r.net.get(D).volume == 5 || !r.failure(D).empty());
+  CHECK(r.net.get(B).volume == 40);
+}
+
 // ---- Lost events ----
+
+// A speaker that got no reply sends the event again, after a newer one.
+void test_old_event_last() {
+  Rig r;
+  r.net.options.event_late_ms = 300;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.event_fault = fake::EventFault::OVERTAKEN;
+    s.faulty_events = 1;
+  });
+  r.net.set_volume(D, 61);
+  r.net.set_volume(D, 72);
+  CHECK(r.until([](const State &s) { return s.room(D)->volume == 72; }));
+  r.settle();
+  CHECK(r.room(D).volume == 72);
+}
 
 void test_renewal() {
   Rig r;
@@ -2991,6 +3106,13 @@ const Test TESTS[] = {
     {"favorites_event", test_favorites_event},
     {"favorites_change_in_read", test_favorites_change_in_read},
     {"alarm", test_alarm},
+    {"next_alarm", test_next_alarm},
+    {"events_after_move", test_events_after_move},
+    {"address_swap", test_address_swap},
+    {"address_swap_households", test_address_swap_households},
+    {"command_after_swap", test_command_after_swap,
+     "a command goes to the address that the room had, so another room obeys it"},
+    {"old_event_last", test_old_event_last, "an old event that comes after a newer one is believed"},
     {"renewal", test_renewal},
     {"renewal_command", test_renewal_command},
     {"renewal_event", test_renewal_event},
