@@ -10,6 +10,7 @@ UI_TEST(settings_sign_in) {
   d.start();
   CHECK(d.settings.password().size() == 12);
   CHECK(d.web.request({.url = "/api/state"}).status == 401);
+  CHECK(d.web.request({.url = "/api/state", .headers = {{"Cookie", "sonos_panel=wrong"}}}).status == 401);
   auto r = d.web.request({.method = "POST", .url = "/login", .body = "password=wrong"});
   CHECK(r.status == 401 && r.header("Set-Cookie").empty());
   r = d.web.request({.method = "POST", .url = "/login", .body = "password=" + d.settings.password(), .parts = {3}});
@@ -23,6 +24,15 @@ UI_TEST(settings_sign_in) {
   Device again(KEEP);
   again.start();
   CHECK(again.settings.password() == d.settings.password());
+}
+
+// The first request on a Dial waits for the main loop, which makes the reply.
+UI_TEST(settings_dial_first_state) {
+  Device d;
+  d.settings.set_dial(true);
+  d.start();
+  auto r = d.request({.url = "/api/state", .headers = {{"Cookie", d.cookie()}}});
+  CHECK(r.status == 200 && !r.body.empty() && r.body.front() == '{' && r.body.back() == '}');
 }
 
 }  // namespace
