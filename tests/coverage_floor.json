@@ -5,6 +5,8 @@
   "didl.cpp": 99,
   "discovery.cpp": 98,
   "discovery.h": 99,
+  "favorite_order.cpp": 99,
+  "favorite_order.h": 99,
   "gena.cpp": 99,
   "gena.h": 99,
   "http.cpp": 98,

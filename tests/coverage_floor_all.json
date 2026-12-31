@@ -5,6 +5,8 @@
   "sonos/didl.cpp": 99,
   "sonos/discovery.cpp": 98,
   "sonos/discovery.h": 99,
+  "sonos/favorite_order.cpp": 99,
+  "sonos/favorite_order.h": 99,
   "sonos/gena.cpp": 99,
   "sonos/gena.h": 99,
   "sonos/http.cpp": 98,
