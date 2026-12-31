@@ -2,7 +2,7 @@
 // Every player is a room of its own, so each one has all its subscriptions.
 //
 //   test_scale [players in each household] [ms before each reply]
-//              [ms that a speaker waits to deliver an event]
+//              [ms that a speaker waits to deliver an event] [1: only one room]
 //
 // Not part of `make check`: it takes a while, and its numbers matter more
 // than a pass. A real speaker waits 15 s, then sends the event once more or
@@ -244,11 +244,59 @@ void run(int players, int reply_ms, int event_ms) {
   CHECK(r.ctl.subscription_count() == 2 * (3 * n + 3) && r.net.subscriptions() == r.ctl.subscription_count());
 }
 
+// A device that follows one room of them.
+// real time: this program measures, and is no test
+void run_one(int players, int reply_ms, int event_ms) {
+  printf("One room of 2 x %d players, %d ms before each reply\n", players, reply_ms);
+  Scale r(players, reply_ms, event_ms);
+  const std::string room = r.uuids[0];
+  r.ctl.follow_room(room);
+  const int64_t t0 = real_ms();
+  int64_t t = r.until([&](const State &s) { return s.group(room) != nullptr && s.group(room)->title == "First"; });
+  printf("    the room is complete after %lld ms\n", static_cast<long long>(t));
+  CHECK(t >= 0);
+  CHECK(r.until([&](const State &) { return r.ctl.subscription_count() == 6 && r.reads > 0; }) >= 0);
+  r.settle();
+  r.report("start", real_ms() - t0);
+  State s = r.ctl.snapshot();
+  CHECK(s.rooms.size() == 1 && s.groups.size() == 1 && s.favorites.size() == 20 && r.net.subscriptions() == 6);
+
+  r.net.play_track(room, 1);
+  CHECK(r.until([&](const State &x) { return x.group(room)->title == "Second"; }) >= 0);
+  r.settle();
+  r.report("a song starts", 0);
+
+  // The full read, and a command that arrives just after it starts.
+  const size_t before = r.reads;
+  g_skip += 300000;
+  t = real_ms();
+  std::thread person([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    r.ctl.pause(room);
+  });
+  const int64_t paused = r.until([&](const State &x) { return x.group(room)->play_state == PlayState::PAUSED; });
+  person.join();
+  r.read_all(before);
+  r.report("full read every 5 minutes", real_ms() - t);
+  printf("    a pause at its start took %lld ms\n", static_cast<long long>(paused));
+  CHECK(paused >= 0);
+
+  // Ten minutes at rest, 5 s at a time.
+  t = real_ms();
+  for (int i = 0; i < 120; i++) {
+    g_skip += 5000;
+    r.step();
+  }
+  r.settle();
+  r.report("ten minutes", real_ms() - t);
+  CHECK(r.net.subscriptions() == 6);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   auto arg = [&](int i, int fallback) { return argc > i ? atoi(argv[i]) : fallback; };
-  run(arg(1, 32), arg(2, 20), arg(3, 5000));
+  (arg(4, 0) == 1 ? run_one : run)(arg(1, 32), arg(2, 20), arg(3, 5000));
   return test_result();
 }

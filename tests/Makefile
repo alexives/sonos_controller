@@ -6,7 +6,8 @@
 #   make -C tests asan        with address and undefined-behavior checks
 #   make -C tests tsan        with data race checks
 #   make -C tests coverage    a table, and build/coverage/index.html
-#   make -C tests scale       measures two households of 32 players; not in check
+#   make -C tests scale       measures two households of 32 players; not in check.
+#                             SCALE="32 20 5000 1": a device that follows one room
 #   make -C tests chaos       many random things at once with 2 x 32 players: new seeds until
 #                             it is stopped. make check runs a short one. CHAOS="<players>
 #                             <seconds> <first seed>", and SANITIZER=tsan for data races
