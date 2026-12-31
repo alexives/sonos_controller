@@ -175,14 +175,14 @@ UI_TEST(art_hold) {
   CHECK(on == 2 && off == 2 && !held);
   CHECK((held_at == std::vector<bool>{false, true, true}));
 
-  // Not now: no download, and the next try after an hour.
+  // Not now: no download, and the next try after a minute.
   busy = true;
   d.favorites({SLOW});
   CHECK(d.soon([&] { return on == 3 && !Peek::running(d.art); }));
   busy = false;
-  d.later(120000);
+  d.later(50000);
   CHECK(on == 3 && off == 2 && web.requests().size() == 3 && !d.has(SLOW));
-  d.later(60 * 60 * 1000);
+  d.later(10000);
   CHECK(d.soon([&] { return d.art.favorite(SLOW) != nullptr; }));
   CHECK(on == 4 && off == 3);
 }

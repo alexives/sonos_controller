@@ -6,13 +6,13 @@
 #include <string>
 #include <vector>
 
-#include <esp_http_client.h>
 #include <esp_partition.h>
 
 #include "esphome/components/lvgl/lvgl_esphome.h"
 #include "esphome/core/component.h"
 
 #include "art_decode.h"
+#include "art_http.h"
 
 namespace esphome::dial_art {
 
@@ -41,12 +41,13 @@ class DialArt : public Component {
 
   // While somebody uses the Dial no favorite download starts: a flash write
   // stops the screen for a moment.
-  // One that runs stops, and starts again later.
+  // One that runs stops at once, and starts again later: the Sonos task waits
+  // for it (set_hold), and with it what the user asked for.
   void set_in_use(bool on);
 
   // Called with true before a favorite downloads and with false after, on the
   // download task: stops what else needs much RAM (the Sonos task). False =
-  // not now.
+  // not now. More than once for a download that is redirected.
   void set_hold(std::function<bool(bool)> hold) { this->hold_ = std::move(hold); }
 
   // Called after any picture changes.
@@ -73,10 +74,15 @@ class DialArt : public Component {
   // On the download task.
   static void task_(void *arg);
   bool run_(std::string &error);
-  esp_http_client_handle_t open_(std::string &error);
-  int read_(esp_http_client_handle_t client, uint8_t *buf, int len);
-  bool decode_stream_(const dial_art_core::OutFn &out, std::string &error);
-  bool decode_https_(const dial_art_core::OutFn &out, std::string &error);
+  bool take_hold_();
+  void drop_hold_();
+  bool late_() const;
+  bool stop_() const { return this->cancel_ || this->late_(); }
+  void rest_();
+  bool load_(const dial_art_core::OutFn &out, std::string &error);
+  int read_(Request &request, uint8_t *buf, int len);
+  bool decode_stream_(Request &request, const dial_art_core::OutFn &out, std::string &error);
+  bool decode_https_(Request &request, const dial_art_core::OutFn &out, std::string &error);
   bool store_(const uint16_t *px, std::string &error);
 
   uint32_t background_{0};
@@ -88,6 +94,8 @@ class DialArt : public Component {
   uint16_t *home_px_{nullptr};
   lv_image_dsc_t home_dsc_{};
   bool home_ready_{false}, home_wanted_{false};
+  uint32_t home_at_{0};  // millis() of its next try
+  uint8_t home_failed_{0};
 
   std::vector<std::string> favorites_;
   std::map<uint32_t, uint32_t> retry_at_;  // hash -> millis() of the next try
@@ -98,11 +106,12 @@ class DialArt : public Component {
   bool running_{false};
   Job job_;                          // read by the task
   std::atomic<bool> done_{false}, cancel_{false};
-  bool ok_{false};                   // written by the task before done_
+  bool ok_{false}, busy_{false};     // written by the task before done_
   std::string error_;                // the same
   uint32_t started_{0};
   uint32_t scratch_at_{0};           // where the next download goes in the scratch area
-  uint32_t since_yield_{0};
+  bool held_{false};                 // the three are for the task alone
+  uint32_t load_from_{0}, rested_at_{0};
 
   std::vector<std::function<void()>> callbacks_;
   std::function<bool(bool)> hold_;

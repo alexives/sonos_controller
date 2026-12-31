@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstring>
 
-#include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -33,6 +32,13 @@ static_assert(SLOT_DATA + PIXEL_BYTES <= SLOT_SIZE);
 // decoder (38 KB) and the picture, with a margin for the rest.
 static const size_t MIN_FREE = 75 * 1024;
 static const uint32_t RETRY_MS = 60 * 60 * 1000;
+// The Sonos task did not stop for a favorite: it has much to do.
+static const uint32_t BUSY_MS = 60 * 1000;
+// The home art again after a failure: some errors pass, others stay.
+static const uint32_t HOME_RETRY_MS[] = {30 * 1000, 2 * 60 * 1000, 10 * 60 * 1000};
+// The longest time for a picture, from the first connection on. Measured on a
+// Dial: a PNG of 4096 x 4096 pixels takes 42 s to decode.
+static const uint32_t LOAD_MS = 60 * 1000;
 
 struct SlotHeader {
   uint32_t magic;
@@ -130,6 +136,8 @@ void DialArt::set_home(const std::string &url) {
   this->home_url_ = url;
   this->home_ready_ = false;
   this->home_wanted_ = !url.empty() && this->home_px_ != nullptr;
+  this->home_at_ = millis();
+  this->home_failed_ = 0;
   if (this->running_)
     this->cancel_ = true;  // an older home art, or a favorite: this one goes first
 }
@@ -160,12 +168,12 @@ void DialArt::loop() {
   }
   if (!network::is_connected())
     return;
-  if (this->home_wanted_) {
+  const uint32_t now = millis();
+  if (this->home_wanted_ && static_cast<int32_t>(now - this->home_at_) >= 0) {
     this->home_wanted_ = false;
     this->start_({this->home_url_, 0, -1});
     return;
   }
-  const uint32_t now = millis();
   if (this->in_use_ || this->part_ == nullptr || this->favorites_.empty() ||
       static_cast<int32_t>(now - this->next_favorite_) < 0)
     return;
@@ -205,10 +213,12 @@ void DialArt::start_(Job job) {
   // The task goes away after each download: its stack is RAM too.
   if (xTaskCreate(&DialArt::task_, "dial_art", 10240, this, 1, nullptr) != pdPASS) {
     ESP_LOGW(TAG, "No memory for the download task");
-    if (this->job_.slot >= 0)
+    if (this->job_.slot >= 0) {
       this->next_favorite_ = millis() + 60000;
-    else
-      this->set_timeout("home", 5000, [this]() { this->home_wanted_ = !this->home_url_.empty() && !this->home_ready_; });
+    } else {
+      this->home_wanted_ = true;
+      this->home_at_ = millis() + 5000;
+    }
     return;
   }
   this->running_ = true;
@@ -226,10 +236,19 @@ void DialArt::finish_() {
              (unsigned) (heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) / 1024),
              (unsigned) (largest_block() / 1024));
   } else {
-    ESP_LOGW(TAG, "%s failed after %u ms: %s (%.80s)", home ? "Home art" : "Favorite art", (unsigned) ms,
-             this->error_.c_str(), this->job_.url.c_str());
-    if (!home)
-      this->retry_at_[this->job_.hash] = millis() + RETRY_MS;
+    // The server only: the rest of an address can have a password or a token.
+    Address at;
+    ESP_LOGW(TAG, "%s failed after %u ms: %s (%s)", home ? "Home art" : "Favorite art", (unsigned) ms,
+             this->error_.c_str(), parse_address(this->job_.url, at) ? at.host.c_str() : "no server");
+    if (!home) {
+      if (this->busy_)
+        this->next_favorite_ = millis() + BUSY_MS;
+      else
+        this->retry_at_[this->job_.hash] = millis() + RETRY_MS;
+    } else if (this->home_failed_ < std::size(HOME_RETRY_MS)) {
+      this->home_wanted_ = true;
+      this->home_at_ = millis() + HOME_RETRY_MS[this->home_failed_++];
+    }
   }
   if (home) {
     this->home_ready_ = this->ok_ && this->job_.url == this->home_url_;
@@ -247,20 +266,38 @@ void DialArt::task_(void *arg) {
   auto *self = static_cast<DialArt *>(arg);
   {
     std::string error;
-    const bool hold = self->job_.slot >= 0 && self->hold_ != nullptr;
-    bool ok = false;
-    if (hold && !self->hold_(true)) {
-      error = "the Sonos task is busy";
-    } else {
-      ok = self->run_(error);
-      if (hold)
-        self->hold_(false);
-    }
-    self->ok_ = ok;
+    self->busy_ = false;
+    self->load_from_ = self->rested_at_ = millis();
+    self->ok_ = self->run_(error);
+    self->drop_hold_();
     self->error_ = std::move(error);
   }
   self->done_ = true;
   vTaskDelete(nullptr);
+}
+
+// Only a favorite needs it. False: not now.
+bool DialArt::take_hold_() {
+  if (this->job_.slot < 0 || this->hold_ == nullptr)
+    return true;
+  this->held_ = this->hold_(true);
+  return this->held_;
+}
+
+void DialArt::drop_hold_() {
+  if (this->held_)
+    this->hold_(false);
+  this->held_ = false;
+}
+
+bool DialArt::late_() const { return millis() - this->load_from_ >= LOAD_MS; }
+
+// Decoding is work without a wait: let the idle task run.
+void DialArt::rest_() {
+  if (millis() - this->rested_at_ < 50)
+    return;
+  vTaskDelay(1);
+  this->rested_at_ = millis();
 }
 
 bool DialArt::run_(std::string &error) {
@@ -272,10 +309,9 @@ bool DialArt::run_(std::string &error) {
     px = static_cast<uint16_t *>(heap_caps_malloc(PIXEL_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     return px;
   };
-  // Over HTTPS, TLS and a decoder do not fit in RAM together: those files go
-  // to flash first. The speakers' own art is plain HTTP.
-  const bool https = this->job_.url.rfind("https://", 0) == 0;
-  bool ok = https ? this->decode_https_(out, error) : this->decode_stream_(out, error);
+  bool ok = this->load_(out, error);
+  if (!ok && this->late_() && !this->busy_)
+    error = "it took longer than 60 s";
   if (ok && this->job_.slot >= 0)
     ok = this->store_(px, error);
   heap_caps_free(px);
@@ -297,89 +333,75 @@ static std::string request_url(std::string url) {
   return url.replace(at + 3, end == std::string::npos ? end : end - at - 3, "192");
 }
 
-esp_http_client_handle_t DialArt::open_(std::string &error) {
-  const std::string url = request_url(this->job_.url);
-  esp_http_client_config_t cfg{};
-  cfg.url = url.c_str();
-  cfg.timeout_ms = 8000;
-  cfg.crt_bundle_attach = esp_crt_bundle_attach;
-  cfg.buffer_size = 1536;
-  cfg.buffer_size_tx = 2048;  // the request line: art URLs reach 600 characters
-  esp_http_client_handle_t client = esp_http_client_init(&cfg);
-  if (client == nullptr) {
-    error = "no HTTP client";
-    return nullptr;
+bool DialArt::load_(const dial_art_core::OutFn &out, std::string &error) {
+  Address at;
+  if (!parse_address(request_url(this->job_.url), at)) {
+    error = "no HTTP address";
+    return false;
   }
   for (int hop = 0; hop < 5; hop++) {
-    const esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
-      error = std::string("connection: ") + esp_err_to_name(err);
-      break;
+    if (at.https && this->part_ == nullptr) {
+      error = "no flash partition for the download";
+      return false;
     }
-    if (esp_http_client_fetch_headers(client) < 0) {
-      error = "no reply";
-      break;
+    Request request([this]() { return this->stop_(); });
+    // The Sonos task goes on while the name is looked up: that wait cannot be
+    // stopped, and it needs little RAM.
+    this->drop_hold_();
+    if (!request.find(at, error) || this->cancel_)
+      return false;
+    if (!this->take_hold_()) {
+      error = "the Sonos task is busy";
+      this->busy_ = true;
+      return false;
     }
-    const int status = esp_http_client_get_status_code(client);
+    if (hop == 0)
+      this->load_from_ = millis();
+    const int status = request.get(at, error);
+    // Over HTTPS, TLS and a decoder do not fit in RAM together: those files go
+    // to flash first. The speakers' own art is plain HTTP.
     if (status == 200)
-      return client;
+      return at.https ? this->decode_https_(request, out, error) : this->decode_stream_(request, out, error);
+    if (status == 0)
+      return false;
     if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) {
       error = "HTTP " + std::to_string(status);
-      break;
+      return false;
     }
-    error = "too many redirects";
-    if (esp_http_client_set_redirection(client) != ESP_OK)
-      break;
-    esp_http_client_close(client);
+    Address next;
+    if (!redirect_address(at, request.location(), next)) {
+      error = "a redirect that it does not follow";
+      return false;
+    }
+    at = std::move(next);
   }
-  esp_http_client_cleanup(client);
-  return nullptr;
+  error = "too many redirects";
+  return false;
 }
 
-int DialArt::read_(esp_http_client_handle_t client, uint8_t *buf, int len) {
-  if (this->cancel_)
+int DialArt::read_(Request &request, uint8_t *buf, int len) {
+  if (this->stop_())
     return -1;
-  const int n = esp_http_client_read(client, reinterpret_cast<char *>(buf), len);
-  if (n == 0 && !esp_http_client_is_complete_data_received(client))
-    return -1;
-  // Decoding is work without a wait: let the idle task run.
-  this->since_yield_ += std::max(n, 0);
-  if (this->since_yield_ > 8192) {
-    this->since_yield_ = 0;
-    vTaskDelay(1);
-  }
-  return n;
+  this->rest_();
+  return request.read(buf, len);
 }
 
-bool DialArt::decode_stream_(const dial_art_core::OutFn &out, std::string &error) {
-  esp_http_client_handle_t client = this->open_(error);
-  if (client == nullptr)
-    return false;
-  const bool ok = dial_art_core::decode_art(
-      [this, client](uint8_t *buf, int len) { return this->read_(client, buf, len); }, out, SIZE, RADIUS,
-      this->background_, error);
-  esp_http_client_cleanup(client);
-  return ok;
+bool DialArt::decode_stream_(Request &request, const dial_art_core::OutFn &out, std::string &error) {
+  return dial_art_core::decode_art([&](uint8_t *buf, int len) { return this->read_(request, buf, len); }, out, SIZE,
+                                   RADIUS, this->background_, error);
 }
 
-bool DialArt::decode_https_(const dial_art_core::OutFn &out, std::string &error) {
-  if (this->part_ == nullptr) {
-    error = "no flash partition for the download";
-    return false;
-  }
+bool DialArt::decode_https_(Request &request, const dial_art_core::OutFn &out, std::string &error) {
   const uint32_t start = this->scratch_at_;
   uint32_t size = 0;
   {
-    esp_http_client_handle_t client = this->open_(error);
-    if (client == nullptr)
-      return false;
     uint8_t buf[1024];
     uint32_t erased = 0;
     bool ok = true;
     while (true) {
       // Full pieces, so that no write crosses the end of the area.
       int have = 0, n = 0;
-      while (have < static_cast<int>(sizeof buf) && (n = this->read_(client, buf + have, sizeof buf - have)) > 0)
+      while (have < static_cast<int>(sizeof buf) && (n = this->read_(request, buf + have, sizeof buf - have)) > 0)
         have += n;
       if (n < 0) {
         error = "the download stopped";
@@ -407,7 +429,7 @@ bool DialArt::decode_https_(const dial_art_core::OutFn &out, std::string &error)
       if (have < static_cast<int>(sizeof buf))
         break;
     }
-    esp_http_client_cleanup(client);
+    request.close();
     if (!ok)
       return false;
   }
@@ -416,16 +438,15 @@ bool DialArt::decode_https_(const dial_art_core::OutFn &out, std::string &error)
   uint32_t pos = 0;
   return dial_art_core::decode_art(
       [&](uint8_t *buf, int len) -> int {
-        if (this->cancel_)
+        if (this->stop_())
           return -1;
+        this->rest_();
         const uint32_t at = (start + pos) % SCRATCH_SIZE;
         const uint32_t n = std::min({static_cast<uint32_t>(len), size - pos, SCRATCH_SIZE - at});
         if (n == 0)
           return 0;
         if (esp_partition_read(this->part_, at, buf, n) != ESP_OK)
           return -1;
-        if ((pos / 8192) != ((pos + n) / 8192))
-          vTaskDelay(1);
         pos += n;
         return n;
       },
@@ -435,9 +456,15 @@ bool DialArt::decode_https_(const dial_art_core::OutFn &out, std::string &error)
 bool DialArt::store_(const uint16_t *px, std::string &error) {
   const uint32_t at = SCRATCH_SIZE + this->job_.slot * SLOT_SIZE;
   const SlotHeader head{SLOT_MAGIC, this->job_.hash};
+  // One by one: each erase can take 50 ms and more.
+  bool ok = true;
+  for (uint32_t pos = 0; ok && pos < SLOT_SIZE; pos += SECTOR) {
+    if (this->cancel_)
+      return false;
+    ok = esp_partition_erase_range(this->part_, at + pos, SECTOR) == ESP_OK;
+  }
   // The header goes last: a restart in between leaves an empty slot.
-  if (esp_partition_erase_range(this->part_, at, SLOT_SIZE) != ESP_OK ||
-      esp_partition_write(this->part_, at + SLOT_DATA, px, PIXEL_BYTES) != ESP_OK ||
+  if (!ok || esp_partition_write(this->part_, at + SLOT_DATA, px, PIXEL_BYTES) != ESP_OK ||
       esp_partition_write(this->part_, at, &head, sizeof head) != ESP_OK) {
     error = "flash write failed";
     return false;

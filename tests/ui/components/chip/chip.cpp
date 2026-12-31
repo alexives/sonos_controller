@@ -92,6 +92,8 @@ esp_err_t esp_partition_erase_range(const esp_partition_t *part, size_t offset, 
     return ESP_ERR_INVALID_ARG;
   if (size % part->erase_size != 0 || !in_range(offset, size))
     return ESP_ERR_INVALID_SIZE;
+  if (chip::flash.on_erase)
+    chip::flash.on_erase();
   if (chip::flash.fail_erase)
     return ESP_FAIL;
   chip::flash.erases++;

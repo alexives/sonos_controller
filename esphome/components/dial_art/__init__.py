@@ -47,4 +47,7 @@ async def to_code(config):
     if CORE.is_esp32:
         esp32.request_http_client()
         esp32.require_certificate_bundle()
+        # art_http.cpp has its own connection, which can stop at any time.
+        esp32.include_builtin_idf_component("tcp_transport")
+        esp32.add_idf_sdkconfig_option("CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT", True)
         esp32.add_partition(PARTITION, "data", 0x80, PARTITION_SIZE)

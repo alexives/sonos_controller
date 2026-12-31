@@ -9,6 +9,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "chip.h"
 #include "fake_sonos.h"
 
 namespace chip {
@@ -124,7 +125,11 @@ void WebServer::serve_(int fd) {
       if (rq.url.find(h.first) != std::string::npos)
         fn = h.second;
   }
-  const WebReply reply = fn(rq);
+  WebReply reply = fn(rq);
+  if (!reply.raw.empty()) {
+    reply.body = reply.raw;
+    reply.framing = WebReply::UNTIL_CLOSE;
+  }
 
   std::string out = "HTTP/1.1 " + std::to_string(reply.status) + " Test\r\nConnection: close\r\n";
   if (!reply.type.empty())
@@ -135,7 +140,7 @@ void WebServer::serve_(int fd) {
     out += "Transfer-Encoding: chunked\r\n";
   else if (reply.framing == WebReply::LENGTH)
     out += "Content-Length: " + std::to_string(reply.length == WebReply::ALL ? reply.body.size() : reply.length) + "\r\n";
-  if (!fake::send_text(fd, out + "\r\n"))
+  if (reply.raw.empty() && !fake::send_text(fd, out + "\r\n"))
     return;
   const size_t size = std::min(reply.stop_after, reply.body.size());
   for (size_t sent = 0; sent < size;) {
@@ -163,11 +168,15 @@ void WebServer::serve_(int fd) {
 
 // ---------------------------------------------------------------- addresses
 
-// http_request finds its servers with this.
+// http_request and dial_art find their servers with this.
 extern "C" int __real_getaddrinfo(const char *host, const char *port, const addrinfo *hints, addrinfo **out);
 extern "C" int __wrap_getaddrinfo(const char *host, const char *port, const addrinfo *hints, addrinfo **out) {
-  const uint16_t to = chip::web_port();
-  if (to == 0 || host == nullptr || strcmp(host, "127.0.0.1") == 0)
+  if (host == nullptr || strcmp(host, "127.0.0.1") == 0)
     return __real_getaddrinfo(host, port, hints, out);
-  return __real_getaddrinfo("127.0.0.1", std::to_string(to).c_str(), hints, out);
+  if (chip::on_lookup)
+    chip::on_lookup();
+  const uint16_t to = chip::web_port();
+  if (to == 0)
+    return EAI_FAIL;
+  return __real_getaddrinfo("127.0.0.1", chip::refused ? "1" : std::to_string(to).c_str(), hints, out);
 }

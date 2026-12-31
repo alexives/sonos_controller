@@ -167,7 +167,7 @@ UI_TEST(art_scratch) {
   };
   d.favorites({PLAIN});
   CHECK(d.done(web, PLAIN));
-  CHECK(chip::flash.erases == 1 && chip::flash.writes == 2);
+  CHECK(chip::flash.erases == 5 && chip::flash.writes == 2);
   CHECK(Peek::scratch_at(d.art) < SCRATCH && Peek::scratch_at(d.art) % 4096 == 0);
 
   Peek::scratch_at(d.art) = SCRATCH - 2 * 4096;

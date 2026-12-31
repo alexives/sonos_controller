@@ -41,6 +41,7 @@ struct WebReply {
   int part_delay_ms = 0;   // before each part after the first
   size_t stop_after = ALL; // of the body: then the connection closes
   bool hang = false;       // it stays open after that instead
+  std::string raw = {};    // if set, the whole reply with its headers; `part` counts from its start
 };
 
 class WebServer {

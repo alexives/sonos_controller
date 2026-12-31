@@ -39,11 +39,26 @@ inline std::atomic<int> restarts{0}, nvs_erased{0};  // the program goes on afte
 // What is not given back yet: esp_http_client clients, and blocks of
 // heap_caps_malloc(). The program ends without the leak check of asan.
 inline std::atomic<int> http_clients{0}, heap_blocks{0};
+// The same for esp_transport and esp_tls.
+inline std::atomic<int> connections{0};
 
 // How long esp_http_client waits for the server. 0: as the caller asked.
 inline std::atomic<int> http_timeout_ms{0};
 // esp_http_client_write() fails, as when the connection ends there.
 inline std::atomic<bool> http_no_write{false};
+// The TLS handshake does not end: the server says nothing.
+inline std::atomic<bool> tls_waits{false};
+// Where TLS breaks.
+enum TlsFault { TLS_NO_FAULT, TLS_HANDSHAKE, TLS_WRITE, TLS_READ };
+inline std::atomic<TlsFault> tls_fault{TLS_NO_FAULT};
+// Nobody listens at the address that a lookup gives.
+inline std::atomic<bool> refused{false};
+// esp_http_client_init() gives nullptr; esp_transport_init() and
+// esp_tls_init() do after this many more (-1: never).
+inline std::atomic<bool> no_http_client{false};
+inline std::atomic<int> connections_left{-1};
+// Before each lookup of a server's address, on the thread that asks.
+inline std::function<void()> on_lookup;
 
 // What ESPHome's preferences hold. In RAM: a component that sets up again
 // finds what it saved. The host platform itself takes no more than 255 bytes.
@@ -63,8 +78,8 @@ struct Flash {
   std::atomic<bool> fail_map{false}, fail_erase{false}, fail_write{false}, fail_read{false};
   std::atomic<int> erases{0}, writes{0};
   std::atomic<int> writes_left{-1};  // the writes after this many fail; -1: none
-  // Before each read, on the thread that reads. Set it while nothing runs.
-  std::function<void()> on_read;
+  // Before each read and each erase, on the thread that does it. Set it while nothing runs.
+  std::function<void()> on_read, on_erase;
 };
 inline Flash flash;
 
