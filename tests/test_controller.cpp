@@ -2584,6 +2584,10 @@ void test_search_mdns() {
   CHECK(r.logged("Discovery: 3 players by mDNS in ") && r.logged("10.0.0.99: "));
   // mDNS does not tell the household, so both were asked for it.
   CHECK(r.count(D, "GetHouseholdID") == 1 && r.count(O, "GetHouseholdID") == 1 && r.count(K, "GetHouseholdID") == 0);
+  const bool found = !r.ctl.snapshot().rooms.empty();
+  CHECK(found);
+  if (!found)
+    return;  // the next step would search again, with a clock that stands still
   r.settle();
   CHECK(r.ctl.snapshot().rooms.size() == 5 && r.room(K).household_id == H1 && r.room(O).household_id == H2);
 }
