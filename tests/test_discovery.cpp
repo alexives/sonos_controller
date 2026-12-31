@@ -546,6 +546,7 @@ static int next_fd() {
 }
 
 // Answers the searches on two local ports. All answers come from 127.0.0.1.
+// The time moves only when a search waits and no answer is on its way.
 struct Responder {
   using Answers = std::vector<std::vector<std::string>>;  // for the first request, the second, ...
   struct Service {
@@ -578,14 +579,16 @@ struct Responder {
       port = port_of(to->fd);
       to->sent.push_back(now_ms());
     });
-    this->thread_ = std::thread([this] { this->run_(); });
+    clock_for_test = [] { return now_; };
+    set_udp_wait_for_test([this](int fd, int64_t ms) { return this->wait_(fd, ms); });
   }
-  // Waits for the thread, which first reads the requests that are left.
   void stop() {
-    if (!this->thread_.joinable())
+    if (this->stopped_)
       return;
-    this->stop_ = true;
-    this->thread_.join();
+    this->stopped_ = true;
+    this->answer_();  // reads the requests that are left
+    set_udp_wait_for_test(nullptr);
+    clock_for_test = nullptr;
     no_network();
     ::close(this->mdns.fd);
     ::close(this->ssdp.fd);
@@ -601,40 +604,50 @@ struct Responder {
   }
 
  private:
-  void run_() {
-    while (true) {
-      const bool last = this->stop_;
-      fd_set set;
-      FD_ZERO(&set);
-      FD_SET(this->mdns.fd, &set);
-      FD_SET(this->ssdp.fd, &set);
-      timeval tv{0, 20000};
-      if (select(std::max(this->mdns.fd, this->ssdp.fd) + 1, &set, nullptr, nullptr, &tv) <= 0) {
-        if (last)
-          return;
-        continue;
-      }
-      for (Service *s : {&this->mdns, &this->ssdp}) {
-        if (!FD_ISSET(s->fd, &set))
-          continue;
+  // Reads the requests that were sent, and answers.
+  void answer_() {
+    for (Service *s : {&this->mdns, &this->ssdp}) {
+      while (s->requests.size() < s->sent.size()) {
         char buf[2048];
         sockaddr_in from{};
         socklen_t len = sizeof(from);
-        ssize_t n = recvfrom(s->fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&from), &len);
-        if (n < 0)
+        if (!ready_(s->fd))
+          return;
+        const ssize_t n = recvfrom(s->fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&from), &len);
+        s->requests.emplace_back(buf, static_cast<size_t>(std::max<ssize_t>(0, n)));
+        if (s->requests.size() > s->answers.size())
           continue;
-        s->requests.emplace_back(buf, static_cast<size_t>(n));
-        if (s->requests.size() <= s->answers.size())
-          for (const auto &a : s->answers[s->requests.size() - 1])
-            sendto(s->fd, a.data(), a.size(), 0, reinterpret_cast<sockaddr *>(&from), len);
+        for (const auto &a : s->answers[s->requests.size() - 1])
+          this->on_their_way_ += sendto(s->fd, a.data(), a.size(), 0, reinterpret_cast<sockaddr *>(&from), len) >= 0;
       }
     }
   }
-  std::atomic<bool> stop_{false};
-  std::thread thread_;
+  // The answers come at once, in the time of the test. With none, the wait
+  // takes its whole time.
+  bool wait_(int fd, int64_t ms) {
+    this->answer_();
+    if (this->on_their_way_ == 0) {
+      now_ += ms;
+      return false;
+    }
+    this->on_their_way_--;
+    return ready_(fd);
+  }
+  // Something was sent to `fd`, so it comes. The limit is only for a fault in the test.
+  static bool ready_(int fd) {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    timeval tv{60, 0};
+    const bool ok = select(fd + 1, &set, nullptr, nullptr, &tv) == 1;
+    CHECK(ok);
+    return ok;
+  }
+  static inline int64_t now_ = 1000;
+  int on_their_way_ = 0;
+  bool stopped_ = false;
 };
 
-// Long enough for an answer to arrive on a busy computer.
 static constexpr int SEARCH_MS = 1200;
 
 static std::string mdns_answer(const std::string &id, const std::string &room, int last) {
@@ -655,11 +668,11 @@ static void test_mdns_search() {
   net.stop();
   CHECK(text(players) == "10.0.0.8 RINCON_B ;10.0.0.7 RINCON_A ;");
   CHECK(err.empty());
-  CHECK(took >= SEARCH_MS - 5);  // a slow player still counts
+  CHECK(took == SEARCH_MS);  // a slow player still counts
   // One question for the PTR records of the service, sent two times.
   const std::string query = be16(0) + be16(0) + be16(1) + be16(0) + be16(0) + be16(0) + wire_name(SERVICE) + be16(12) + be16(1);
   CHECK(net.mdns.requests == std::vector<std::string>(2, query));
-  CHECK(net.mdns.sent.size() == 2 && net.mdns.sent[1] - net.mdns.sent[0] >= SEARCH_MS / 3 - 5);
+  CHECK(net.mdns.sent.size() == 2 && net.mdns.sent[1] - net.mdns.sent[0] == SEARCH_MS / 3);
   CHECK(net.ssdp.requests.empty() && net.unknown == 0);
 }
 
@@ -676,12 +689,12 @@ static void test_ssdp_search() {
   net.stop();
   CHECK(text(players) == "10.0.0.7 RINCON_A Sonos_H1;10.0.0.8 RINCON_B Sonos_H1;");
   CHECK(err.empty());
-  CHECK(took >= SEARCH_MS - 5);
+  CHECK(took == SEARCH_MS);
   const std::string query =
       "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n"
       "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n";
   CHECK(net.ssdp.requests == std::vector<std::string>(2, query));
-  CHECK(net.ssdp.sent.size() == 2 && net.ssdp.sent[1] - net.ssdp.sent[0] >= SEARCH_MS / 2 - 5);
+  CHECK(net.ssdp.sent.size() == 2 && net.ssdp.sent[1] - net.ssdp.sent[0] == SEARCH_MS / 2);
   CHECK(net.mdns.requests.empty() && net.unknown == 0);
 }
 
@@ -710,12 +723,39 @@ static void test_discover() {
     Responder net({}, {});
     std::string err;
     const int fd = next_fd();
-    const auto players = discover(100, &err);
+    const auto players = discover(SEARCH_MS, &err);
     CHECK(next_fd() == fd);  // both searches closed their socket
     net.stop();
     CHECK(players.empty() && err.empty());
     CHECK(net.mdns.requests.size() == 2 && net.ssdp.requests.size() == 2 && net.unknown == 0);
   }
+}
+
+// A search with the real clock ends, and it sees what comes.
+static void test_search_in_real_time() {
+  const int fd = udp_socket(0, INADDR_LOOPBACK);
+  const uint16_t to = port_of(fd);
+  set_udp_route_for_test([to](std::string &host, uint16_t &port) {
+    host = "127.0.0.1";
+    port = to;
+  });
+  std::string got;
+  // Again when this computer was too slow for the answer.
+  for (int i = 0; i < 20 && got.empty(); i++) {
+    std::thread player([fd] {
+      char buf[2048];
+      sockaddr_in from{};
+      socklen_t len = sizeof(from);
+      recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&from), &len);
+      const std::string a = ssdp_reply("10.0.0.7", "RINCON_A", "Sonos_H1");
+      sendto(fd, a.data(), a.size(), 0, reinterpret_cast<sockaddr *>(&from), len);
+    });
+    got = text(ssdp_discover(200));
+    player.join();
+  }
+  CHECK(got == "10.0.0.7 RINCON_A Sonos_H1;");
+  Responder::no_network();
+  ::close(fd);
 }
 
 // ---- The listener ----
@@ -772,10 +812,10 @@ static std::string poll_once(SsdpListener &l) {
   l.poll([&](const SsdpNotify &n) { out += (n.alive ? "+" : "-") + n.uuid + "@" + n.ip + ";"; });
   return out;
 }
-// Polls until `last` is there, for 5 s at most.
+// Polls until `last` is there, for a minute at most.
 static std::string poll_until(SsdpListener &l, const std::string &last) {
   std::string out;
-  for (const int64_t end = now_ms() + 5000; now_ms() < end && out.find(last) == std::string::npos;) {
+  for (const int64_t end = now_ms() + 60000; now_ms() < end && out.find(last) == std::string::npos;) {
     out += poll_once(l);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
@@ -819,9 +859,8 @@ static void test_listener_shares_port() {
   CHECK(a.start() && b.start());
   net.send({notify("RINCON_1", "ssdp:alive"), notify("RINCON_2", "ssdp:alive"), notify("RINCON_3", "ssdp:alive"),
             notify("RINCON_4", "ssdp:alive")});
-  CHECK(!poll_until(a, "RINCON_4").empty());
-  // The last one can still be on its way to the second listener.
-  CHECK(poll_once(b).find("+RINCON_1@10.0.0.7;+RINCON_2@10.0.0.7;+RINCON_3@10.0.0.7;") == 0);
+  const std::string all = "+RINCON_1@10.0.0.7;+RINCON_2@10.0.0.7;+RINCON_3@10.0.0.7;+RINCON_4@10.0.0.7;";
+  CHECK(poll_until(a, "RINCON_4") == all && poll_until(b, "RINCON_4") == all);
 }
 
 static void test_listener_errors() {
@@ -854,13 +893,15 @@ static void test_no_socket() {
   CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
   std::string mdns, ssdp, both, listener;
   SsdpListener l;
-  const int64_t t0 = now_ms();
+  // A search that starts to wait asks for the time.
+  static int asked = 0;
+  clock_for_test = [] { return int64_t(100000) * ++asked; };
   const bool empty = mdns_discover(20000, &mdns).empty() && ssdp_discover(20000, &ssdp).empty() &&
                      discover(20000, &both).empty() && discover(20000).empty();
   const bool started = l.start(&listener);
-  const int64_t took = now_ms() - t0;
+  clock_for_test = nullptr;
   CHECK(setrlimit(RLIMIT_NOFILE, &old) == 0);
-  CHECK(empty && took < 10000);
+  CHECK(empty && asked == 0);
   CHECK(mdns == "socket failed" && ssdp == "socket failed" && both == "socket failed");
   CHECK(!started && !l.running() && listener == "SSDP listener: socket failed");
 }
@@ -949,6 +990,7 @@ int main(int argc, char **argv) {
       {"mdns_search", test_mdns_search},
       {"ssdp_search", test_ssdp_search},
       {"discover", test_discover},
+      {"search_in_real_time", test_search_in_real_time},
       {"listener", test_listener},
       {"listener_shares_port", test_listener_shares_port},
       {"listener_errors", test_listener_errors},
