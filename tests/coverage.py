@@ -1,10 +1,12 @@
 """Line coverage of the Sonos core, per file, against the floor.
 
-    python3 coverage.py clang++ [--raise]
+    python3 coverage.py clang++ [--raise] <program>...
 
 Reads build/coverage/*.profraw, prints a table, writes the HTML report, and
 fails when a file is below its floor in coverage_floor.json. --raise moves the
-floor up to what is measured (never down).
+floor up to what is measured (never down). The programs are in build/coverage.
+The files of other components that they build (programs/) come after the table:
+their floor is in coverage_floor_all.json (report.py).
 """
 
 import json
@@ -17,11 +19,11 @@ HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE / "build/coverage"
 FLOOR = HERE / "coverage_floor.json"
 COMPONENTS = HERE.parent / "esphome/components"
-PROGRAMS = ["test_core", "test_discovery", "test_http", "test_controller", "test_fake_network"]
 
 
 def main():
     cxx, raise_floor = sys.argv[1], "--raise" in sys.argv
+    programs = [a for a in sys.argv[2:] if a != "--raise"]
 
     def tool(name, *args):
         # The one that belongs to this compiler.
@@ -30,21 +32,21 @@ def main():
 
     data = OUT / "all.profdata"
     tool("llvm-profdata", "merge", *sorted(OUT.glob("*.profraw")), "-o", data)
-    objects = [OUT / PROGRAMS[0]] + [a for p in PROGRAMS[1:] for a in ("-object", OUT / p)]
+    objects = [OUT / programs[0]] + [a for p in programs[1:] for a in ("-object", OUT / p)]
     core = [COMPONENTS / "sonos", COMPONENTS / "sonos_fake"]
     report = json.loads(tool("llvm-cov", "export", "-summary-only", f"-instr-profile={data}", *objects, *core))
-    tool("llvm-cov", "show", "-format=html", f"-output-dir={OUT}", f"-instr-profile={data}", *objects, *core)
+    tool("llvm-cov", "show", "-format=html", f"-output-dir={OUT}", f"-instr-profile={data}", *objects, COMPONENTS)
 
     # Each line, for report.py.
-    lines, name = {}, None
-    for row in tool("llvm-cov", "export", "-format=lcov", f"-instr-profile={data}", *objects, *core).splitlines():
+    every, name = {}, None
+    for row in tool("llvm-cov", "export", "-format=lcov", f"-instr-profile={data}", *objects, COMPONENTS).splitlines():
         kind, _, value = row.partition(":")
         if kind == "SF":
             name = pathlib.Path(value).resolve().relative_to(COMPONENTS).as_posix()
         elif kind == "DA":
             number, count = value.split(",")[:2]
-            lines.setdefault(name, {})[number] = int(count)
-    (OUT / "lines.json").write_text(json.dumps(lines))
+            every.setdefault(name, {})[number] = int(count)
+    (OUT / "lines.json").write_text(json.dumps(every))
 
     floor = json.loads(FLOOR.read_text()) if FLOOR.exists() else {}
     measured = {pathlib.Path(f["filename"]).name: f["summary"]["lines"] for f in report["data"][0]["files"]}
@@ -59,6 +61,10 @@ def main():
             low.append(name)
     missing = sorted(set(floor) - set(measured))
 
+    print()
+    for name, counts in every.items():
+        if COMPONENTS / pathlib.PurePath(name).parts[0] not in core:
+            print(f"{name:<34}{len(counts):>7}{100 * sum(c > 0 for c in counts.values()) / len(counts):>8.1f}%")
     print("\nthe core tests only; make -C tests coverage-all adds the UI tests and every other file")
     print(f"\nreport: {OUT / 'index.html'}")
 

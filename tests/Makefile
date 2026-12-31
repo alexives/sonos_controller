@@ -14,7 +14,14 @@
 #   make -C tests floor-all   raises the floor of all three
 #   make -C tests lint        the GitHub workflows (arbitre, from mise), not in check
 # TEST=<part of a name> runs only those HTTP and controller tests (asan, tsan),
-# quarantined ones too.
+# those of programs/, quarantined ones too.
+#
+# Where a new test goes. A new .cpp in one of these folders is built, run and
+# counted: there is no list to add it to.
+#   programs/decoders               the picture decoders (start from decode.h), with
+#                                   asan and no Docker: TEST(name) { ... }
+#   programs/<new>                  another component that needs no ESPHome: a
+#                                   program.mk like the one of decoders
 CORE := ../esphome/components/sonos
 FAKE := ../esphome/components/sonos_fake
 CXX := clang++
@@ -56,12 +63,15 @@ endef
 $(foreach m,asan tsan coverage,$(eval $(call MODE,$(m))))
 .SECONDARY:
 
+include programs/programs.mk
+
 asan tsan: %: $(foreach p,$(PROGRAMS),build/%/$(p))
 	./build/$@/test_core $(RECORDED)
 	./build/$@/test_discovery
 	./build/$@/test_http $(TEST)
 	./build/$@/test_controller $(TEST)
 	./build/$@/test_fake_network
+	@for p in $(call OWN_IN,$@); do echo ./build/$@/$$p; ./build/$@/$$p $(TEST) || exit 1; done
 
 # Only what is in git counts here, so that CI measures the same.
 coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
@@ -71,7 +81,9 @@ coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
 	LLVM_PROFILE_FILE=build/coverage/http.profraw ./build/coverage/test_http
 	LLVM_PROFILE_FILE=build/coverage/controller.profraw ./build/coverage/test_controller
 	LLVM_PROFILE_FILE=build/coverage/fake_network.profraw ./build/coverage/test_fake_network
-	python3 coverage.py $(CXX) $(COVERAGE_ARGS)
+	@for p in $(call OWN_IN,coverage); do echo ./build/coverage/$$p; \
+	  LLVM_PROFILE_FILE=build/coverage/$$p.profraw ./build/coverage/$$p || exit 1; done
+	python3 coverage.py $(CXX) $(COVERAGE_ARGS) $(PROGRAMS) $(call OWN_IN,coverage)
 
 # The core is not in it: it only pretends to be the speakers.
 build/asan/fake_speakers: build/asan/fake_speakers.o build/asan/fake_sonos.o
