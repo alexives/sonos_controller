@@ -36,10 +36,11 @@ $(foreach p,$(OWN),$(foreach m,$($(p)_MODES),$(eval $(call OWN_PROGRAM,$(m),$(p)
 
 # JPEGDEC is not ours: no warnings, no checks for undefined behavior (a good
 # file fails them already), and it is not in the coverage.
-JPEGDEC_FLAGS := -std=c++17 -g -w $(JPEGDEC_ON)
-build/asan/jpegdec.o: build/jpegdec/JPEGDEC.cpp programs/programs.mk | build/asan
+# Its malloc goes through decoders/jpeg_alloc.h, so that a test can refuse it.
+JPEGDEC_FLAGS := -std=c++17 -g -w $(JPEGDEC_ON) -include programs/decoders/jpeg_alloc.h
+build/asan/jpegdec.o: build/jpegdec/JPEGDEC.cpp programs/programs.mk programs/decoders/jpeg_alloc.h | build/asan
 	$(CXX) $(JPEGDEC_FLAGS) -O1 -fsanitize=address -c $< -o $@
-build/coverage/jpegdec.o: build/jpegdec/JPEGDEC.cpp programs/programs.mk | build/coverage
+build/coverage/jpegdec.o: build/jpegdec/JPEGDEC.cpp programs/programs.mk programs/decoders/jpeg_alloc.h | build/coverage
 	$(CXX) $(JPEGDEC_FLAGS) -O1 -c $< -o $@
 build/jpegdec/JPEGDEC.cpp: jpegdec.py
 	python3 jpegdec.py build/jpegdec
