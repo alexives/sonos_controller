@@ -978,14 +978,20 @@ void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
   }
 }
 
+// Not inlined: the address buffer is large, and must be off the stack again
+// before the flash calls (the web server's task has a small one).
+static __attribute__((noinline)) bool is_upload(AsyncWebServerRequest *request) {
+  char buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  return request->url_to(buf) == "/api/firmware";
+}
+
 // The firmware file, in chunks (httpd task). handleRequest() follows.
 void PanelSettings::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index,
                                size_t total) {
 #ifdef USE_OTA
   // The server calls this for each POST that canHandle() takes, when its body
   // is no form. Only /api/firmware, which needs a sign-in, goes to flash.
-  char buf[AsyncWebServerRequest::URL_BUF_SIZE];
-  if (request->url_to(buf) != "/api/firmware")
+  if (!is_upload(request))
     return;
   if (index == 0) {
     this->ota_failed_ = false;
