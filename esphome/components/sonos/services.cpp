@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "clock.h"
 #include "http.h"
 #include "xml.h"
 
@@ -189,9 +190,19 @@ bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string
                       std::string *update_id, const FavoritesGoOn &goes_on) {
   // No more than MAX_ITEMS favorites are asked for.
   static const int PAGE = 5, MAX_RESTARTS = 3, MAX_ITEMS = 1000;
+  // Nothing else runs in this time, and a reply can say that it has only one
+  // favorite of very many. 1000 favorites are 200 full pages, and 150 ms for
+  // each: twenty times what a real speaker with 70 favorites needs.
+  static const int MAX_PAGES = 250, MAX_MS = 30000;
   int start = 0, restarts = 0;
   std::string first_id;
-  while (true) {
+  const int64_t end = now_ms() + MAX_MS;
+  for (int pages = 0;; pages++) {
+    if (pages >= MAX_PAGES || now_ms() >= end) {
+      if (error != nullptr)
+        *error = "Browse: the list does not end";
+      return false;
+    }
     int returned, all;
     std::string id;
     std::vector<DidlItem> items;

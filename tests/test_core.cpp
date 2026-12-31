@@ -1,6 +1,7 @@
 // Tests of the parsers and of the calls to a speaker. Inline samples and fake
 // speakers always run, then the recorded speaker replies in each folder given: fixtures (private data removed) and replies (as
 // recorded; they hold household data, so they are not committed).
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #include "check.h"
+#include "clock.h"
 #include "didl.h"
 #include "discovery.h"
 #include "fake_sonos.h"
@@ -1036,6 +1038,28 @@ static void test_favorite_pages() {
   };
   CHECK(look(false) && items == 0 && all == 3 && id == "7" && sp.seen.size() == 1);
   CHECK(look(true) && items == 3 && all == 6 && sp.seen.size() == 4);
+  // A list with no end, one favorite in each page: the read gives up.
+  sp.reply = [&](const Scripted::Seen &rq) { return Scripted::ok(rq, numbers("1", "1000")); };
+  std::string endless;
+  sp.seen.clear();
+  CHECK(!browse_favorites(IP, f, &endless) && sp.seen.size() == 250 && endless == "Browse: the list does not end");
+  // 1000 favorites in full pages are read to the end.
+  sp.reply = [&](const Scripted::Seen &rq) { return Scripted::ok(rq, numbers("5", "1000")); };
+  sp.seen.clear();
+  CHECK(browse_favorites(IP, f) && sp.seen.size() == 200);
+  // Slow pages: a large list that ends within 30 s, and one that does not.
+  static std::atomic<int64_t> now{0};
+  now = 0;
+  clock_for_test = [] { return now.load(); };
+  for (int page_ms : {149, 1000}) {
+    sp.reply = [&](const Scripted::Seen &rq) {
+      now += page_ms;
+      return Scripted::ok(rq, numbers("5", "1000"));
+    };
+    sp.seen.clear();
+    CHECK(browse_favorites(IP, f, &endless) == (page_ms == 149) && sp.seen.size() == (page_ms == 149 ? 200u : 30u));
+  }
+  clock_for_test = nullptr;
   // A failed page.
   pages([&](int) { return numbers("1", "100"); });
   std::string error;
