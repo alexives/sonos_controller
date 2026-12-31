@@ -70,8 +70,9 @@ struct Speaker {
   Fault fault = Fault::NONE;
   std::string fault_action;  // only this action; empty: every action
   bool refuse_subscribe = false, refuse_renew = false, mute_events = false;
+  std::string grant;  // the TIMEOUT it answers; empty: the one that was asked for
 
-  std::vector<std::string> calls;  // actions, SUBSCRIBE (new ones only) and UNSUBSCRIBE, in order
+  std::vector<std::string> calls;  // actions, SUBSCRIBE (new ones only), RENEW and UNSUBSCRIBE, in order
   int count(const std::string &action) const;
 
   bool hidden() const { return !this->pair_of.empty() || !this->satellite_of.empty(); }
@@ -97,6 +98,9 @@ struct Options {
   int reply_delay_ms = 0;       // before each reply
   bool art = true;              // songs and favorites have a picture (which no fake speaker serves)
   std::string listen_host = "127.0.0.1";  // where the speakers listen
+  // Milliseconds. With it, a subscription ends when its time is over and
+  // nobody renewed it. Without it, it never ends.
+  std::function<int64_t()> clock;
 };
 
 struct Stats {
@@ -144,8 +148,10 @@ class Network {
   void send_topology(const std::string &household);
   void leave(const std::string &uuid);  // from another app; a coordinator hands its group on
 
-  size_t subscriptions();
+  size_t subscriptions();  // without the ones that ended
   std::string sid_of(const std::string &uuid);  // of one subscription on it; empty: none
+  // `calls` of all speakers in one list, in order, since the last call.
+  std::vector<std::string> take_calls();
   Stats take_stats();  // since the last call
   bool idle();  // no event waits to go out
 
@@ -154,6 +160,7 @@ class Network {
     std::string sid, uuid, service, host, path;
     uint16_t port;
     uint32_t seq;
+    int64_t ends_ms;  // on Options::clock
   };
   struct Notify {
     std::string sid, body, uuid;
@@ -189,6 +196,8 @@ class Network {
   Reply subscribe_(Speaker &s, const std::string &service, const Request &rq);
   void send_loop_(const std::string &uuid);  // the events of this speaker; empty: of all
 
+  void called_(Speaker &s, const std::string &action);
+  bool ended_(const Sub &s) const { return this->options.clock && this->options.clock() >= s.ends_ms; }
   Speaker &coord_(Speaker &s) { return this->speakers_.at(s.coordinator); }
   std::vector<Speaker *> members_(const std::string &coordinator);
   int group_volume_(const std::string &coordinator);
@@ -216,6 +225,7 @@ class Network {
   std::map<std::string, House> houses_;
   std::map<std::string, int> volume_snapshot_;  // speaker -> volume
   std::vector<Sub> subs_;
+  std::vector<std::string> calls_;
   std::deque<Notify> out_;
   std::string only_sid_;  // notify_() for one new subscriber
   int sending_ = 0;

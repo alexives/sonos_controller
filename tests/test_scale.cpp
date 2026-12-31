@@ -50,6 +50,7 @@ struct Scale {
     this->net.options.reply_delay_ms = reply_ms;
     this->net.options.event_timeout_ms = event_ms;
     this->net.options.resend_after_ms = 4000;
+    this->net.options.clock = test_clock;
     this->uuids = fake::add_large(this->net, players);
     this->net.start();
     set_http_route_for_test([this](std::string &host, uint16_t &port) {
@@ -123,6 +124,7 @@ void run(int players, int reply_ms, int event_ms) {
   const int64_t t0 = real_ms();
   r.step();
   const int64_t first = real_ms() - t0;
+  const int64_t subscribed = test_clock();
   const int64_t drained = r.settle();
   fake::Stats st = r.report("start", first + drained);
   printf("    full read %lld ms, subscriptions %lld ms, then events %lld ms\n",
@@ -184,12 +186,25 @@ void run(int players, int reply_ms, int event_ms) {
   printf("    a pause at its start took %lld ms\n", static_cast<long long>(paused));
   CHECK(paused >= 0);
 
-  // Every subscription is due at about the same time.
-  g_skip += 1141 * 1000 - 300000;
+  // Every subscription is due at about the same time. The full read comes
+  // before that, so that the steps with the renewals have no other work.
+  g_skip += subscribed + 1141 * 1000 - 250 * 1000 - test_clock();
   t = real_ms();
   r.step();
   r.settle();
-  r.report("renewal (and a full read)", real_ms() - t);
+  r.report("full read", real_ms() - t);
+  g_skip += subscribed + 1141 * 1000 - test_clock();
+  r.net.take_calls();
+  t = real_ms();
+  size_t renewed = 0;
+  const int64_t all_renewed = r.until([&](const State &) {
+    for (const auto &c : r.net.take_calls())
+      renewed += c == "RENEW";
+    return renewed >= r.ctl.subscription_count();
+  });
+  r.report("renewal", all_renewed);
+  CHECK(all_renewed >= 0);
+  r.settle();
   CHECK(r.ctl.subscription_count() == 2 * (3 * n + 3) && r.net.subscriptions() == r.ctl.subscription_count());
 }
 

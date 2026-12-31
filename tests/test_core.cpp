@@ -108,6 +108,23 @@ static void test_notify() {
   CHECK(items.size() == 1 && items[0].title == "Song & Dance");
 }
 
+static void test_gena_client() {
+  GenaEvent ev;
+  ev.properties = {{"A", "1"}};
+  CHECK(ev.property("A") == "1" && ev.property("B").empty());
+
+  // No request goes out in these two.
+  GenaClient gena;
+  std::string err;
+  CHECK(!gena.subscribe("127.0.0.1", Service::AV_TRANSPORT, &err) && err == "NOTIFY server not started");
+  CHECK(!gena.subscribe("127.0.0.1", Service::AV_TRANSPORT));
+  CHECK(gena.start());
+  gena.set_callback_host("0.0.0.0");
+  CHECK(!gena.subscribe("127.0.0.1", Service::AV_TRANSPORT, &err) && err == "no local address for 127.0.0.1");
+  CHECK(!gena.subscribe("127.0.0.1", Service::AV_TRANSPORT));
+  CHECK(gena.count() == 0);
+}
+
 static void test_topology_inline() {
   std::string zgs =
       "<ZoneGroupState><ZoneGroups>"
@@ -1186,6 +1203,7 @@ int main(int argc, char **argv) {
   test_didl_broken();
   test_parsers_cut();
   test_notify();
+  test_gena_client();
   test_topology_inline();
   test_zone_group_filter();
   test_favorites_inline();

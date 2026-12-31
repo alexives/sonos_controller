@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 namespace fake {
 
@@ -245,7 +246,13 @@ std::vector<std::pair<std::string, std::string>> Network::alive() {
 
 size_t Network::subscriptions() {
   std::lock_guard<std::mutex> g(this->lock_);
-  return this->subs_.size();
+  return static_cast<size_t>(
+      std::count_if(this->subs_.begin(), this->subs_.end(), [this](const Sub &s) { return !this->ended_(s); }));
+}
+
+std::vector<std::string> Network::take_calls() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return std::exchange(this->calls_, {});
 }
 
 std::string Network::sid_of(const std::string &uuid) {
@@ -535,7 +542,8 @@ void Network::notify_(const Speaker &s, const std::string &service, const Vars &
     body += "<e:property><" + v.first + ">" + esc(v.second) + "</" + v.first + "></e:property>";
   body += "</e:propertyset>";
   for (const auto &sub : this->subs_)
-    if (sub.uuid == s.uuid && sub.service == service && (this->only_sid_.empty() || this->only_sid_ == sub.sid))
+    if (sub.uuid == s.uuid && sub.service == service && !this->ended_(sub) &&
+        (this->only_sid_.empty() || this->only_sid_ == sub.sid))
       this->out_.push_back({sub.sid, body, sub.uuid});
   this->wake_.notify_all();
 }
@@ -779,7 +787,7 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   }
   std::string service = sa.substr(svc + 9, hash - svc - 11);
   std::string action = sa.substr(hash + 1, sa.size() - hash - 2);
-  s.calls.push_back(action);
+  this->called_(s, action);
   bool faulty = s.fault != Fault::NONE && (s.fault_action.empty() || s.fault_action == action);
   if (faulty && s.fault == Fault::HANG) {
     rp.fault = Fault::HANG;
@@ -806,6 +814,11 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   return rp;
 }
 
+void Network::called_(Speaker &s, const std::string &action) {
+  s.calls.push_back(action);
+  this->calls_.push_back(action);
+}
+
 Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const Request &rq) {
   Reply rp;
   auto header = [&](const char *n) {
@@ -816,7 +829,7 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
   auto sub = std::find_if(this->subs_.begin(), this->subs_.end(),
                           [&](const Sub &x) { return x.sid == sid && x.uuid == s.uuid; });
   if (rq.method == "UNSUBSCRIBE") {
-    s.calls.push_back("UNSUBSCRIBE");
+    this->called_(s, "UNSUBSCRIBE");
     if (s.fault == Fault::HANG && s.fault_action == "UNSUBSCRIBE") {
       rp.fault = Fault::HANG;
       return rp;
@@ -827,15 +840,22 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
       this->subs_.erase(sub);
     return rp;
   }
-  if (!sid.empty()) {  // a renewal
-    if (sub == this->subs_.end() || s.refuse_renew) {
+  // "Second-1200"
+  const std::string timeout = s.grant.empty() ? header("timeout") : s.grant;
+  const size_t dash = timeout.find('-');
+  const int64_t ends_ms = (this->options.clock ? this->options.clock() : 0) +
+                          (dash == std::string::npos ? 1200 : atoi(timeout.c_str() + dash + 1)) * int64_t{1000};
+  if (!sid.empty()) {
+    this->called_(s, "RENEW");
+    if (sub == this->subs_.end() || s.refuse_renew || this->ended_(*sub)) {
       if (sub != this->subs_.end())
         this->subs_.erase(sub);
       rp.status = 412;
       return rp;
     }
+    sub->ends_ms = ends_ms;
   } else {
-    s.calls.push_back("SUBSCRIBE");
+    this->called_(s, "SUBSCRIBE");
     if (s.refuse_subscribe) {
       rp.status = 503;
       return rp;
@@ -849,13 +869,13 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
     }
     sid = "uuid:" + s.uuid + "_sub" + std::to_string(this->next_sid_++);
     this->subs_.push_back({sid, s.uuid, service, cb.substr(8, colon - 8), cb.substr(slash, cb.size() - slash - 1),
-                           static_cast<uint16_t>(atoi(cb.c_str() + colon + 1)), 0});
+                           static_cast<uint16_t>(atoi(cb.c_str() + colon + 1)), 0, ends_ms});
     this->stats_.last_subscribe_ms = steady_ms();
     if (this->stats_.first_subscribe_ms == 0)
       this->stats_.first_subscribe_ms = this->stats_.last_subscribe_ms;
     this->initial_event_(s, service, sid);
   }
-  rp.headers = {{"SID", sid}, {"TIMEOUT", header("timeout")}};
+  rp.headers = {{"SID", sid}, {"TIMEOUT", timeout}};
   return rp;
 }
 
