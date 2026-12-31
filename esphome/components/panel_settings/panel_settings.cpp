@@ -289,7 +289,8 @@ void PanelSettings::loop() {
     const uint32_t asked = this->state_asked_;
     if (asked == 0)
       return;
-    if (now - asked > 20000) {
+    // Signed: the web task can set it after `now` was read, a moment ahead.
+    if (static_cast<int32_t>(now - asked) > 20000) {
       this->state_asked_ = 0;
       LockGuard guard(this->io_lock_);
       std::string().swap(this->state_cache_);
