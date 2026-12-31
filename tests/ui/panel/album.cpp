@@ -54,6 +54,14 @@ std::string header(const WebRequest &r, const std::string &name) {
   return it == r.headers.end() ? "" : it->second;
 }
 
+// What the server was asked, without the picture of the song: the home page
+// loads that at the same time.
+std::vector<WebRequest> asked_of(chip::WebServer &web) {
+  auto all = web.requests();
+  all.erase(std::remove_if(all.begin(), all.end(), [](const WebRequest &r) { return has(r.url, "/getaa"); }), all.end());
+  return all;
+}
+
 bool fails(const Got &got, const std::string &error) { return got.urls.empty() && got.error == error; }
 
 UI_TEST(album_links) {
@@ -81,7 +89,7 @@ UI_TEST(album_requests) {
   CHECK(got.error.empty());
   CHECK((got.urls == Urls{"https://a.example.com/photo.jpg?k=1", "https://a.example.com/2", "https://b.example.com/3"}));
 
-  const auto asked = web.requests();
+  const auto asked = asked_of(web);
   CHECK(asked.size() == 4);
   if (asked.size() != 4)
     return;
@@ -157,7 +165,7 @@ UI_TEST(album_posts_in_parts) {
   });
   CHECK(fetch().urls.size() == 2);
   CHECK(web.count(ZONE) == 2 && web.count(QUERY) == 2);
-  const auto asked = web.requests();
+  const auto asked = asked_of(web);
   CHECK(has(asked[2].body, R"("syncToken":"next-1")"));
   CHECK(has(asked[3].body, "post-1") && has(asked[4].body, "post-2"));
 }
@@ -173,7 +181,7 @@ UI_TEST(album_posts_without_end) {
 UI_TEST(album_not_a_link) {
   chip::WebServer web;
   CHECK(fails(fetch("https://www.example.com/"), "Album link not recognized"));
-  CHECK(web.requests().empty());
+  CHECK(asked_of(web).empty());
 }
 
 UI_TEST(album_without_photos) {
@@ -198,7 +206,7 @@ UI_TEST(album_not_public) {
     web.on(RESOLVE, {.body = resolved(std::string(",\"anonymousPublicAccess\":{") + access + "}")});
     CHECK(fails(fetch(), "Album is not public"));
   }
-  CHECK(web.count(RESOLVE) == 7 && web.requests().size() == 7);
+  CHECK(web.count(RESOLVE) == 7 && asked_of(web).size() == 7);
 }
 
 // A reply with only one of the two that the next request needs.
@@ -208,7 +216,7 @@ UI_TEST(album_half_public) {
     web.on(RESOLVE, {.body = resolved(std::string(",\"anonymousPublicAccess\":{") + access + "}")});
     CHECK(fails(fetch(), "Album is not public"));
   }
-  CHECK(web.requests().size() == 2);
+  CHECK(asked_of(web).size() == 2);
 }
 
 UI_TEST(album_server_says_no) {
@@ -218,7 +226,7 @@ UI_TEST(album_server_says_no) {
     web.on(RESOLVE, {.status = status, .headers = {{"Location", "https://other.example.com/"}}, .body = resolved()});
     CHECK(fails(fetch(), "Album not reachable"));
   }
-  CHECK(web.requests().size() == 3 && web.count("other.example.com") == 0);
+  CHECK(asked_of(web).size() == 3 && web.count("other.example.com") == 0);
   serve(web, {"u/1"});
   web.on(ZONE, {.status = 500, .body = zone({post("post-1")})});
   CHECK(fails(fetch(), "Album list failed"));
