@@ -139,6 +139,7 @@ class Network {
 
   Options options;
 
+  // The first household is S2, the second S1, and each other one S2.
   Speaker &add(const std::string &uuid, const std::string &ip, const std::string &name, const std::string &household);
   void start();
 
@@ -154,6 +155,7 @@ class Network {
   void set_favorites(const std::string &household, std::vector<Favorite> favs);  // sends an event
   // Changes the favorites between the first and the second page of a read.
   void change_favorites_in_read(const std::string &household, std::vector<Favorite> favs);
+  void set_type(const std::string &household, int type);  // 1 or 2: S1 or S2; 0: its speakers do not say it
   void set_alarms(const std::string &household, std::vector<Alarm> alarms);  // sends an event
   void start_alarm(const std::string &coordinator, const std::string &id);
   void end_alarm(const std::string &coordinator);
@@ -210,6 +212,7 @@ class Network {
     bool twice = false;
   };
   struct House {
+    int type = 2;
     std::vector<Favorite> favorites, next_favorites;
     bool change_in_read = false;
     int favorites_version = 1;

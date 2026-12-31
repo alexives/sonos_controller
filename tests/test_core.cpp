@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -790,6 +791,9 @@ static void test_commands() {
 
 // Each read call: what it gets from a reply, from a reply with no fields,
 // from an error, and that an error leaves the caller's value as it was.
+static std::string member(const std::string &uuid, const std::string &name, const std::string &more = "",
+                          const std::string &inner = "");
+
 static void test_reads() {
   Scripted sp;
   const std::string meta = "<TrackMetaData>&lt;item id=\"1\"&gt;&lt;dc:title&gt;Song&lt;/dc:title&gt;&lt;/item&gt;"
@@ -907,6 +911,33 @@ static void test_reads() {
   CHECK(!get_zone_group_state(IP, t, &error) && error == "GetZoneGroupState: HTTP 500, UPnP error 501: UPnPError");
   CHECK(!get_zone_group_state(IP, t));
 
+  // The same through the reader of one room.
+  auto reader = [] { return std::make_shared<RoomListReader>(RoomListReader::Options{"RIN_A", false, nullptr, nullptr}); };
+  CHECK(!get_zone_group_state(IP, reader(), &error) &&
+        error == "GetZoneGroupState: HTTP 500, UPnP error 501: UPnPError");
+  sp.reply = [](const Scripted::Seen &rq) { return Scripted::ok(rq, ""); };
+  CHECK(!get_zone_group_state(IP, reader(), &error) && error == "GetZoneGroupState: no ZoneGroups in reply");
+  CHECK(!get_zone_group_state("10.9.9.9", reader(), &error) && error.rfind("GetZoneGroupState: ", 0) == 0);
+  sp.reply = [](const Scripted::Seen &rq) {
+    return Scripted::ok(rq, "<ZoneGroupState>" +
+                                xml_escape("<ZoneGroups><ZoneGroup Coordinator=\"RIN_A\">" + member("RIN_A", "A") +
+                                           "</ZoneGroup></ZoneGroups>") +
+                                "</ZoneGroupState>");
+  };
+  auto one = reader();
+  CHECK(get_zone_group_state(IP, one) && one->host == "RIN_A" && one->list.rooms.size() == 1);
+
+  // A household ID that no real speaker has.
+  sp.reply = [](const Scripted::Seen &rq) {
+    return Scripted::ok(rq, "<CurrentHouseholdID>" + std::string(253, 'h') + "</CurrentHouseholdID>");
+  };
+  CHECK(get_household_id(IP, household, &error) && household.size() == 253);
+  sp.reply = [](const Scripted::Seen &rq) {
+    return Scripted::ok(rq, "<CurrentHouseholdID>" + std::string(254, 'x') + "</CurrentHouseholdID>");
+  };
+  CHECK(!get_household_id(IP, household, &error) && household[0] == 'h' && error == "GetHouseholdID: the ID is too long");
+  CHECK(!get_household_id(IP, household));
+
   // The alarm list.
   Alarms alarms;
   sp.reply = [](const Scripted::Seen &rq) {
@@ -914,6 +945,15 @@ static void test_reads() {
                                 "</CurrentAlarmList><CurrentAlarmListVersion>RINCON_A:7</CurrentAlarmListVersion>");
   };
   CHECK(list_alarms(IP, alarms) && alarms.version == "RINCON_A:7" && alarms.items.size() == 2);
+  // All fields: update_alarm() sends them back.
+  CHECK(!alarms.items[0].program_uri.empty() && !alarms.items[0].duration.empty());
+  Alarms times;
+  CHECK(list_alarm_times(IP, times) && times.version == "RINCON_A:7" && times.items.size() == 2);
+  for (size_t i = 0; i < 2; i++) {
+    const Alarm &x = times.items[i], &y = alarms.items[i];
+    CHECK(x.id == y.id && x.start_time == y.start_time && x.room_uuid == y.room_uuid && !x.id.empty());
+    CHECK(x.program_uri.empty() && x.program_metadata.empty() && x.duration.empty());
+  }
   sp.reply = [](const Scripted::Seen &rq) { return Scripted::ok(rq, ""); };
   CHECK(!list_alarms(IP, alarms, &error) && error == "ListAlarms: no Alarms in reply" && alarms.items.empty());
   CHECK(!list_alarms(IP, alarms));
@@ -982,6 +1022,20 @@ static void test_favorite_pages() {
   // It changes at each page: the read ends after 3 new starts.
   pages([&](int call) { return numbers("1", "2", std::to_string(call)); });
   CHECK(browse_favorites(IP, f) && ids() == "6 7 " && sp.seen.size() == 8);
+  // The caller looks at the first page only.
+  pages([&](int) { return numbers("1", "3", "7"); });
+  int items = 0, all = 0;
+  std::string id;
+  auto look = [&](bool on) {
+    return browse_favorites(IP, [&](int, DidlItem &&) { items++; }, nullptr, nullptr, nullptr,
+                            [&, on](int total, const std::string &update) {
+                              all += total;
+                              id = update;
+                              return on;
+                            });
+  };
+  CHECK(look(false) && items == 0 && all == 3 && id == "7" && sp.seen.size() == 1);
+  CHECK(look(true) && items == 3 && all == 6 && sp.seen.size() == 4);
   // A failed page.
   pages([&](int) { return numbers("1", "100"); });
   std::string error;
@@ -1116,6 +1170,82 @@ static void test_zone_group_filter() {
   CHECK(all("&lt;M Icon=&quot;1 & 2</Z><b/>") == "&lt;M</Z><b/>");
 }
 
+// Reads a room list through RoomListReader, in pieces of this size.
+static std::shared_ptr<RoomListReader> read_list(const std::string &xml, RoomListReader::Options o, size_t size) {
+  auto reader = std::make_shared<RoomListReader>(std::move(o));
+  BodyFilter filter = RoomListReader::filter(reader);
+  const std::string body = "<Z><ZoneGroupState>" + xml_escape(xml) + "</ZoneGroupState></Z>";
+  std::string left;
+  for (size_t at = 0; at < body.size(); at += size) {
+    std::string piece = body.substr(at, size);
+    filter(piece);
+    left += piece;
+  }
+  CHECK(!reader->complete() || left.size() < 200 || size > 1000);
+  return reader;
+}
+
+static std::string member(const std::string &uuid, const std::string &name, const std::string &more,
+                          const std::string &inner) {
+  return "<ZoneGroupMember UUID=\"" + uuid + "\" Location=\"http://10.0.0.9:1400/x.xml\" ZoneName=\"" + name +
+         "\" BootSeq=\"7\" SWGen=\"1\"" + more + (inner.empty() ? "/>" : ">" + inner + "</ZoneGroupMember>");
+}
+
+static void test_room_list_reader() {
+  const std::string pair = " ChannelMapSet=\"RIN_D:LF,LF;RIN_D2:RF,RF\"";
+  const std::string xml =
+      "<ZoneGroupState><ZoneGroups><ZoneGroup Coordinator=\"RIN_A\" ID=\"RIN_A:1\">" +
+      member("RIN_B", "B &amp; &gt; C") + member("RIN_A", "A") + member("RIN_C", "C") + member("RIN_E", "E") +
+      "</ZoneGroup><ZoneGroup Coordinator=\"RIN_K\" ID=\"RIN_K:1\">" + member("RIN_K", "K") +
+      member("RIN_D2", "D", " Invisible=\"1\"" + pair) + member("RIN_D", "D", pair) +
+      member("RIN_L", "L", " HTSatChanMapSet=\"RIN_L:LF,RF;RIN_S:SW\"",
+             "<Satellite UUID=\"RIN_S\" ZoneName=\"L\" Invisible=\"1\"/>") +
+      member("RIN_X", "X", " Invisible=\"1\"") + "</ZoneGroup><ZoneGroup Coordinator=\"RIN_Z\" ID=\"RIN_Z:1\">" +
+      member("RIN_Z", "Boost", " IsZoneBridge=\"1\"") +
+      "</ZoneGroup></ZoneGroups><VanishedDevices><Device UUID=\"RIN_V\"/></VanishedDevices></ZoneGroupState>";
+  for (size_t size : {1, 3, 64, 100000}) {
+    std::vector<std::string> rooms, others;
+    auto each = [&](const Room &r, bool visible) { (visible ? rooms : others).push_back(r.uuid); };
+    auto b = read_list(xml, {"RIN_B", false, nullptr, each}, size);
+    CHECK(b->complete() && b->host == "RIN_B" && b->visible_rooms == 7 && b->list.type == 1);
+    CHECK(rooms == (std::vector<std::string>{"RIN_B", "RIN_A", "RIN_C", "RIN_E", "RIN_K", "RIN_D", "RIN_L"}));
+    CHECK(others == (std::vector<std::string>{"RIN_D2", "RIN_S", "RIN_X", "RIN_Z"}));
+    CHECK(b->list.groups.size() == 1 && b->list.rooms.size() == 4 && b->list.groups[0].more == 0);
+    CHECK(b->list.groups[0].id == "RIN_A:1" && b->list.groups[0].coordinator == "RIN_A");
+    CHECK(b->list.groups[0].members == (std::vector<std::string>{"RIN_A", "RIN_B", "RIN_C", "RIN_E"}));
+    const Room *r = b->list.room("RIN_B");
+    CHECK(r != nullptr && r->name == "B & > C" && r->ip == "10.0.0.9" && r->boot_seq == "7" &&
+          r->coordinator == "RIN_A" && r->group_id == "RIN_A:1");
+  }
+  auto read = [&](const std::string &room, bool few = false) {
+    return read_list(xml, {room, few, [](const std::string &u) { return u == "RIN_E"; }, nullptr}, 50);
+  };
+  // Short of RAM: the room, its coordinator, and the number of the others that are not hidden.
+  auto few = read("RIN_B", true);
+  CHECK(few->list.groups[0].members == (std::vector<std::string>{"RIN_A", "RIN_B"}) && few->list.rooms.size() == 2);
+  CHECK(few->list.groups[0].more == 1);
+  // The other half of a pair, and a sub: the visible room that they belong to.
+  for (bool some : {false, true}) {
+    auto half = read("RIN_D2", some), sub = read("RIN_S", some);
+    CHECK(half->host == "RIN_D" && half->list.room("RIN_D") != nullptr && half->list.groups[0].coordinator == "RIN_K");
+    CHECK(sub->host == "RIN_L" && sub->list.room("RIN_L") != nullptr && sub->list.room("RIN_K") != nullptr);
+  }
+  // Not clear to which one, or not there at all.
+  for (const char *room : {"RIN_X", "RIN_Z", "RIN_V", "RIN_", ""}) {
+    auto none = read(room);
+    CHECK(none->complete() && none->host.empty() && none->list.rooms.empty() && none->list.groups.empty());
+  }
+  CHECK(!read_list(xml.substr(0, xml.find("</ZoneGroups>")), {"RIN_B", false, nullptr, nullptr}, 50)->complete());
+  CHECK(!read_list("<a/>", {"RIN_B", false, nullptr, nullptr}, 50)->complete());
+  CHECK(read_list("<ZoneGroups/>", {"RIN_B", false, nullptr, nullptr}, 50)->complete());
+  // A tag with no end is not kept, and an ID that is too long is no room.
+  CHECK(read_list("<ZoneGroups><ZoneGroup ID=\"" + std::string(9000, 'x'), {"RIN_B", false, nullptr, nullptr}, 50)
+            ->list.groups.empty());
+  CHECK(read_list("<ZoneGroups><ZoneGroup>" + member(std::string(64, 'x'), "Long") + "</ZoneGroup></ZoneGroups>",
+                  {"", false, nullptr, nullptr}, 50)
+            ->visible_rooms == 0);
+}
+
 static void test_recorded_filter(const std::string &reply) {
   const Topology want = topology_of(reply);
   const std::string small = filtered(reply, reply.size(), reply.size());
@@ -1143,6 +1273,21 @@ static void test_recorded(const std::string &dir) {
     CHECK(r.ok && parse_zone_group_state(r.get("ZoneGroupState"), t));
     CHECK(!t.rooms.empty());
     test_recorded_filter(s);
+    CHECK(t.type == 2);
+    // The reader keeps the same group, with the same rooms.
+    for (const auto &room : t.rooms) {
+      auto reader = std::make_shared<RoomListReader>(RoomListReader::Options{room.uuid, false, nullptr, nullptr});
+      BodyFilter filter = RoomListReader::filter(reader);
+      for (size_t at = 0; at < s.size(); at += 1000) {
+        std::string piece = s.substr(at, 1000);
+        filter(piece);
+      }
+      const Group *g = t.group_of(room.uuid);
+      CHECK(reader->complete() && reader->host == room.uuid && reader->list.type == 2);
+      CHECK(reader->visible_rooms == static_cast<int>(t.rooms.size()));
+      CHECK(reader->list.groups.size() == 1 && reader->list.groups[0].members == g->members);
+      CHECK(reader->list.rooms.size() == g->members.size() && reader->list.room(room.uuid)->name == room.name);
+    }
     for (const auto &room : t.rooms)
       CHECK(!room.uuid.empty() && !room.ip.empty() && !room.name.empty());
   }
@@ -1333,6 +1478,7 @@ int main(int argc, char **argv) {
   test_gena_client();
   test_topology_inline();
   test_zone_group_filter();
+  test_room_list_reader();
   test_favorites_inline();
   test_model();
   test_state_rules();

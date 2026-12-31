@@ -212,7 +212,8 @@ Speaker &Network::add(const std::string &uuid, const std::string &ip, const std:
   s.ip = ip;
   s.name = name;
   s.household = household;
-  this->houses_[household];
+  if (this->houses_.count(household) == 0)
+    this->houses_[household].type = this->houses_.size() == 2 ? 1 : 2;
   return s;
 }
 
@@ -223,6 +224,11 @@ bool Network::event_can_come() {
   }
   Network *net = g_network;
   return net == nullptr || !net->idle();
+}
+
+void Network::set_type(const std::string &household, int type) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->houses_[household].type = type;
 }
 
 void Network::start() {
@@ -567,10 +573,12 @@ std::string Network::topology_(const std::string &household) {
             "WifiEnabled=\"1\" EthLink=\"0\" Orientation=\"0\" RoomCalibrationState=\"4\" SecureRegState=\"3\" "
             "VoiceConfigState=\"0\" MicEnabled=\"0\" HeadphoneSwapActive=\"0\" AirPlayEnabled=\"1\" "
             "LineInActiveMask=\"0\" MoreInfo=\"\" SSLPort=\"1443\" HHSSLPort=\"1843\"";
-  auto member = [&rest](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
+  const int type = this->houses_.at(household).type;
+  const std::string gen = type != 0 ? " SWGen=\"" + std::to_string(type) + "\"" : "";
+  auto member = [&rest, &gen](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
     return std::string("<") + tag + " UUID=\"" + s.uuid + "\" Location=\"http://" + s.ip +
            ":1400/xml/device_description.xml\" ZoneName=\"" + esc(s.name) +
-           "\" Icon=\"\" Configuration=\"1\" SoftwareVersion=\"85.0-64200\" SWGen=\"2\"" + more +
+           "\" Icon=\"\" Configuration=\"1\" SoftwareVersion=\"85.0-64200\"" + gen + more +
            " BootSeq=\"" + std::to_string(s.boot_seq) + "\" WirelessMode=\"1\" IdleState=\"1\"" + rest +
            (inner.empty() ? "/>" : ">" + inner + "</" + tag + ">");
   };
@@ -949,9 +957,12 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   Reply rp;
   if (rq.method == "GET") {
     if (rq.path == "/xml/device_description.xml") {
+      this->called_(s, "description");
+      const int type = this->houses_.at(s.household).type;
+      const std::string gen = type != 0 ? "<swGen>" + std::to_string(type) + "</swGen>" : "";
       rp.body = "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><modelNumber>S14"
-                "</modelNumber><modelName>Sonos Beam</modelName><softwareVersion>85.0-64200</softwareVersion>"
-                "<swGen>2</swGen><UDN>uuid:" + s.uuid + "</UDN><displayVersion>27.5</displayVersion><roomName>" +
+                "</modelNumber><modelName>Sonos Beam</modelName><softwareVersion>85.0-64200</softwareVersion>" +
+                gen + "<UDN>uuid:" + s.uuid + "</UDN><displayVersion>27.5</displayVersion><roomName>" +
                 esc(s.name) + "</roomName></device></root>";
     } else if (rq.path == "/xml/AVTransport1.xml") {
       rp.body = "<?xml version=\"1.0\"?><scpd><actionList><action><name>Play</name></action><action><name>Pause"

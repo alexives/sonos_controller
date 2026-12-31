@@ -41,7 +41,13 @@ bool get_household_id(const std::string &ip, std::string &out, std::string *erro
   SoapResult r;
   if (!call(ip, Service::DEVICE_PROPERTIES, "GetHouseholdID", {}, r, error))
     return false;
-  out = r.get("CurrentHouseholdID");
+  const std::string id = r.get("CurrentHouseholdID");
+  if (id.size() > HOUSEHOLD_MAX) {
+    if (error != nullptr)
+      *error = "GetHouseholdID: the ID is too long";
+    return false;
+  }
+  out = id;
   return true;
 }
 
@@ -58,6 +64,15 @@ bool get_zone_group_state(const std::string &ip, Topology &out, std::string *err
     return false;
   }
   return true;
+}
+
+bool get_zone_group_state(const std::string &ip, const std::shared_ptr<RoomListReader> &reader, std::string *error) {
+  SoapResult r = soap_call(ip, Service::ZONE_GROUP_TOPOLOGY, "GetZoneGroupState", {}, 4000,
+                           RoomListReader::filter(reader));
+  const bool ok = r.http_status == 200 && reader->complete();
+  if (!ok && error != nullptr)
+    *error = "GetZoneGroupState: " + (r.http_status == 200 ? "no ZoneGroups in reply" : r.error);
+  return ok;
 }
 
 bool get_transport_info(const std::string &ip, TransportInfo &out, std::string *error) {
@@ -171,7 +186,7 @@ bool get_eq(const std::string &ip, const std::string &eq_type, int &value, std::
 }
 
 bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string *error, int *total,
-                      std::string *update_id) {
+                      std::string *update_id, const FavoritesGoOn &goes_on) {
   // No more than MAX_ITEMS favorites are asked for.
   static const int PAGE = 5, MAX_RESTARTS = 3, MAX_ITEMS = 1000;
   int start = 0, restarts = 0;
@@ -199,6 +214,8 @@ bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string
       start = 0;
       continue;
     }
+    if (start == 0 && restarts == 0 && goes_on && !goes_on(all, id))
+      return true;
     int index = start;
     for (auto &i : items)
       item(index++, std::move(i));
@@ -250,10 +267,13 @@ bool parse_alarm_list(const std::string &xml, std::vector<Alarm> &out) {
   return true;
 }
 
-bool list_alarms(const std::string &ip, Alarms &out, std::string *error) {
-  SoapResult r;
-  if (!call(ip, Service::ALARM_CLOCK, "ListAlarms", {}, r, error))
+static bool read_alarm_list(const std::string &ip, Alarms &out, std::string *error, BodyFilter filter) {
+  SoapResult r = soap_call(ip, Service::ALARM_CLOCK, "ListAlarms", {}, 4000, std::move(filter));
+  if (!r.ok) {
+    if (error != nullptr)
+      *error = "ListAlarms: " + r.error;
     return false;
+  }
   out.version = r.get("CurrentAlarmListVersion");
   if (!parse_alarm_list(r.get("CurrentAlarmList"), out.items)) {
     if (error != nullptr)
@@ -261,6 +281,15 @@ bool list_alarms(const std::string &ip, Alarms &out, std::string *error) {
     return false;
   }
   return true;
+}
+
+bool list_alarms(const std::string &ip, Alarms &out, std::string *error) {
+  return read_alarm_list(ip, out, error, nullptr);
+}
+
+bool list_alarm_times(const std::string &ip, Alarms &out, std::string *error) {
+  static const char *const KEPT[] = {"ID", "StartTime", "RoomUUID", nullptr};
+  return read_alarm_list(ip, out, error, attr_filter(KEPT));
 }
 
 bool get_running_alarm(const std::string &ip, RunningAlarm &out, std::string *error) {
