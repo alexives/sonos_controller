@@ -22,6 +22,10 @@ extern "C" uint32_t __wrap__ZN7esphome6millisEv() {
 extern "C" uint64_t __real__ZN7esphome9millis_64Ev();
 extern "C" uint64_t __wrap__ZN7esphome9millis_64Ev() { return __real__ZN7esphome9millis_64Ev() + passed_ms; }
 
+// ---------------------------------------------------------------- restarts
+
+extern "C" void __wrap__ZN7esphome11Application11safe_rebootEv(void *) { chip::restarts++; }
+
 // ---------------------------------------------------------------- preferences
 
 using esphome::host::HostPreferenceBackend;

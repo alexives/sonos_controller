@@ -117,6 +117,7 @@ void UiTest::setup() {
     return out;
   });
   std::thread([] {
+    t->on_main([] {});  // until every component is set up
     const int code = run_tests(all_tests(), getenv("TEST"));
     fflush(nullptr);
     __gcov_dump();  // _exit() does not write the line counts

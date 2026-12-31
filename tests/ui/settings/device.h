@@ -17,9 +17,11 @@
 
 #include <chrono>
 #include <future>
+#include <string>
 
 #include "esphome/components/panel_settings/panel_settings.h"
 #include "esphome/components/ui_test/ui_test.h"
+#include "esphome/components/wifi/wifi_component.h"
 
 #include "chip.h"
 
@@ -56,9 +58,41 @@ struct Device {
   // The cookie of a browser that signed in.
   std::string cookie() { return "sonos_panel=" + this->settings.token(); }
 
+  using Reply = esphome::web_server_base::TestReply;
+  Reply get(const std::string &url) {
+    return this->web.request({.url = url, .headers = {{"Cookie", this->cookie()}}});
+  }
+  Reply post(const std::string &url, const std::string &body) {
+    return this->web.request({.method = "POST", .url = url, .headers = {{"Cookie", this->cookie()}}, .body = body});
+  }
+  // As the page does it: one change, which the main loop then applies.
+  int set(const std::string &key, const std::string &value) {
+    const int status = this->post("/api/set", "k=" + encode(key) + "&v=" + encode(value)).status;
+    this->loop();
+    return status;
+  }
+  // The data the page shows now (Panel; a Dial needs request()).
+  std::string state() {
+    esphome::ui_test::t->advance(3000);  // it is made again every 2 s
+    this->loop();
+    return this->get("/api/state").body;
+  }
+
+  static std::string encode(const std::string &text) {
+    std::string out;
+    for (unsigned char c : text) {
+      char buf[4];
+      snprintf(buf, sizeof buf, "%%%02X", c);
+      out += buf;
+    }
+    return out;
+  }
+
   // Not on the stack: the logger keeps a pointer to it.
   esphome::panel_settings::PanelSettings &settings = *new esphome::panel_settings::PanelSettings;
   esphome::web_server_base::WebServerBase web;
 };
+
+inline bool has(const std::string &text, const std::string &part) { return text.find(part) != std::string::npos; }
 
 }  // namespace settings

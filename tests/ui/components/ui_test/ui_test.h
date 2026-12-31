@@ -30,8 +30,9 @@ class UiTest : public Component {
  public:
   void setup() override;
   void loop() override;
-  // Before the Sonos component starts its worker.
-  float get_setup_priority() const override { return setup_priority::HARDWARE; }
+  // Before the Sonos component starts its worker, and before a component that
+  // asks for the controller: that makes it, with the event port of then.
+  float get_setup_priority() const override { return setup_priority::HARDWARE + 1; }
 
   void set_sonos(sonos::SonosComponent *s) { this->sonos_ = s; }
   void set_display(snapshot::Snapshot *d) { this->display_ = d; }

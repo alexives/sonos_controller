@@ -16,6 +16,7 @@ WRAPPED = (
     "_ZN7esphome9millis_64Ev",  # millis_64()
     "_ZNK7esphome4host21HostPreferenceBackend4saveEPKhm",  # save(const uint8_t *, size_t)
     "_ZNK7esphome4host21HostPreferenceBackend4loadEPhm",  # load(uint8_t *, size_t)
+    "_ZN7esphome11Application11safe_rebootEv",  # App.safe_reboot()
     "getaddrinfo",
 )
 
