@@ -248,6 +248,14 @@ size_t Network::subscriptions() {
   return this->subs_.size();
 }
 
+std::string Network::sid_of(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (const auto &s : this->subs_)
+    if (s.uuid == uuid)
+      return s.sid;
+  return "";
+}
+
 bool Network::idle() {
   std::lock_guard<std::mutex> g(this->lock_);
   return this->out_.empty() && this->sending_ == 0;

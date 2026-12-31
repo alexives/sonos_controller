@@ -11,6 +11,7 @@
 #include <cstring>
 #include <thread>
 
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "check.h"
@@ -591,7 +592,7 @@ void test_unreadable_event() {
   r.boot();
   int fd = fake::connect_local(r.ctl.event_port());
   CHECK(fd >= 0);
-  fake::send_text(fd, "NOTIFY /notify/1 HTTP/1.1\r\nSID: x\r\nContent-Length: 500\r\n\r\ncut");
+  fake::send_text(fd, "NOTIFY /notify/1 HTTP/1.1\r\nSID: " + r.net.sid_of(K) + "\r\nContent-Length: 500\r\n\r\ncut");
   ::close(fd);
   CHECK(r.until([&](const State &) { return r.logged("Could not read an event"); }));
   r.net.with(D, [](fake::Speaker &s) { s.uri = RADIO; });
@@ -615,6 +616,109 @@ void test_unknown_event() {
     reader.join();
     ::close(fd);
     CHECK(reply.find(method[0] == 'N' ? " 412 " : " 405 ") != std::string::npos);
+  }
+}
+
+// The same from a sender with no subscription: no new read of the state.
+void test_unreadable_unknown_event() {
+  Rig r;
+  r.boot();
+  int fd = fake::connect_local(r.ctl.event_port());
+  fake::send_text(fd, "NOTIFY /notify/1 HTTP/1.1\r\nSID: uuid:other\r\nContent-Length: 500\r\n\r\ncut");
+  ::shutdown(fd, SHUT_WR);
+  r.step();
+  CHECK(fake::read_all(fd).empty());  // the step read it
+  ::close(fd);
+  const int reads = r.count(D, "GetPositionInfo");
+  r.advance(6000);
+  r.step();
+  CHECK(!r.logged("Could not read an event") && r.count(D, "GetPositionInfo") == reads);
+}
+
+// A speaker is known by its address, with no SID: only while it has a subscription.
+void test_event_from_address() {
+  Rig r;
+  r.net.with(K, [](fake::Speaker &s) { s.mute_events = true; });  // only the events from here
+  set_http_route_for_test([&](std::string &host, uint16_t &port) {
+    host = "127.0.0.1";
+    port = r.net.port_of("10.0.0.1");
+    return true;
+  });
+  GenaClient gena;
+  CHECK(gena.start(0));
+  gena.set_callback_host("127.0.0.1");
+  auto cut = [&] {
+    int fd = fake::connect_local(gena.port());
+    fake::send_text(fd, "NOTIFY / HT");
+    ::shutdown(fd, SHUT_WR);
+    gena.poll(1000, nullptr);
+    ::close(fd);
+    return gena.failed_events();
+  };
+  CHECK(gena.subscribe("10.0.0.1", Service::RENDERING_CONTROL) && cut() == 0);
+  CHECK(gena.subscribe("127.0.0.1", Service::AV_TRANSPORT) && cut() == 1);
+  CHECK(gena.unsubscribe("127.0.0.1", Service::AV_TRANSPORT) && cut() == 1);
+}
+
+// A sender that connects again and again with messages that are slow or not
+// complete. A command and the event of a speaker wait for no more than a few
+// short steps.
+void test_command_beside_broken_sender() {
+  const std::string start = "NOTIFY /notify/1 HTTP/1.1\r\nSID: uuid:other\r\n";
+  for (const std::string &message : {start + "Content-Length: 50000\r\n\r\n", start,
+                                     start + "Content-Length: 500\r\n\r\ncut",
+                                     start + "Content-Length: 70000\r\n\r\nxxx"}) {
+    const bool slow = message == start || message.find("50000") != std::string::npos;
+    Rig r;
+    r.boot();
+    const uint16_t port = r.ctl.event_port();
+    std::atomic<bool> run{true};
+    std::atomic<int> connected{0};
+    std::thread sender([&] {
+      while (run) {
+        int fd = fake::connect_local(port);
+        if (fd < 0)
+          continue;
+        connected++;
+        bool open = fake::send_text(fd, message);
+        while (slow && open && run) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          open = fake::send_text(fd, "x");
+        }
+        if (!slow) {
+          ::shutdown(fd, SHUT_WR);
+          fake::read_all(fd, 1000);
+        }
+        ::close(fd);
+      }
+    });
+    while (connected == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    // The command comes when the step has begun: it waits for the next one.
+    std::thread person([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      r.ctl.pause(K);
+    });
+    r.net.play_track(K, 1);
+    int steps = 0;
+    int64_t longest = 0;
+    auto done = [&] { return r.net.get(K).count("Pause") == 1 && r.group(K).title == "Second & last"; };
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < end && !done()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      r.step();
+      steps++;
+      longest = std::max<int64_t>(longest, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                               std::chrono::steady_clock::now() - t0).count());
+    }
+    CHECK(done() && longest < 1500);
+    if (slow)  // the others take no time, so many steps can end before the command comes
+      CHECK(steps <= 3);
+    CHECK(!r.logged("Could not read an event"));
+    run = false;
+    person.join();
+    r.ctl.stop();
+    sender.join();
   }
 }
 
@@ -2048,6 +2152,9 @@ const Test TESTS[] = {
     {"lost_subscription", test_lost_subscription},
     {"unreadable_event", test_unreadable_event},
     {"unknown_event", test_unknown_event},
+    {"unreadable_unknown_event", test_unreadable_unknown_event},
+    {"event_from_address", test_event_from_address},
+    {"command_beside_broken_sender", test_command_beside_broken_sender},
     {"offline_by_silence", test_offline_by_silence},
     {"offline_last_limit", test_offline_last_limit},
     {"one_failure", test_one_failure},

@@ -20,6 +20,11 @@ namespace sonos_core {
 namespace {
 
 constexpr size_t MAX_HEADERS = 64;
+// Connections that wait for poll(). On the chip each one can hold 5.7 KB of
+// data, and lwIP resets a connection when more than 6 wait
+// (CONFIG_LWIP_TCP_ACCEPTMBOX_SIZE). It ignores one over this number, and the
+// sender tries again.
+constexpr int EVENT_QUEUE = 4;
 
 std::string lower(std::string s) {
   for (auto &c : s)
@@ -124,12 +129,18 @@ class Receiver {
       setsockopt(this->fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
       this->set_ms_ = wait_ms;
     }
+    const int64_t begin = steady_ms();
     const ssize_t n = ::recv(this->fd_, buf, size, 0);
+    this->waited_ms_ += steady_ms() - begin;
     // The system can end the wait a moment early, so do not ask the clock.
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_ms < this->idle_ms_)
       this->late_ = true;
     return n;
   }
+  // A new limit for the whole message, from now on.
+  void allow(int total_ms) { this->end_ = steady_ms() + total_ms; }
+  // How long the sender let this side wait. Without the waits for memory.
+  int64_t waited_ms() const { return this->waited_ms_; }
   bool late() const { return this->late_; }
   bool expired() const { return steady_ms() >= this->end_; }
   const char *why(const char *other) const { return this->late_ ? "message took too long" : other; }
@@ -140,6 +151,7 @@ class Receiver {
   int set_ms_ = -1;
   int64_t end_;
   bool late_ = false;
+  int64_t waited_ms_ = 0;
 };
 
 // Whether a body of `size` fits in RAM with the decoded copies its parser
@@ -545,7 +557,7 @@ bool HttpServer::start(uint16_t port) {
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(port);
-  if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(fd, 4) != 0) {
+  if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(fd, EVENT_QUEUE) != 0) {
     ::close(fd);
     return false;
   }
@@ -563,12 +575,23 @@ void HttpServer::stop() {
   this->port_ = 0;
 }
 
-int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose) {
+bool HttpServer::is_slow_(const std::string &sender) {
+  const int64_t now = steady_ms();
+  this->slow_.erase(std::remove_if(this->slow_.begin(), this->slow_.end(),
+                                   [now](const std::pair<std::string, int64_t> &s) { return now >= s.second; }),
+                    this->slow_.end());
+  return std::any_of(this->slow_.begin(), this->slow_.end(),
+                     [&sender](const std::pair<std::string, int64_t> &s) { return s.first == sender; });
+}
+
+int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose, const IsKnown &is_known) {
   if (this->fd_ < 0)
     return 0;
   int handled = 0;
+  int briefs = 0;
   int wait_ms = timeout_ms;
-  int64_t last_accept = 0;  // set with the first connection
+  int64_t other_ms = this->limits_.other_ms;  // what is left of it
+  int64_t last_accept = 0, end = 0;           // set with the first connection
   while (last_accept == 0 || steady_ms() < last_accept) {
     fd_set rfds;
     FD_ZERO(&rfds);
@@ -582,17 +605,40 @@ int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter 
     int cfd = ::accept(this->fd_, reinterpret_cast<sockaddr *>(&peer), &len);
     if (cfd < 0)
       return handled;
-    if (last_accept == 0)
-      last_accept = steady_ms() + this->limits_.poll_ms;
-    set_timeouts(cfd, this->limits_.idle_ms);
+    const int64_t begin = steady_ms();
+    if (last_accept == 0) {
+      last_accept = begin + this->limits_.poll_ms;
+      end = begin + this->limits_.event_ms;
+    }
+    wait_ms = 0;  // drain other waiting connections, then return
     HttpRequest req;
     char ip[INET_ADDRSTRLEN];
     if (inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)) != nullptr)
       req.peer_ip = ip;
+    bool known = !is_known || is_known(req.peer_ip, req.headers);
+    std::string sender = req.peer_ip;  // or the SID, when only that is known: a router gives all the same address
+    bool full_time = known && !(is_known && this->is_slow_(sender));
+    const bool brief = !full_time && other_ms <= 0;
+    set_timeouts(cfd, this->limits_.idle_ms);
     std::string start_line;
-    Receiver in(cfd, this->limits_.idle_ms, this->limits_.event_ms);
-    if (read_message(in, start_line, req.headers, req.body, HTTP_MAX_EVENT, false, nullptr, choose,
-                     &req.received)) {
+    const int64_t others = brief ? this->limits_.brief_ms : other_ms;
+    Receiver in(cfd, this->limits_.idle_ms, static_cast<int>(full_time ? end - begin : std::min(others, end - begin)));
+    auto with_headers = [&](const std::map<std::string, std::string> &headers) -> BodyFilter {
+      if (!known && is_known(req.peer_ip, headers)) {
+        known = true;
+        auto sid = headers.find("sid");
+        if (sid != headers.end())
+          sender = sid->second;
+        full_time = !this->is_slow_(sender);
+        if (full_time)
+          in.allow(static_cast<int>(end - steady_ms()));
+      }
+      return choose ? choose(headers) : nullptr;
+    };
+    const bool ok = read_message(in, start_line, req.headers, req.body, HTTP_MAX_EVENT, false, nullptr, with_headers,
+                                 &req.received);
+    const int64_t took = steady_ms() - begin;  // without the handler: it can wait for a speaker
+    if (ok) {
       size_t a = start_line.find(' ');
       size_t b = start_line.find(' ', a + 1);
       if (a != std::string::npos) {
@@ -604,11 +650,17 @@ int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter 
                           "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
       send_all(cfd, reply);
       handled++;
-    } else {
+    } else if (known) {
       this->failed_++;
+      // Also when it closed in the end: the next one would take as long.
+      if (is_known && full_time && in.waited_ms() > this->limits_.other_ms)
+        this->slow_.emplace_back(sender, steady_ms() + this->limits_.slow_ms);
     }
     ::close(cfd);
-    wait_ms = 0;  // drain other waiting connections, then return
+    if (!full_time)
+      other_ms -= std::max<int64_t>(1, took);  // many short ones count too
+    if (brief && !full_time && ++briefs >= EVENT_QUEUE)
+      break;  // no known sender waited behind them
   }
   return handled;  // the rest waits for the next call
 }

@@ -1,5 +1,6 @@
 #include "gena.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 #include "clock.h"
@@ -151,6 +152,13 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
         return zone_group_filter();
     return nullptr;
   };
+  // By its address, or by the SID when the network changes the address.
+  auto is_known = [this](const std::string &ip, const std::map<std::string, std::string> &headers) {
+    auto sid = headers.find("sid");
+    return std::any_of(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) {
+      return s.ip == ip || (sid != headers.end() && s.sid == sid->second);
+    });
+  };
   this->server_.poll(timeout_ms, [&](HttpRequest &req) {
     if (req.method != "NOTIFY")
       return 405;
@@ -172,7 +180,7 @@ void GenaClient::poll(int timeout_ms, const Callback &on_event,
       return 200;
     }
     return 412;  // unknown SID: Precondition Failed, the speaker drops it
-  }, choose);
+  }, choose, is_known);
 
   int64_t now = now_ms();
   for (size_t i = 0; i < this->subs_.size();) {

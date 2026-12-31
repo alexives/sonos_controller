@@ -145,6 +145,7 @@ class Network {
   void leave(const std::string &uuid);  // from another app; a coordinator hands its group on
 
   size_t subscriptions();
+  std::string sid_of(const std::string &uuid);  // of one subscription on it; empty: none
   Stats take_stats();  // since the last call
   bool idle();  // no event waits to go out
 
