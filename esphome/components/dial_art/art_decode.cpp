@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <vector>
 
 #include <JPEGDEC.h>
@@ -179,12 +180,46 @@ class JpegHeader {
   bool began_ = false, scan_ = false;
 };
 
+// What JPEGDEC knows about its place in the file. It has no function for that,
+// and its only member is this.
+const JPEGIMAGE &state(const JPEGDEC &jpeg) {
+  static_assert(std::is_standard_layout_v<JPEGDEC> && sizeof(JPEGDEC) == sizeof(JPEGIMAGE));
+  return reinterpret_cast<const JPEGIMAGE &>(jpeg);
+}
+
 struct JpegJob {
   const ReadFn *read;
+  const JPEGIMAGE *jpeg;
   Target t;
   bool failed = false;
+  bool ended = false;  // all of the file was read
   bool average = false;
+  bool progressive = false;
+  int scale = 1, w = 0, h = 0;  // the size as the decoder gives it
+  int rows = 0;                 // from the top, that were drawn over the full width
   std::vector<int16_t> sx, sy;  // output column, row -> source column, row
+
+  // The decoder does not say that a file ends before its picture does: it goes
+  // on with what is in its buffer, or draws gray. The file is read ahead of
+  // that, so its end alone says nothing.
+  bool from_file(const JPEGDRAW &d) const {
+    const JPEGIMAGE &s = *this->jpeg;
+    if (!this->progressive)
+      return !this->ended || s.iVLCOff + static_cast<int>(s.bb.ulBitOff + 7) / 8 <= s.iVLCSize;
+    // Drawn after the last scan. The first scans have the mean color of each
+    // block, for all the rows; the ones after them only make it sharper. So a
+    // row is there when its mean colors are.
+    if (s.ucQuantScanned != (1 << s.ucNumComponents) - 1)
+      return false;  // a color without a scan
+    if (s.iScanStart != 0 || s.cApproxBitsHigh != 0 || s.iScanY >= s.iScanCY)
+      return true;
+    const int own = s.ucComponentsInScan > 1 ? 1 : std::max<int>(1, s.JPCI[s.ucScanComp].v_samp_factor);
+    const int blocks = s.JPCI[0].v_samp_factor / own;  // of the picture, in a row of the scan
+    return d.y + d.iHeight <= s.iScanY * blocks * 8 / this->scale;
+  }
+
+  // Four of five rows are enough to know an album by.
+  bool enough() const { return this->rows * 5 >= this->h * 4; }
 };
 
 int32_t jpeg_read(JPEGFILE *f, uint8_t *buf, int32_t len) {
@@ -195,8 +230,10 @@ int32_t jpeg_read(JPEGFILE *f, uint8_t *buf, int32_t len) {
     n = 0;
   }
   f->iPos += n;
-  if (n < len)
+  if (n < len) {
     f->iSize = f->iPos;  // the size was not known: this is the end
+    job->ended = true;
+  }
   return n;
 }
 
@@ -214,6 +251,10 @@ void jpeg_close(void *) {}
 
 int jpeg_draw(JPEGDRAW *d) {
   auto *job = static_cast<JpegJob *>(d->pUser);
+  if (!job->from_file(*d))
+    return 0;  // ends the decode
+  if (d->x + d->iWidthUsed >= job->w)
+    job->rows = d->y + d->iHeight;
   const int size = job->t.size;
   for (int y = 0; y < size; y++) {
     const int sy = job->sy[y] - d->y;
@@ -259,6 +300,7 @@ bool decode_jpeg(const ReadFn &read, Target &t, std::string &error) {
   const ReadFn filtered = [&header](uint8_t *buf, int len) { return header.read(buf, len); };
   JpegJob job{};
   job.read = &filtered;
+  job.jpeg = &state(*jpeg);
   job.t = t;
   if (!jpeg->open(&job, INT32_MAX, jpeg_close, jpeg_read, jpeg_seek, jpeg_draw)) {
     error = header.bad ? std::string("bad JPEG header")
@@ -281,7 +323,11 @@ bool decode_jpeg(const ReadFn &read, Target &t, std::string &error) {
   while (scale < 8 && std::min(w, h) / (scale * 2) >= t.size)
     scale *= 2;
   option = scale == 1 ? 0 : scale;  // JPEG_SCALE_HALF = 2, _QUARTER = 4, _EIGHTH = 8
-  const Crop c((w + scale - 1) / scale, (h + scale - 1) / scale);
+  job.scale = scale;
+  job.w = (w + scale - 1) / scale;
+  job.h = (h + scale - 1) / scale;
+  job.progressive = jpeg->getJPEGType() == JPEG_MODE_PROGRESSIVE;
+  const Crop c(job.w, job.h);
   job.average = c.side * 2 >= t.size * 3;
   for (int i = 0; i < t.size; i++) {
     int s = (2 * i + 1) * c.side / (2 * t.size);
@@ -292,16 +338,20 @@ bool decode_jpeg(const ReadFn &read, Target &t, std::string &error) {
   }
   const int ok = jpeg->decode(0, 0, option);
   const int err = jpeg->getLastError();
-  const bool progressive = jpeg->getJPEGType() == JPEG_MODE_PROGRESSIVE;
   jpeg->close();
   if (job.failed) {
     error = "the download stopped";
     return false;
   }
-  if (!ok) {
+  // What stands in for the rest of a cut file can be an error too.
+  if (!ok && !(job.ended && job.enough())) {
     error = err == JPEG_ERROR_MEMORY ? "no memory for a " + std::to_string(w) + " x " + std::to_string(h) +
-                                           (progressive ? " progressive JPEG" : " JPEG")
+                                           (job.progressive ? " progressive JPEG" : " JPEG")
                                      : "JPEG error " + std::to_string(err);
+    return false;
+  }
+  if (!job.enough()) {
+    error = "JPEG: the file ends early";
     return false;
   }
   return true;

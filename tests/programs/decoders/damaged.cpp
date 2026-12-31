@@ -123,13 +123,17 @@ TEST(png_cut_off) {
 // Zeros stand in for the end of the file while the decoder looks ahead. They
 // are no part of the picture: they could complete a copy that fills the rest.
 TEST(png_cut_off_near_the_end) {
-  for (png::Pack pack : {png::STORED, png::FIXED, png::DYNAMIC}) {
+  // The last one has many copies, which can end in the distance of one.
+  const auto copies = [](int x, int y) { return png::noisy(x % 30, y % 3); };
+  const std::pair<png::Pack, std::function<png::Samples(int, int)>> kinds[] = {
+      {png::STORED, png::noisy}, {png::FIXED, png::noisy}, {png::DYNAMIC, png::noisy}, {png::DYNAMIC, copies}};
+  for (const auto &[pack, at] : kinds) {
     png::Spec s;
     s.w = 40;
     s.h = 30;
     s.idat = 100;
     s.pack = pack;
-    s.at = png::noisy;
+    s.at = at;
     const std::string file = png::make(s);
     const auto whole = decode(file);
     int wrong = 0, wrong_error = 0;
@@ -160,8 +164,8 @@ TEST(jpeg_cut_off) {
     for (size_t n = 0; n <= file.size(); n++) {
       for (const bool cut : {false, true}) {
         const auto d = decode(file.substr(0, n), 700, cut);
-        // Nothing without the start of the scan is a picture. With it, what has
-        // arrived is drawn (see the quarantined test below).
+        // Nothing without the start of the scan is a picture. The tests below
+        // are about the cuts after it.
         accepted_short += d.ok && n < file.find("\xFF\xDA");
         no_error += !d.ok && d.error.empty();
       }
@@ -171,18 +175,132 @@ TEST(jpeg_cut_off) {
   }
 }
 
-TEST_QUARANTINED(jpeg_cut_off_in_its_scan, "a JPEG cut off in its picture data can be taken as whole") {
-  jpg::Spec s;
-  s.before = jpg::segment(0xFE, std::string(600, 'x'));
-  s.at = [](int bx, int by) { return png::noise(bx, by, 0) & 0xFFFFFF; };
-  const std::string file = jpg::make(s);
-  const auto whole = decode(file);
-  int wrong = 0;
-  for (size_t n = 0; n + 16 < file.size(); n++) {
-    const auto d = decode(file.substr(0, n));
-    wrong += d.ok && d.px != whole.px;
+// How much of a cut picture, from the top, is as in the whole one. What is not
+// has to be the background, so there must be nothing made up: -1 if there is.
+// A column away from the round corners stands for each row.
+double from_the_file(const Decoded &cut, const Decoded &whole) {
+  int rows = 0;
+  const auto row_is = [&](int y, auto same) {
+    for (int x = RADIUS; x < SIZE - RADIUS; x++)
+      if (!same(x, y))
+        return false;
+    return true;
+  };
+  while (rows < SIZE && row_is(rows, [&](int x, int y) { return cut.at(x, y) == whole.at(x, y); }))
+    rows++;
+  // A row of blocks can have arrived in part.
+  int empty = SIZE;
+  const int back = rgb565(BACKGROUND >> 16, BACKGROUND >> 8 & 255, BACKGROUND & 255);
+  while (empty > rows && row_is(empty - 1, [&](int x, int y) { return cut.at(x, y) == back; }))
+    empty--;
+  return empty - rows > SIZE / 6 ? -1 : rows / double(SIZE);
+}
+
+uint32_t colorful(int bx, int by) { return 0x202020 + (png::noise(bx, by, 0) & 0xBFBFBF); }
+
+// A file that ends in its picture data shows when at least 80% of the rows are
+// there. JPEGDEC itself takes any of these for whole.
+TEST(jpeg_cut_off_in_its_scan) {
+  struct Kind {
+    const char *name;
+    int size;
+    bool half_color, progressive;
+  };
+  // 96: all of the file is in the decoder's buffer before the first row.
+  const Kind kinds[] = {{"small", 96, false, false},       {"small, progressive", 96, false, true},
+                        {"half color", 320, true, false},  {"half color, progressive", 320, true, true},
+                        {"large", 800, false, false},      {"large, progressive", 800, false, true},
+                        {"odd size", 333, true, false},    {"odd size, progressive", 333, true, true}};
+  for (const Kind &k : kinds) {
+    for (const int restart : {0, 7}) {
+      jpg::Spec s;
+      s.w = s.h = k.size;
+      s.half_color = k.half_color;
+      s.progressive = k.progressive;
+      s.restart = restart;
+      s.at = colorful;
+      const std::string file = jpg::make(s);
+      const size_t start = file.find("\xFF\xDA"), data = file.size() - 2 - start;
+      const auto whole = decode(file);
+      CHECK(whole.ok);
+      for (const int percent : {5, 50, 75, 85, 97}) {
+        const auto d = decode(file.substr(0, start + data * percent / 100));
+        const double rows = d.ok ? from_the_file(d, whole) : 0;
+        const bool good = percent < 80 ? !d.ok && !d.error.empty() : d.ok && rows >= 0.78 && rows < percent / 100.0 + 0.02;
+        if (!good)
+          fprintf(stderr, "%s, restart %d, %d%%: ok %d, '%s', rows %.2f\n", k.name, restart, percent, d.ok,
+                  d.error.c_str(), rows);
+        CHECK(good);
+      }
+      // Only the end marker is gone, or a part of it.
+      for (const int gone : {1, 2}) {
+        const auto d = decode(file.substr(0, file.size() - gone));
+        CHECK(d.ok && d.px == whole.px);
+      }
+    }
   }
-  CHECK(whole.ok && wrong == 0);
+}
+
+// Cut at each byte, and with the end of the file at each place in the buffer.
+TEST(jpeg_cut_off_shows_no_made_up_rows) {
+  for (const bool progressive : {false, true}) {
+    for (const int more : {0, 700, 1500}) {
+      jpg::Spec s;
+      s.progressive = progressive;
+      s.before = jpg::segment(0xFE, std::string(more, 'x'));
+      s.h = s.w = more == 0 ? 96 : 240;
+      s.at = colorful;
+      const std::string file = jpg::make(s);
+      const auto whole = decode(file);
+      int wrong = 0, shown = 0;
+      for (size_t n = file.find("\xFF\xDA"); n < file.size(); n++) {
+        const auto d = decode(file.substr(0, n));
+        shown += d.ok;
+        wrong += d.ok && from_the_file(d, whole) < 0.78;
+      }
+      CHECK(whole.ok && wrong == 0 && shown > 0);
+    }
+  }
+}
+
+// In a progressive file the rows arrive once in each scan. They count when they
+// have their colors: the later scans make them sharper.
+TEST(jpeg_progressive_cut_off_between_scans) {
+  for (const bool half_color : {false, true}) {
+    for (const bool gray : {false, true}) {
+      for (const char *apart : {"", "012", "120"}) {
+        jpg::Spec s;
+        s.w = s.h = 320;
+        s.gray = gray;
+        s.half_color = half_color;
+        s.progressive = s.details = true;
+        s.apart = gray && apart[0] != '\0' ? "0" : apart;
+        s.at = colorful;
+        const std::string file = jpg::make(s);
+        const auto whole = decode(file);
+        CHECK(whole.ok);
+        std::vector<size_t> scans;
+        for (size_t at = 0; (at = file.find("\xFF\xDA", at)) != std::string::npos; at += 2)
+          scans.push_back(at);
+        const size_t colors = s.apart.size() == 3 ? 3 : 1;
+        CHECK(scans.size() == colors + (gray ? 1 : 3));
+        scans.push_back(file.size() - 2);
+        for (size_t i = 0; i + 1 < scans.size(); i++) {
+          const size_t length = scans[i + 1] - scans[i];
+          for (const int percent : {50, 75, 85, 97, 100}) {
+            const auto d = decode(file.substr(0, scans[i] + length * percent / 100));
+            // Before the last color, there is none of it.
+            const bool shows = i >= colors || (i == colors - 1 && percent > 80);
+            const bool good = d.ok == shows && (!shows || (i >= colors ? d.px == whole.px : from_the_file(d, whole) >= 0.78));
+            if (!good)
+              fprintf(stderr, "half %d gray %d apart '%s', scan %zu, %d%%: ok %d, '%s'\n", half_color, gray, apart, i,
+                      percent, d.ok, d.error.c_str());
+            CHECK(good);
+          }
+        }
+      }
+    }
+  }
 }
 
 // The end is an error in the middle of the picture: not a bad picture.

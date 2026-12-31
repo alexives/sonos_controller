@@ -14,7 +14,9 @@ struct Spec {
   std::function<uint32_t(int bx, int by)> at = [](int, int) { return 0x808080; };
   bool gray = false;
   bool half_color = false;   // 4:2:0, as most files are
-  bool progressive = false;  // one scan, with the mean of each block
+  bool progressive = false;  // a scan with the mean of each block
+  std::string apart;         // progressive: a scan for each of these colors ("012"), and not one for all
+  bool details = false;      // progressive: then a scan for each color with the rest of the blocks (nothing)
   int restart = 0;           // blocks (MCUs) between two restart markers
   std::string before;        // more segments, before the tables
 };
@@ -42,11 +44,12 @@ inline std::string make(const Spec &s) {
   out += segment(0xC4, std::string({0x10, 1}) + std::string(15, 0) + std::string(1, 0));
   if (s.restart != 0)
     out += segment(0xDD, {char(s.restart >> 8), char(s.restart)});
-  std::string scan{char(comps)};
-  for (int i = 0; i < comps; i++)
-    scan += {char(i + 1), 0};
-  scan += {0, char(s.progressive ? 0 : 63), 0};
-  out += segment(0xDA, scan);
+  const auto start = [&](int first, int count, int from, int to) {
+    std::string scan{char(count)};
+    for (int i = first; i < first + count; i++)
+      scan += {char(i + 1), 0};
+    out += segment(0xDA, scan + std::string({char(from), char(to), 0}));
+  };
 
   uint32_t bits = 0;
   int count = 0;
@@ -66,6 +69,15 @@ inline std::string make(const Spec &s) {
       put(~0u, 8 - count);
   };
   int last[3] = {0, 0, 0}, done = 0, marker = 0;
+  // Between two blocks (MCUs) of a scan.
+  const auto next = [&] {
+    if (s.restart != 0 && done != 0 && done % s.restart == 0) {
+      pad();
+      out += {char(0xFF), char(0xD0 + marker++ % 8)};
+      last[0] = last[1] = last[2] = 0;
+    }
+    done++;
+  };
   const auto block = [&](int comp, uint32_t c) {
     const double r = c >> 16 & 255, g = c >> 8 & 255, b = c & 255;
     const double v = comp == 0   ? 0.299 * r + 0.587 * g + 0.114 * b - 128
@@ -81,14 +93,26 @@ inline std::string make(const Spec &s) {
     if (!s.progressive)
       put(0, 1);
   };
-  for (int y = 0; y < (s.h + 8 * mcu - 1) / (8 * mcu); y++) {
-    for (int x = 0; x < (s.w + 8 * mcu - 1) / (8 * mcu); x++) {
-      if (s.restart != 0 && done != 0 && done % s.restart == 0) {
-        pad();
-        out += {char(0xFF), char(0xD0 + marker++ % 8)};
-        last[0] = last[1] = last[2] = 0;
+  const auto cells = [](int size, int cell) { return (size + cell - 1) / cell; };
+  // The scans of one color have the blocks that show, and no others.
+  for (const char color : s.apart) {
+    const int c = color - '0';
+    const int step = c == 0 ? 1 : mcu;
+    start(c, 1, 0, 0);
+    done = marker = 0;
+    for (int y = 0; y < cells(s.h, 8 * step); y++) {
+      for (int x = 0; x < cells(s.w, 8 * step); x++) {
+        next();
+        block(c, s.at(x * step, y * step));
       }
-      done++;
+    }
+    pad();
+  }
+  if (s.apart.empty())
+    start(0, comps, 0, s.progressive ? 0 : 63);
+  for (int y = 0; y < cells(s.h, 8 * mcu) && s.apart.empty(); y++) {
+    for (int x = 0; x < cells(s.w, 8 * mcu); x++) {
+      next();
       for (int j = 0; j < mcu; j++)
         for (int i = 0; i < mcu; i++)
           block(0, s.at(x * mcu + i, y * mcu + j));
@@ -97,6 +121,16 @@ inline std::string make(const Spec &s) {
     }
   }
   pad();
+  for (int c = 0; c < comps && s.progressive && s.details; c++) {
+    const int step = c == 0 ? 1 : mcu;
+    start(c, 1, 1, 63);
+    done = marker = 0;
+    for (int i = cells(s.h, 8 * step) * cells(s.w, 8 * step); i > 0; i--) {
+      next();
+      put(0, 1);
+    }
+    pad();
+  }
   return out + "\xFF\xD9";
 }
 
