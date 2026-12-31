@@ -31,7 +31,7 @@
   "panel_settings/web_page.h": 0,
   "sonos/sonos_component.cpp": 94,
   "sonos/sonos_component.h": 99,
-  "sonos_dial_ui/sonos_dial_ui.cpp": 65,
+  "sonos_dial_ui/sonos_dial_ui.cpp": 98,
   "sonos_dial_ui/sonos_dial_ui.h": 74,
   "sonos_fake/fake_network.cpp": 99,
   "sonos_fake/sonos_fake.h": 0,
@@ -43,6 +43,6 @@
   "speaker_guard/guard.h": 99,
   "speaker_guard/speaker_guard.h": 0,
   "Core": 96,
-  "Screen": 83,
-  "Combined": 89
+  "Screen": 89,
+  "Combined": 92
 }
