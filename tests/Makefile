@@ -102,6 +102,10 @@ coverage: $(foreach p,$(PROGRAMS),build/coverage/$(p))
 	  LLVM_PROFILE_FILE=build/coverage/$$p.profraw ./build/coverage/$$p || exit 1; done
 	python3 coverage.py $(CXX) $(COVERAGE_ARGS) $(PROGRAMS) $(call OWN_IN,coverage)
 
+# For coverage.py, when it gets no names.
+programs-list:
+	@echo $(PROGRAMS) $(call OWN_IN,coverage)
+
 # The core is not in it: it only pretends to be the speakers.
 build/asan/fake_speakers: build/asan/fake_speakers.o build/asan/fake_sonos.o
 	$(CXX) $(FLAGS_asan) -pthread -o $@ $^
@@ -161,4 +165,4 @@ lint:
 clean:
 	rm -rf build
 
-.PHONY: check site fake scale asan tsan coverage floor ui $(addprefix ui-,$(UI_BUILDS)) coverage-all report floor-all lint clean
+.PHONY: check programs-list site fake scale asan tsan coverage floor ui $(addprefix ui-,$(UI_BUILDS)) coverage-all report floor-all lint clean

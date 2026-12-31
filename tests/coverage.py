@@ -1,10 +1,11 @@
 """Line coverage of the Sonos core, per file, against the floor.
 
-    python3 coverage.py clang++ [--raise] <program>...
+    python3 coverage.py clang++ [--raise] [<program>...]
 
 Reads build/coverage/*.profraw, prints a table, writes the HTML report, and
 fails when a file is below its floor in coverage_floor.json. --raise moves the
-floor up to what is measured (never down). The programs are in build/coverage.
+floor up to what is measured (never down). The programs are in build/coverage;
+with no names, all those that `make coverage` runs.
 The files of other components that they build (programs/) come after the table:
 their floor is in coverage_floor_all.json (report.py).
 """
@@ -24,6 +25,8 @@ COMPONENTS = HERE.parent / "esphome/components"
 def main():
     cxx, raise_floor = sys.argv[1], "--raise" in sys.argv
     programs = [a for a in sys.argv[2:] if a != "--raise"]
+    if not programs:
+        programs = subprocess.check_output(["make", "--no-print-directory", "-sC", HERE, "programs-list"], text=True).split()
 
     def tool(name, *args):
         # The one that belongs to this compiler.
