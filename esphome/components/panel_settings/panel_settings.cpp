@@ -981,6 +981,11 @@ void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
 void PanelSettings::handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index,
                                size_t total) {
 #ifdef USE_OTA
+  // The server calls this for each POST that canHandle() takes, when its body
+  // is no form. Only /api/firmware, which needs a sign-in, goes to flash.
+  char buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  if (request->url_to(buf) != "/api/firmware")
+    return;
   if (index == 0) {
     this->ota_failed_ = false;
     this->ota_bytes_ = 0;
