@@ -39,6 +39,7 @@ struct Scale {
   std::vector<std::string> uuids;
   std::vector<std::string> warnings;
   int64_t longest_step = 0;
+  size_t reads = 0;  // full reads that ended
 
   static ControllerConfig config() {
     ControllerConfig c;
@@ -63,6 +64,7 @@ struct Scale {
     clock_for_test = test_clock;
     this->ctl.set_callback_host("127.0.0.1");
     this->ctl.set_log([this](LogLevel l, const char *m) {
+      this->reads += strstr(m, " households, ") != nullptr;  // the last line of each
       if (l <= LogLevel::WARN || strstr(m, "Largest ZoneGroupTopology") != nullptr)
         this->warnings.push_back(m);
     });
@@ -104,6 +106,11 @@ struct Scale {
     CHECK(ms >= 0);
     return ms;
   }
+  // Until one full read more than `before` is over.
+  void read_all(size_t before) {
+    CHECK(this->until([&](const State &) { return this->reads > before; }) >= 0);
+    this->settle();
+  }
   // Prints what happened since the last report.
   fake::Stats report(const char *what, int64_t ms) {
     fake::Stats s = this->net.take_stats();
@@ -125,16 +132,38 @@ void run(int players, int reply_ms, int event_ms) {
   printf("2 x %d players, %d ms before each reply, a speaker waits %d ms\n", players, reply_ms, event_ms);
   Scale r(players, reply_ms, event_ms);
 
-  // The first step reads everything, then subscribes to everything.
+  // The first start reads everything, then subscribes to everything. Another
+  // thread sees the rooms as a screen does.
   const int64_t t0 = real_ms();
-  r.step();
-  const int64_t first = real_ms() - t0;
+  std::atomic<bool> reading{true};
+  int64_t first_room = -1, last_room = -1, second_list = -1;
+  std::thread screen([&] {
+    while (reading && last_room < 0) {
+      size_t complete = 0;
+      const State x = r.ctl.snapshot();
+      for (const auto &g : x.groups)
+        complete += !g.title.empty() && x.room(g.coordinator)->volume_available;
+      const int64_t ms = real_ms() - t0;
+      if (second_list < 0 && x.rooms.size() == all)
+        second_list = ms;
+      if (first_room < 0 && complete > 0)
+        first_room = ms;
+      if (complete == all)
+        last_room = ms;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  const int64_t first = r.until([&](const State &) { return r.ctl.subscription_count() == 2 * (3 * n + 3); });
+  reading = false;
+  screen.join();
   const int64_t subscribed = test_clock();
   const int64_t drained = r.settle();
   fake::Stats st = r.report("start", first + drained);
   printf("    full read %lld ms, subscriptions %lld ms, then events %lld ms\n",
          static_cast<long long>(st.first_subscribe_ms - t0),
          static_cast<long long>(st.last_subscribe_ms - st.first_subscribe_ms), static_cast<long long>(drained));
+  printf("    all rooms in the list after %lld ms, the first one complete after %lld ms, the last one after %lld ms\n",
+         static_cast<long long>(second_list), static_cast<long long>(first_room), static_cast<long long>(last_room));
   State s = r.ctl.snapshot();
   CHECK(s.rooms.size() == all && s.groups.size() == all && s.favorites.size() == 40);
   CHECK(r.ctl.subscription_count() == 2 * (3 * n + 3) && r.net.subscriptions() == r.ctl.subscription_count());
@@ -177,6 +206,7 @@ void run(int players, int reply_ms, int event_ms) {
   CHECK(renamed >= 0);
 
   // The full read every 5 minutes, and a command that arrives just after it starts.
+  size_t before = r.reads;
   g_skip += 300000;
   t = real_ms();
   std::thread person([&] {
@@ -186,7 +216,7 @@ void run(int players, int reply_ms, int event_ms) {
   const int64_t paused =
       r.until([&](const State &x) { return x.group(r.uuids[0])->play_state == PlayState::PAUSED; });
   person.join();
-  r.settle();
+  r.read_all(before);
   r.report("full read every 5 minutes", real_ms() - t);
   printf("    a pause at its start took %lld ms\n", static_cast<long long>(paused));
   CHECK(paused >= 0);
@@ -195,8 +225,9 @@ void run(int players, int reply_ms, int event_ms) {
   // before that, so that the steps with the renewals have no other work.
   g_skip += subscribed + 1141 * 1000 - 250 * 1000 - test_clock();
   t = real_ms();
+  before = r.reads;
   r.step();
-  r.settle();
+  r.read_all(before);
   r.report("full read", real_ms() - t);
   g_skip += subscribed + 1141 * 1000 - test_clock();
   r.net.take_calls();

@@ -14,6 +14,14 @@ namespace sonos_core {
 
 namespace {
 
+constexpr int64_t NEVER = INT64_MAX;
+constexpr int SEARCH_MS = 2000;       // mDNS, and SSDP again
+constexpr int SEARCH_PART_MS = 100;   // of that, in one step
+constexpr int READ_AGAIN_MS = 5000;   // after an event that could not be read
+constexpr int OTHER_SPEAKERS = 2;     // that take over in one full read, 4 s each
+constexpr int LIST_RETRY_MS = 60000;  // for a list that was never read
+constexpr int LIST_RETRIES = 3;
+
 DidlItem first_didl(const std::string &didl) {
   if (didl.empty() || didl == "NOT_IMPLEMENTED")
     return {};
@@ -348,6 +356,16 @@ void Controller::stop() {
   this->gena_.stop();
   this->ssdp_.stop();
   this->started_ = false;
+  // The next start() reads everything.
+  this->search_.stop();
+  this->lookups_.clear();
+  this->sync_ = this->reading_ = this->polling_ = false;
+  this->read_soon_ = 0;
+  for (auto &h : this->households_)
+    h.second = Household{};
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (auto &r : this->raw_)
+    r.second.due = false;
 }
 
 bool Controller::hold(bool on, int timeout_ms) {
@@ -370,11 +388,13 @@ void Controller::step() {
     explicit Observe(HttpObserver *o) { set_http_observer(o); }
     ~Observe() { set_http_observer(nullptr); }
   } observe(this);
+  bool cut_off = this->paused_;
   if (this->hold_) {
     this->held_ = true;
     while (this->hold_)
       usleep(20000);
     this->held_ = false;
+    cut_off = true;
   }
   if (!this->started_)
     this->start();
@@ -385,23 +405,21 @@ void Controller::step() {
     this->confirm_at_.clear();
     this->silent_ips_.clear();
   }
-  // The full read can take most of the minute that the renewals have: they come first.
-  if (!this->discovered_ || this->household_ip_.empty() ||
-      (now - this->last_discovery_ >= static_cast<int64_t>(this->cfg_.discovery_interval_ms) &&
-       !this->gena_.renewal_due())) {
-    this->discover_();
-    this->sync_subscriptions_();
-    this->log_state();
-    this->last_discovery_ = now_ms();
-    this->discovered_ = !this->household_ip_.empty();
-    if (!this->discovered_)
-      this->last_discovery_ = now_ms() - this->cfg_.discovery_interval_ms + 10000;  // retry in 10 s
-  }
+  // Nobody took the answers in that time.
+  if (cut_off && this->search_.running())
+    this->search_.start(PlayerSearch::How::MDNS, SEARCH_MS);
+  // A full read takes long in a large home: the renewals come first.
+  if (!this->reading_ && (this->household_ip_.empty() ||
+                          (now >= std::min(this->read_soon_, this->last_read_ + this->cfg_.discovery_interval_ms) &&
+                           !this->gena_.renewal_due())))
+    this->start_read_();
+  if (this->search_.running())
+    this->search_part_();
 
   this->run_commands_();
 
   const bool renewed = this->gena_.poll(
-      200, [this](GenaEvent &ev) { this->handle_event_(ev); },
+      this->search_.running() || this->parts_left_() ? 0 : 200, [this](GenaEvent &ev) { this->handle_event_(ev); },
       [this](const std::string &ip, Service svc) {
         this->log_(LogLevel::WARN, "Lost the %s subscription on %s; polling", service_info(svc).name, ip.c_str());
         std::string coord = this->coordinator_of_ip_(ip);
@@ -420,25 +438,41 @@ void Controller::step() {
       },
       this->offline_ips_());
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
-  // One of the four: each can wait for a speaker, and commands run in between.
-  // The renewals come first, also before the poll and the 60 s check below: a
-  // late one loses its subscription.
-  if (renewed && !this->retry_layout_() && !this->run_recovery_())
+  // One of the five: each can wait for a speaker, and commands run in between.
+  // The renewals come first: a late one loses its subscription.
+  if (renewed && !this->retry_layout_() && !this->run_recovery_() && !this->read_part_())
     this->probe_();
+  if (this->reading_ && !this->search_.running() && !this->parts_left_())
+    this->end_read_();
 
   now = now_ms();
   if (this->gena_.failed_events() != this->failed_events_) {
     this->failed_events_ = this->gena_.failed_events();
     this->log_(LogLevel::WARN, "Could not read an event; reading the state again in 5 s");
-    this->last_discovery_ = now - this->cfg_.discovery_interval_ms + 5000;
+    // Not later than it was: with one bad event after the other it would never come.
+    this->read_soon_ = std::min(this->read_soon_, now + READ_AGAIN_MS);
   }
-  if (renewed && now - this->last_poll_ >= static_cast<int64_t>(this->cfg_.poll_interval_ms)) {
-    this->poll_unsubscribed_();
-    this->last_poll_ = now_ms();
+  // The two below only set marks for read_part_(). The time of the poll counts
+  // from its end: the probes have their turn then.
+  if (!this->parts_left_()) {
+    if (this->polling_) {
+      this->polling_ = false;
+      this->last_poll_ = now;
+    } else if (now - this->last_poll_ >= static_cast<int64_t>(this->cfg_.poll_interval_ms)) {
+      this->poll_unsubscribed_();
+    }
   }
-  if (renewed && now - this->last_resubscribe_ >= 60000) {
-    this->sync_subscriptions_();
-    this->last_resubscribe_ = now_ms();
+  if (!this->sync_ && now - this->last_resubscribe_ >= 60000) {
+    this->sync_ = true;
+    this->last_resubscribe_ = now;
+  }
+  for (auto &h : this->households_) {
+    if (h.second.retry_at == 0 || now < h.second.retry_at)
+      continue;
+    h.second.retry_at = 0;
+    h.second.rooms_due |= !h.second.has_rooms;
+    h.second.alarms_due |= !h.second.has_alarms;
+    h.second.favorites_due |= !h.second.has_favorites;
   }
   if (now - this->last_liveness_ >= 30000) {
     this->check_silence_();
@@ -487,56 +521,70 @@ void Controller::run_commands_() {
   }
 }
 
-void Controller::discover_() {
-  std::string err;
-  int64_t t0 = now_ms();
-  std::vector<DiscoveredPlayer> players;
-  const char *how = "mDNS";
+void Controller::start_read_() {
+  this->reading_ = true;
+  this->read_soon_ = NEVER;
+  this->search_from_ = now_ms();
 #ifdef SONOS_TEST_HOOKS
   if (this->discover_for_test_) {
-    players = this->discover_for_test_();
-    how = "test";
-  } else
-#endif
-    players = mdns_discover(2000, &err);
-  if (players.empty() && how[0] == 'm') {
-    players = ssdp_discover(2000, &err);
-    how = "SSDP";
+    this->use_players_(this->discover_for_test_(), "test", "");
+    return;
   }
+#endif
+  std::string err;
+  if (!this->search_.start(PlayerSearch::How::MDNS, SEARCH_MS, &err))
+    this->use_players_({}, "mDNS", err);
+}
+
+void Controller::search_part_() {
+  if (!this->search_.receive(SEARCH_PART_MS))
+    return;
+  const bool mdns = this->search_.how() == PlayerSearch::How::MDNS;
+  auto players = this->search_.take();
+  std::string err;
+  if (players.empty() && mdns && this->search_.start(PlayerSearch::How::SSDP, SEARCH_MS, &err))
+    return;
+  this->use_players_(std::move(players), mdns ? "mDNS" : "SSDP", err);
+}
+
+void Controller::use_players_(std::vector<DiscoveredPlayer> players, const char *how, const std::string &err) {
   this->log_(LogLevel::INFO, "Discovery: %u players by %s in %d ms%s%s", (unsigned) players.size(), how,
-             (int) (now_ms() - t0), err.empty() ? "" : ", ", err.c_str());
+             (int) (now_ms() - this->search_from_), err.empty() ? "" : ", ", err.c_str());
+  this->sync_ = true;
+  this->found_.clear();
+  this->lookups_.clear();
+  this->silent_lookup_ = false;
   if (players.empty())
     return;
-
-  std::map<std::string, std::string> found;  // household -> ip
-  for (const auto &p : players) {
+  std::set<std::string> current, ips;
+  for (auto &p : players) {
     this->seen_(p.ip);
-    std::string hh = p.household;
-    if (hh.empty() && !p.uuid.empty()) {
-      auto it = this->household_of_uuid_.find(p.uuid);
-      if (it != this->household_of_uuid_.end())
-        hh = it->second;
-    }
-    if (hh.empty() && !get_household_id(p.ip, hh, &err)) {
-      this->log_(LogLevel::WARN, "%s: %s", p.ip.c_str(), err.c_str());
+    current.insert(p.uuid);
+    ips.insert(p.ip);
+    auto known = this->household_of_uuid_.find(p.uuid);
+    if (p.household.empty() && !p.uuid.empty() && known != this->household_of_uuid_.end())
+      p.household = known->second;
+  }
+  // One that was found stays the speaker of its household, unless its address
+  // belongs to a speaker of another one now.
+  for (auto &hk : this->household_ip_) {
+    auto p = std::find_if(players.begin(), players.end(), [&](const auto &x) { return x.ip == hk.second; });
+    if (p != players.end() && !p->household.empty() && p->household != hk.first)
+      hk.second.clear();
+    else if (p != players.end())
+      this->found_household_(hk.first, hk.second);
+  }
+  for (auto &p : players) {
+    if (p.household.empty()) {
+      this->lookups_.push_back(std::move(p));
       continue;
     }
     if (!p.uuid.empty())
-      this->household_of_uuid_[p.uuid] = hh;
-    auto prev = this->household_ip_.find(hh);
-    if (prev != this->household_ip_.end() && prev->second == p.ip)
-      found[hh] = p.ip;
-    else if (!found.count(hh))
-      found[hh] = p.ip;
+      this->household_of_uuid_[p.uuid] = p.household;
+    this->found_household_(p.household, p.ip);
   }
-  this->household_ip_ = found;
   // Forget the players that are gone, or this map grows with each discovery.
   // The same for what is known about the silence of a speaker.
-  std::set<std::string> current, ips;
-  for (const auto &p : players) {
-    current.insert(p.uuid);
-    ips.insert(p.ip);
-  }
   for (const auto &hk : this->topology_)
     for (const auto &r : hk.second.rooms) {
       current.insert(r.uuid);
@@ -553,26 +601,227 @@ void Controller::discover_() {
   };
   keep(this->fixed_open_, current);
   keep(this->silent_ips_, ips);
-  for (const auto &kv : this->household_ip_)
-    this->read_household_(kv.first, kv.second);
+  // The answer of a speaker can get lost: a household with a room that is
+  // online is still there.
+  const std::set<std::string> online = this->online_ips_();
+  for (const auto &hk : this->household_ip_) {
+    auto topo = this->topology_.find(hk.first);
+    if (topo != this->topology_.end() && (!hk.second.empty() || this->other_speaker_(hk.first)) &&
+        std::any_of(topo->second.rooms.begin(), topo->second.rooms.end(), [&](const Room &r) { return online.count(r.ip); }))
+      this->found_household_(hk.first, hk.second);
+  }
+  this->drop_lost_households_();
 }
 
-void Controller::read_household_(const std::string &household, const std::string &ip) {
-  bool refused = false;
-  this->refresh_topology_(household, ip, nullptr, &refused);
-  if (refused)
-    return;  // the alarms and favorites there are of the other household too
-  this->read_alarms_(household, ip);
-  this->read_favorites_(household, ip);
-  const std::set<std::string> offline = this->offline_ips_();
+void Controller::found_household_(const std::string &household, const std::string &ip) {
+  std::string &speaker = this->household_ip_[household];
+  // Again only when the first one did not give the room list, and there is no
+  // other room to ask.
+  if (!this->found_.insert(household).second &&
+      (this->topology_.count(household) != 0 || !this->silent_ips_.count(speaker) || this->silent_ips_.count(ip)))
+    return;
+  // Not a new one while the old one works: its events would move with it.
+  if (speaker.empty() || !this->online_ips_().count(speaker))
+    speaker = ip;
+  Household &h = this->households_[household];
+  h.rooms_due = h.alarms_due = h.favorites_due = true;
+  h.speakers = h.retries = 0;
+  h.retry_at = 0;
+}
+
+void Controller::drop_lost_households_() {
+  if (!this->lookups_.empty())
+    return;  // one of these can be in it
+  for (auto it = this->household_ip_.begin(); it != this->household_ip_.end();) {
+    if (this->found_.count(it->first)) {
+      ++it;
+      continue;
+    }
+    this->households_.erase(it->first);
+    it = this->household_ip_.erase(it);
+  }
+}
+
+bool Controller::parts_left_() const {
+  return this->sync_ || !this->lookups_.empty() || !this->new_rooms_.empty() ||
+         std::any_of(this->households_.begin(), this->households_.end(),
+                     [](const auto &h) {
+                       return h.second.rooms_due || h.second.alarms_due || h.second.favorites_due;
+                     }) ||
+         std::any_of(this->raw_.begin(), this->raw_.end(), [](const auto &r) { return r.second.due; });
+}
+
+bool Controller::read_part_() {
+  // The room lists first: one says the household of most other players.
+  if (this->read_household_part_(&Household::rooms_due) || (!this->silent_lookup_ && this->look_up_part_()) ||
+      (this->sync_ && this->subscribe_part_(true)) || this->read_household_part_(&Household::alarms_due) ||
+      this->read_household_part_(&Household::favorites_due))
+    return true;
+  if (this->read_new_part_() || this->look_up_part_())
+    return true;
+  return (this->sync_ && this->subscribe_part_(false)) || this->read_known_part_();
+}
+
+bool Controller::read_household_part_(bool Household::*due) {
+  auto hk = std::find_if(this->households_.begin(), this->households_.end(), [&](const auto &x) { return x.second.*due; });
+  if (hk == this->households_.end())
+    return false;
+  const std::string household = hk->first;
+  Household &h = hk->second;
+  h.*due = false;
+  if (this->offline_ips_().count(this->household_ip_[household]))
+    this->other_speaker_(household);
+  const std::string ip = this->household_ip_[household];
+  Read result;
+  bool has;
+  if (due == &Household::rooms_due) {
+    bool refused = false;
+    if (this->refresh_topology_(household, ip, nullptr, &refused))
+      this->layout_changed_(household);
+    if (refused) {  // the alarms and favorites there are of the other household too
+      if (h.speakers < OTHER_SPEAKERS && this->other_speaker_(household)) {
+        h.speakers++;
+        h.rooms_due = true;
+      } else {
+        h.alarms_due = h.favorites_due = false;
+        this->household_ip_[household].clear();  // no events from there either
+        this->sync_ = true;
+      }
+      return true;
+    }
+    has = h.has_rooms = this->topology_.count(household) != 0;
+    // A list that does not fit has its own tries: retry_layout_().
+    result = this->layout_retry_.count(household) ? Read::NO_RAM : has ? Read::OK : Read::FAILED;
+  } else if (due == &Household::alarms_due) {
+    result = this->read_alarms_(household, ip);
+    has = h.has_alarms |= result == Read::OK;
+  } else {
+    result = this->read_favorites_(household, ip);
+    has = h.has_favorites |= result == Read::OK;
+  }
+  if (this->silent_ips_.count(ip) && h.speakers < OTHER_SPEAKERS && this->other_speaker_(household)) {
+    h.speakers++;
+    h.*due = true;
+    return true;
+  }
+  if (due == &Household::rooms_due)
+    this->mark_groups_(household, false);
+  if (result == Read::FAILED && !has && h.retry_at == 0 && h.retries < LIST_RETRIES) {
+    h.retries++;
+    h.retry_at = now_ms() + LIST_RETRY_MS;
+  }
+  return true;
+}
+
+bool Controller::other_speaker_(const std::string &household) {
   auto topo = this->topology_.find(household);
   if (topo == this->topology_.end())
-    return;
-  for (const auto &g : topo->second.groups) {
-    const Room *c = topo->second.room(g.coordinator);
-    if (c != nullptr && !offline.count(c->ip))
-      this->read_group_(c->uuid, c->ip);
+    return false;
+  std::string &speaker = this->household_ip_[household];
+  const std::set<std::string> online = this->online_ips_();
+  for (const auto &r : topo->second.rooms) {
+    if (r.ip == speaker || !online.count(r.ip) || this->silent_ips_.count(r.ip))
+      continue;
+    this->log_(LogLevel::INFO, "The lists of the household come from %s now, not from %s", r.ip.c_str(), speaker.c_str());
+    speaker = r.ip;
+    this->sync_ = true;
+    return true;
   }
+  return false;
+}
+
+bool Controller::look_up_part_() {
+  while (!this->lookups_.empty()) {
+    const DiscoveredPlayer p = std::move(this->lookups_.front());
+    this->lookups_.pop_front();
+    // A room list can say it in the meantime.
+    auto known = this->household_of_uuid_.find(p.uuid);
+    std::string hh, err;
+    const bool ask = p.uuid.empty() || known == this->household_of_uuid_.end();
+    if (!ask) {
+      hh = known->second;
+    } else if (!get_household_id(p.ip, hh, &err)) {
+      this->log_(LogLevel::WARN, "%s: %s", p.ip.c_str(), err.c_str());
+      this->silent_lookup_ |= this->silent_ips_.count(p.ip) != 0;
+    }
+    if (!hh.empty()) {
+      if (!p.uuid.empty())
+        this->household_of_uuid_[p.uuid] = hh;
+      this->found_household_(hh, p.ip);
+    }
+    this->drop_lost_households_();
+    if (ask)
+      return true;
+  }
+  return false;
+}
+
+void Controller::mark_groups_(const std::string &household, bool only_new) {
+  std::lock_guard<std::mutex> l(this->lock_);
+  for (const auto &g : this->state_.groups)
+    if (g.household_id == household && (!only_new || g.transport_state.empty()))
+      this->raw_[g.coordinator].due = true;
+}
+
+bool Controller::read_marked_group_(const std::string &coordinator, const std::string &ip) {
+  // The mark goes away with the try: one that never answers must not be the
+  // next one again. The return of an offline room reads it.
+  {
+    std::lock_guard<std::mutex> l(this->lock_);
+    this->raw_[coordinator].due = false;
+  }
+  return this->online_ips_().count(ip) != 0 && (this->read_group_(coordinator, ip), true);
+}
+
+bool Controller::read_new_part_() {
+  // Each group after its new rooms, so that the first ones are complete soon.
+  for (const auto &hk : this->topology_) {
+    for (const auto &g : hk.second.groups) {
+      for (const auto &m : g.members) {
+        const Room *r = hk.second.room(m);
+        if (r == nullptr || this->new_rooms_.erase(m) == 0)
+          continue;
+        if (this->offline_ips_().count(r->ip)) {
+          this->fixed_open_.insert(m);  // its return reads it
+          continue;
+        }
+        this->read_room_(r->uuid, r->ip, true);
+        return true;
+      }
+      auto raw = this->raw_.find(g.coordinator);
+      if (raw == this->raw_.end() || !raw->second.due)
+        continue;
+      bool known;
+      {
+        std::lock_guard<std::mutex> l(this->lock_);
+        const GroupState *gs = this->state_.group(g.coordinator);
+        known = gs == nullptr || !gs->transport_state.empty();
+      }
+      if (!known && this->read_marked_group_(g.coordinator, this->ip_of_(g.coordinator)))
+        return true;
+    }
+  }
+  this->new_rooms_.clear();  // rooms that are gone
+  return false;
+}
+
+bool Controller::read_known_part_() {
+  for (const auto &hk : this->topology_)
+    for (const auto &g : hk.second.groups) {
+      auto raw = this->raw_.find(g.coordinator);
+      if (raw != this->raw_.end() && raw->second.due &&
+          this->read_marked_group_(g.coordinator, this->ip_of_(g.coordinator)))
+        return true;
+    }
+  return false;
+}
+
+void Controller::end_read_() {
+  this->reading_ = false;
+  this->last_read_ = now_ms();
+  if (this->read_soon_ != NEVER)
+    this->read_soon_ = std::max(this->read_soon_, this->last_read_ + READ_AGAIN_MS);
+  this->log_state();
 }
 
 bool Controller::refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed,
@@ -657,11 +906,11 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
     std::lock_guard<std::mutex> g(this->lock_);
     this->rebuild_layout_();
   }
-  // Volume and fixed volume of rooms seen for the first time.
+  // Volume and fixed volume of rooms seen for the first time: read_part_().
   for (const auto &r : topo.rooms) {
     if (old.room(r.uuid) == nullptr) {
       this->confirm_at_.erase(r.uuid);  // from before it left the list
-      this->read_room_(r.uuid, r.ip, true);
+      this->new_rooms_.insert(r.uuid);
     }
   }
   return !same;
@@ -716,29 +965,16 @@ bool Controller::retry_layout_() {
     }
     it->second.due = now_ms() + 60000;  // for a speaker that does not answer
     if (this->refresh_topology_(household, ip->second))
-      this->read_new_groups_(household);
+      this->layout_changed_(household);
     return true;
   }
   return false;
 }
 
-void Controller::read_new_groups_(const std::string &household) {
-  const Topology &topo = this->topology_[household];
-  this->log_(LogLevel::INFO, "Group layout changed: %u groups", (unsigned) topo.groups.size());
-  this->sync_subscriptions_();
-  for (const auto &g : topo.groups) {
-    const Room *c = topo.room(g.coordinator);
-    if (c == nullptr)
-      continue;
-    bool known;
-    {
-      std::lock_guard<std::mutex> l(this->lock_);
-      const GroupState *gs = this->state_.group(c->uuid);
-      known = gs != nullptr && !gs->transport_state.empty();
-    }
-    if (!known)
-      this->read_group_(c->uuid, c->ip);
-  }
+void Controller::layout_changed_(const std::string &household) {
+  this->log_(LogLevel::INFO, "Group layout changed: %u groups", (unsigned) this->topology_[household].groups.size());
+  this->mark_groups_(household, true);
+  this->sync_ = true;
 }
 
 void Controller::rebuild_layout_() {
@@ -959,7 +1195,7 @@ void Controller::derive_group_(GroupState &g, const GroupRaw &raw) {
                                       [&g](const Favorite &f) { return f.household_id == g.household_id; });
 }
 
-void Controller::read_favorites_(const std::string &household, const std::string &ip) {
+Controller::Read Controller::read_favorites_(const std::string &household, const std::string &ip) {
   // Only what can play is kept, as it arrives.
   std::vector<Favorite> found;
   bool fits = true;
@@ -989,13 +1225,15 @@ void Controller::read_favorites_(const std::string &household, const std::string
   for (const auto &f : this->state_.favorites)
     others += f.household_id != household;
   const size_t size = (found.size() + others) * sizeof(Favorite);
+  bool no_ram = err.find(HTTP_NO_MEMORY) != std::string::npos;
   if (ok && !(fits && memory_free(size, size + others * 512))) {
     ok = false;
+    no_ram = true;
     err = "not enough RAM; the old ones stay until the next full read";
   }
   if (!ok) {
     this->log_(LogLevel::WARN, "Favorites from %s: %s", ip.c_str(), err.c_str());
-    return;
+    return no_ram ? Read::NO_RAM : Read::FAILED;
   }
   std::lock_guard<std::mutex> g(this->lock_);
   std::vector<Favorite> all;
@@ -1015,17 +1253,19 @@ void Controller::read_favorites_(const std::string &household, const std::string
       this->note_(Change::GROUP, gs.coordinator);
   }
   this->note_(Change::FAVORITES, household);
+  return Read::OK;
 }
 
-void Controller::read_alarms_(const std::string &household, const std::string &ip) {
+Controller::Read Controller::read_alarms_(const std::string &household, const std::string &ip) {
   Alarms alarms;
   std::string err;
   if (!list_alarms(ip, alarms, &err)) {
     this->log_(LogLevel::WARN, "Alarms from %s: %s", ip.c_str(), err.c_str());
-    return;
+    return err.find(HTTP_NO_MEMORY) != std::string::npos ? Read::NO_RAM : Read::FAILED;
   }
   std::lock_guard<std::mutex> g(this->lock_);
   this->alarms_[household] = std::move(alarms);
+  return Read::OK;
 }
 
 AlarmInfo Controller::alarm_info_(const GroupState &g, const std::string &id) const {
@@ -1097,9 +1337,7 @@ void Controller::set_alarm_running_(const std::string &coord, const std::string 
              id.c_str());
 }
 
-bool Controller::sync_subscriptions_(const std::string &only_ip) {
-  if (this->gena_.port() == 0)
-    return true;  // no events at all; state is polled
+std::deque<std::pair<std::string, Service>> Controller::wanted_subscriptions_() const {
   std::deque<std::pair<std::string, Service>> want;  // no large block
   for (const auto &hk : this->topology_) {
     for (const auto &g : hk.second.groups) {
@@ -1118,40 +1356,96 @@ bool Controller::sync_subscriptions_(const std::string &only_ip) {
       want.emplace_back(ip->second, Service::CONTENT_DIRECTORY);
     }
   }
+  return want;
+}
+
+bool Controller::subscribe_part_(bool lists) {
+  const uint32_t before = this->requests_;
+  const int64_t end = now_ms() + SUBSCRIBE_MS;
   // The speakers that get no call: offline, or no answer in this pass.
   std::set<std::string> skip = this->offline_ips_();
-  for (const auto &have : this->gena_.subscriptions()) {
-    if (std::find(want.begin(), want.end(), have) != want.end())
-      continue;
-    this->gena_.unsubscribe(have.first, have.second, !skip.count(have.first));
-    if (this->silent_ips_.count(have.first))
-      skip.insert(have.first);
+  skip.insert(this->sync_silent_.begin(), this->sync_silent_.end());
+  // Whether the part goes on after a call to this speaker.
+  auto more = [&](const std::string &ip) {
+    if (this->requests_ != before && this->silent_ips_.count(ip)) {
+      this->sync_silent_.insert(ip);
+      return false;
+    }
+    return this->requests_ - before < SUBSCRIBE_CALLS && now_ms() < end;
+  };
+  bool done = this->gena_.port() != 0;  // else no events at all; state is polled
+  if (done) {
+    auto want = this->wanted_subscriptions_();
+    if (lists)
+      want.erase(std::remove_if(want.begin(), want.end(),
+                                [](const auto &w) {
+                                  return w.second != Service::ZONE_GROUP_TOPOLOGY && w.second != Service::ALARM_CLOCK &&
+                                         w.second != Service::CONTENT_DIRECTORY;
+                                }),
+                 want.end());
+    for (const auto &have : this->gena_.subscriptions()) {
+      if (lists || std::find(want.begin(), want.end(), have) != want.end())
+        continue;
+      this->gena_.unsubscribe(have.first, have.second, !skip.count(have.first));
+      if (!skip.count(have.first) && !more(have.first)) {
+        done = false;
+        break;
+      }
+    }
+    for (auto w = want.begin(); done && w != want.end(); ++w) {
+      if (skip.count(w->first) || this->sync_failed_.count(*w) || this->gena_.is_subscribed(w->first, w->second))
+        continue;
+      std::string err;
+      if (!this->gena_.subscribe(w->first, w->second, &err)) {
+        if (this->sync_failed_.empty())
+          this->sync_error_ = std::string(service_info(w->second).name) + " on " + w->first + ": " + err;
+        this->sync_failed_.insert(*w);
+      }
+      done = more(w->first);
+    }
+    if (lists)
+      return this->requests_ != before;
+    this->update_subscribed_();
+    if (!done)
+      return true;
   }
-  int failed = 0;
-  std::string first_err;
-  for (const auto &w : want) {
-    if ((!only_ip.empty() && w.first != only_ip) || skip.count(w.first) ||
-        this->gena_.is_subscribed(w.first, w.second))
+  if (lists)
+    return false;
+  if (!this->sync_failed_.empty())
+    this->log_(LogLevel::WARN, "%u subscriptions failed; first: %s", (unsigned) this->sync_failed_.size(),
+               this->sync_error_.c_str());
+  this->sync_ = false;
+  this->sync_failed_.clear();
+  this->sync_silent_.clear();
+  this->sync_error_.clear();
+  return true;
+}
+
+bool Controller::subscribe_speaker_(const std::string &ip) {
+  if (this->gena_.port() == 0)
+    return true;
+  bool ok = true;
+  for (const auto &w : this->wanted_subscriptions_()) {
+    if (w.first != ip || this->gena_.is_subscribed(w.first, w.second))
       continue;
     std::string err;
-    if (!this->gena_.subscribe(w.first, w.second, &err)) {
-      if (failed++ == 0)
-        first_err = std::string(service_info(w.second).name) + " on " + w.first + ": " + err;
-      if (!only_ip.empty())
-        break;  // each one can wait 4 s for a speaker that does not answer
-      if (this->silent_ips_.count(w.first))
-        skip.insert(w.first);
+    ok = this->gena_.subscribe(w.first, w.second, &err);
+    if (!ok) {  // each one can wait 4 s for a speaker that does not answer
+      this->log_(LogLevel::WARN, "%s on %s: %s", service_info(w.second).name, ip.c_str(), err.c_str());
+      break;
     }
   }
-  if (failed > 0)
-    this->log_(LogLevel::WARN, "%d subscriptions failed; first: %s", failed, first_err.c_str());
+  this->update_subscribed_();
+  return ok;
+}
 
-  std::set<std::string> rooms_sub;
+void Controller::update_subscribed_() {
   std::lock_guard<std::mutex> g(this->lock_);
+  this->room_subscribed_.clear();
   for (const auto &hk : this->topology_) {
     for (const auto &r : hk.second.rooms)
       if (this->gena_.is_subscribed(r.ip, Service::RENDERING_CONTROL))
-        rooms_sub.insert(r.uuid);
+        this->room_subscribed_.insert(r.uuid);
     for (const auto &gr : hk.second.groups) {
       const Room *c = hk.second.room(gr.coordinator);
       if (c == nullptr)
@@ -1163,8 +1457,6 @@ bool Controller::sync_subscriptions_(const std::string &only_ip) {
           gs.subscribed = ok;
     }
   }
-  this->room_subscribed_ = rooms_sub;
-  return failed == 0;
 }
 
 bool Controller::run_recovery_() {
@@ -1198,7 +1490,7 @@ bool Controller::run_recovery_() {
     this->gena_.drop(ip);
   // Subscribe first, so that no change falls between the read and the events.
   // The first failure ends the try: each call can wait for seconds.
-  bool ok = this->sync_subscriptions_(ip);
+  bool ok = this->subscribe_speaker_(ip);
   // A volume after a failed read came with an event: another failed read
   // would take it away.
   if (ok && !(volume_failed && has_volume)) {
@@ -1352,7 +1644,7 @@ void Controller::handle_event_(GenaEvent &ev) {
           return;
       }
       if (this->refresh_topology_(hh, ev.ip, &list))
-        this->read_new_groups_(hh);
+        this->layout_changed_(hh);
       break;
     }
     case Service::ALARM_CLOCK: {
@@ -1360,6 +1652,9 @@ void Controller::handle_event_(GenaEvent &ev) {
       std::string hh = this->household_of_ip_(ev.ip);
       if (ver.empty() || hh.empty())
         return;
+      auto h = this->households_.find(hh);
+      if (h != this->households_.end() && h->second.alarms_due)
+        return;  // read_part_() reads them soon
       std::string have;
       {
         std::lock_guard<std::mutex> g(this->lock_);
@@ -1382,7 +1677,9 @@ void Controller::handle_event_(GenaEvent &ev) {
       auto it = this->favorites_update_.find(hh);
       if (it != this->favorites_update_.end() && it->second != ver) {
         this->log_(LogLevel::INFO, "Favorites changed (%s)", ver.c_str());
-        this->read_favorites_(hh, ev.ip);
+        auto h = this->households_.find(hh);
+        if (h != this->households_.end())
+          h->second.favorites_due = true;
       }
       this->favorites_update_[hh] = ver;
       break;
@@ -1421,16 +1718,17 @@ void Controller::set_offline_(const std::string &uuid, const char *why, bool kee
   }
 }
 
-std::set<std::string> Controller::offline_ips_() {
+std::set<std::string> Controller::ips_(bool online) {
   std::set<std::string> out;
   std::lock_guard<std::mutex> g(this->lock_);
   for (const auto &r : this->state_.rooms)
-    if (!r.online)
+    if (r.online == online)
       out.insert(r.ip);
   return out;
 }
 
 void Controller::on_http(const std::string &host, HttpOutcome outcome) {
+  this->requests_++;
   this->answered_ = outcome == HttpOutcome::ANSWER;
   if (outcome == HttpOutcome::ANSWER) {
     this->silent_ips_.erase(host);
@@ -1540,19 +1838,11 @@ void Controller::check_silence_() {
 }
 
 void Controller::poll_unsubscribed_() {
-  std::vector<std::string> coords;
-  {
-    std::lock_guard<std::mutex> g(this->lock_);
-    for (const auto &gs : this->state_.groups)
-      if (!gs.subscribed)
-        coords.push_back(gs.coordinator);
-  }
-  const std::set<std::string> offline = this->offline_ips_();
-  for (const auto &uuid : coords) {
-    std::string ip = this->ip_of_(uuid);
-    if (!ip.empty() && !offline.count(ip))
-      this->read_group_(uuid, ip);
-  }
+  this->polling_ = true;
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (const auto &gs : this->state_.groups)
+    if (!gs.subscribed)
+      this->raw_[gs.coordinator].due = true;
 }
 
 void Controller::log_state() {

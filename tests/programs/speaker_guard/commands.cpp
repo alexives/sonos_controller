@@ -82,8 +82,11 @@ struct Rig {
   }
   int count(const std::string &uuid, const std::string &action) { return net.get(uuid).count(action); }
 
+  // A step, and the parts of a full read that are left after it.
   void step() {
     ctl.step();
+    for (int i = 0; i < 1000 && ctl.parts_left_for_test(); i++)
+      ctl.step();
     for (auto &c : ctl.take_changes())
       changes.push_back(c);
   }

@@ -75,6 +75,7 @@ struct Size {
   int event_ms = 4000;   // a speaker waits so long to deliver an event
   int resend_ms = 200;   // and then sends it once more
   int retry_ms = 40;     // after a reset
+  int64_t longest_step_ms = 3000;  // a command waits so long at most
   unsigned limit_s = 900;  // real time; a very busy computer needs more than 100 s
 };
 
@@ -411,7 +412,9 @@ class Home {
   void step_() {
     const int64_t t0 = real_ms();
     this->ctl.step();
-    g_longest_step = std::max<int64_t>(g_longest_step, real_ms() - t0);
+    const int64_t took = real_ms() - t0;
+    g_longest_step = std::max<int64_t>(g_longest_step, took);
+    CHECK(took <= this->size_.longest_step_ms);
   }
   // An event for nobody comes with it, so that step() does not wait 200 ms.
   void hurry_step_() {
@@ -450,6 +453,8 @@ class Home {
         pause_ms(1);
         return false;
       }
+      if (this->ctl.parts_left_for_test())
+        return false;
       if (ControllerTest::recoveries(this->ctl) == 0)
         return true;
       g_skip += 1000;  // the next try waits up to 30 s
@@ -773,6 +778,8 @@ int long_run(int players, int64_t seconds, uint64_t seed) {
     size.event_ms = 15000;  // as a real speaker
     size.resend_ms = 4000;
     size.retry_ms = 1000;
+    // Up to 5 s for slow events and 4 s for each request to a silent speaker.
+    size.longest_step_ms = 20000;
     size.limit_s = 7200;
     size.reply_ms = seed % 3 == 0 ? 5 : 0;
     size.hang_ms = seed % 4 == 0 ? 0 : 300;  // 0: the controller gives up first, after 4 s

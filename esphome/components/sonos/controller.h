@@ -79,6 +79,8 @@ class Controller : private HttpObserver {
     this->discover_for_test_ = std::move(fn);
     this->cfg_.listen_ssdp = false;
   }
+  // Worker thread: a search or a part of a full read is left.
+  bool parts_left_for_test() const { return this->reading_ || this->parts_left_(); }
   // Group all fails with this text, and no room joins. Before start().
   void refuse_group_all_for_test(const std::string &why) { this->refuse_group_all_ = why; }
 #endif
@@ -159,6 +161,16 @@ class Controller : private HttpObserver {
     bool valid_play_modes_known = false;
     bool group_subscribed = false;
     bool av_subscribed = false;
+    bool due = false;  // read_part_() reads it
+  };
+  enum class Read : uint8_t { OK, FAILED, NO_RAM };
+  // What read_part_() still has to read of a household.
+  struct Household {
+    bool rooms_due = false, alarms_due = false, favorites_due = false;
+    bool has_rooms = false, has_alarms = false, has_favorites = false;  // read once
+    int speakers = 0;   // that took over in this full read
+    int retries = 0;    // of what was never read, since the last full read
+    int64_t retry_at = 0;  // 0: none
   };
 
   void log_(LogLevel level, const char *fmt, ...);
@@ -166,8 +178,27 @@ class Controller : private HttpObserver {
   void enqueue_(Command cmd);
   void run_commands_();
 
-  void discover_();
-  void read_household_(const std::string &household, const std::string &ip);
+  // The full read, the first subscriptions and the poll are done in parts, one
+  // for each step, so that commands and events run in between. What is still to
+  // read has a mark: Household, GroupRaw::due, new_rooms_, lookups_, sync_. A
+  // part takes its mark away, asks, and stores the reply in the same step: an
+  // old reply cannot replace a newer event.
+  void start_read_();   // the search for players, then everything
+  void search_part_();  // while the search runs
+  void use_players_(std::vector<DiscoveredPlayer> players, const char *how, const std::string &err);
+  void found_household_(const std::string &household, const std::string &ip);
+  void drop_lost_households_();
+  bool parts_left_() const;
+  bool read_part_();  // false: none was left
+  bool read_household_part_(bool Household::*due);
+  bool read_new_part_();    // a new room, or a group with no state yet
+  bool read_known_part_();  // a group again
+  bool look_up_part_();     // asks a player for its household
+  void end_read_();
+  // Another speaker of the household gives its lists and events from now on.
+  bool other_speaker_(const std::string &household);
+  void mark_groups_(const std::string &household, bool only_new);
+  bool read_marked_group_(const std::string &coordinator, const std::string &ip);  // false: no call
   // Whether the layout changed. `refused`: the list is of another household.
   // Takes `parsed`.
   bool refresh_topology_(const std::string &household, const std::string &ip, Topology *parsed = nullptr,
@@ -176,24 +207,29 @@ class Controller : private HttpObserver {
   bool layout_fits_(const std::string &household, const Topology &list) const;
   void wait_for_layout_(const std::string &household, const char *why);
   bool retry_layout_();  // false when none was due
-  // After a new list: subscribes, and reads the groups that are new.
-  void read_new_groups_(const std::string &household);
+  void layout_changed_(const std::string &household);  // new groups are read, and all subscribed
   void rebuild_layout_();  // worker only, lock held
   void apply_hidden_();    // hidden_ to the rooms and groups of state_; lock held
   bool read_room_(const std::string &uuid, const std::string &ip, bool first);  // false: no volume
   bool read_group_(const std::string &coordinator, const std::string &ip);
-  void read_favorites_(const std::string &household, const std::string &ip);
-  void read_alarms_(const std::string &household, const std::string &ip);
-  // With `only_ip`: that speaker only, up to its first failure. Returns
-  // false if a subscription failed.
-  bool sync_subscriptions_(const std::string &only_ip = "");
+  Read read_favorites_(const std::string &household, const std::string &ip);
+  Read read_alarms_(const std::string &household, const std::string &ip);
+  std::deque<std::pair<std::string, Service>> wanted_subscriptions_() const;
+  // Makes the subscriptions what they must be, a few calls at a time, until
+  // sync_ is false. Each one that fails is asked once. With `lists`: only the
+  // events about the lists of the households. They come before the lists are
+  // read, so that no change falls in between. Returns false when it did nothing.
+  bool subscribe_part_(bool lists);
+  // All of one speaker, up to its first failure. Returns false for a failure.
+  bool subscribe_speaker_(const std::string &ip);
+  void update_subscribed_();  // room_subscribed_ and GroupState::subscribed
   // A speaker that restarted forgot its subscriptions: subscribe and read
   // again. One room per call, so that commands run in between.
   // Returns false when no room was due.
   bool run_recovery_();
   void handle_event_(GenaEvent &ev);
   void handle_ssdp_(const SsdpNotify &n);
-  void poll_unsubscribed_();
+  void poll_unsubscribed_();  // sets marks only
   // Reads the volume of the one room that is due most: a quiet one, one that
   // did not answer, or an offline one.
   void probe_();
@@ -204,7 +240,9 @@ class Controller : private HttpObserver {
   void set_offline_(const std::string &uuid, const char *why, bool keep_volume = false);
   // The speakers of offline rooms. Only probe_() and commands call them: the
   // return of a room subscribes and reads again.
-  std::set<std::string> offline_ips_();
+  std::set<std::string> offline_ips_() { return this->ips_(false); }
+  std::set<std::string> online_ips_() { return this->ips_(true); }
+  std::set<std::string> ips_(bool online);
   AlarmInfo alarm_info_(const GroupState &g, const std::string &id) const;  // lock held
   void set_alarm_running_(const std::string &coordinator, const std::string &ip, bool running, bool snooze);
   void derive_group_(GroupState &g, const GroupRaw &raw);  // lock held
@@ -236,6 +274,7 @@ class Controller : private HttpObserver {
   GenaClient gena_;
   SsdpListener ssdp_;
   std::map<std::string, std::string> household_ip_;  // household -> a speaker IP in it
+  std::map<std::string, Household> households_;      // the same ones
   std::map<std::string, std::string> household_of_uuid_;
   std::map<std::string, Topology> topology_;            // by household
   struct LayoutRetry {
@@ -259,14 +298,32 @@ class Controller : private HttpObserver {
     bool volume_failed = false;  // an earlier try could not read the volume
   };
   std::map<std::string, Recovery> recover_;  // room uuid -> its next try
-  int64_t last_discovery_ = 0;
+  // The full read.
+  bool reading_ = false;      // from the search to its last part
+  int64_t last_read_ = 0;     // its end
+  int64_t read_soon_ = 0;     // the next one is due then, or after discovery_interval_ms; NEVER: only the latter
+  PlayerSearch search_;
+  int64_t search_from_ = 0;
+  std::set<std::string> found_;           // households, in this read
+  std::deque<DiscoveredPlayer> lookups_;  // players whose household is not known yet
+  bool silent_lookup_ = false;            // one got no answer: the others wait until new groups are read
+  std::set<std::string> new_rooms_;       // volume and fixed volume not read yet
+  // The subscriptions.
+  static constexpr int SUBSCRIBE_CALLS = 4;  // in one part
+  static constexpr int SUBSCRIBE_MS = 200;   // no new one after this time
+  bool sync_ = false;
+  std::set<std::pair<std::string, Service>> sync_failed_;  // in this pass
+  std::set<std::string> sync_silent_;                      // speakers that did not answer in this pass
+  std::string sync_error_;                                 // the first one
+  uint32_t requests_ = 0;  // since the start
+
+  bool polling_ = false;  // the groups without events are read
   int64_t last_poll_ = 0;
   int64_t last_resubscribe_ = 0;
   int64_t last_liveness_ = 0;
   bool paused_ = false;       // no_network() since the last step
   int64_t silence_from_ = 0;  // offline_after_ms counts from here at the earliest
   bool started_ = false;
-  bool discovered_ = false;
 };
 
 }  // namespace sonos_core

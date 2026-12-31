@@ -105,7 +105,22 @@ struct ControllerTest {
   static void ssdp(Controller &c, const SsdpNotify &n) { c.handle_ssdp_(n); }
   static void http(Controller &c, const std::string &ip, HttpOutcome o) { c.on_http(ip, o); }
   static ControllerConfig &config(Controller &c) { return c.cfg_; }
-  static void discover(Controller &c) { c.discover_(); }
+  static void discover(Controller &c) { c.start_read_(); }
+  static bool marks(Controller &c) { return c.parts_left_(); }
+  static bool searching(Controller &c) { return c.search_.running(); }
+  static size_t households(Controller &c) { return c.household_ip_.size(); }
+  static bool has_events(Controller &c, const std::string &uuid) {
+    return c.gena_.is_subscribed(c.ip_of_(uuid), Service::AV_TRANSPORT) &&
+           c.gena_.is_subscribed(c.ip_of_(uuid), Service::GROUP_RENDERING_CONTROL);
+  }
+  static size_t rooms_subscribed(Controller &c) { return c.room_subscribed_.size(); }
+  static size_t rooms_with_events(Controller &c) {
+    const auto subs = c.gena_.subscriptions();
+    return static_cast<size_t>(std::count_if(subs.begin(), subs.end(), [](const auto &s) {
+      return s.second == Service::RENDERING_CONTROL;
+    }));
+  }
+  static bool renewal_due(Controller &c) { return c.gena_.renewal_due(); }
   static void event(Controller &c, GenaEvent ev) { c.handle_event_(ev); }
   static size_t raw_groups(Controller &c) { return c.raw_.size(); }
   static size_t last_seen(Controller &c) { return c.last_seen_.size(); }
@@ -250,10 +265,18 @@ struct Rig {
     set_http_route_for_test(nullptr);
   }
 
-  void step() {
+  // One step of the controller: at most one part of a full read.
+  void one() {
     ctl.step();
     for (auto &c : ctl.take_changes())
       changes.push_back(c);
+  }
+  // A step, and what is left to read after it. The renewals come before that,
+  // so it does not wait for them.
+  void step() {
+    one();
+    for (int i = 0; i < 2000 && ctl.parts_left_for_test() && !ControllerTest::renewal_due(ctl); i++)
+      one();
   }
   // Steps until `ok` is true; false after 10 s of real time.
   // real time: the long limit of a wait for an event
@@ -290,7 +313,7 @@ struct Rig {
   int renew(int renewals) {
     int steps = 0;
     for (; renewals > 0 && steps < 200; steps++) {
-      step();
+      one();
       for (const auto &c : net.take_calls())
         renewals -= c == "RENEW";
     }
@@ -797,6 +820,7 @@ void test_read_of_other_household() {
     return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}, {"10.0.0.7", O, ""}};
   });
   ControllerTest::discover(r.ctl);
+  r.step();
   CHECK(r.logged("is of another household"));
   State s = r.ctl.snapshot();
   CHECK(s.rooms.size() == 5 && r.room(K).household_id == H1 && r.room(O).household_id == H2);
@@ -811,6 +835,7 @@ void test_refused_list_changes_nothing() {
   r.net.swap_ips(B, O);
   r.ctl.set_discover_for_test([] { return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""}}; });
   ControllerTest::discover(r.ctl);
+  r.step();
   CHECK(r.logged("is of another household"));
   r.ctl.set_room_volume(K, 33);
   r.settle();
@@ -914,21 +939,40 @@ void test_renewal_event() {
 // renewal is due: all are still in time, again and again.
 void test_renewal_in_time() {
   Rig r(TwoHouseholds{LARGE});
+  // The clock jumps, and no room was asked in that time.
+  ControllerTest::config(r.ctl).offline_after_ms = 100000000;
   r.answer_ms = 50;
-  r.boot();
-  CHECK(r.net.subscriptions() == LARGE_SUBS);
-  const int64_t pause = 1139 * 1000 - LARGE_SUBS * 50;  // the first one is that much older than the last one
-  int64_t due = g_now + pause;
-  for (int round = 1; round <= 4; round++) {
+  // Steps until all have been subscribed or renewed. Returns when the first one was.
+  int steps = 0;
+  auto round_of = [&](const char *action) {
+    int64_t first = 0;
+    int done = 0;
+    for (steps = 0; steps < 600 && done < LARGE_SUBS; steps++) {
+      const int64_t t = g_now;
+      r.one();
+      const auto calls = r.net.take_calls();
+      if (calls.empty())
+        r.advance(1000);  // the ones for the lists are due before the others
+      done += static_cast<int>(std::count(calls.begin(), calls.end(), action));
+      if (first == 0 && done > 0)
+        first = t;
+    }
+    CHECK(done == LARGE_SUBS);
+    r.settle();  // the rest of a read
     r.net.take_calls();
+    return first;
+  };
+  int64_t first = round_of("SUBSCRIBE");
+  CHECK(r.net.subscriptions() == LARGE_SUBS);
+  for (int round = 1; round <= 4; round++) {
+    const int64_t due = first + 1139 * 1000;
+    CHECK(g_now < due);
     g_now = due;
     const int reads = r.count(r.uuids[0], "GetTransportInfo");
-    const int steps = r.renew(LARGE_SUBS);
-    CHECK(r.count(r.uuids[0], "GetTransportInfo") == reads + 1);
-    printf("  round %d: %d steps, %lld ms\n", round, steps, static_cast<long long>(g_now - due));
-    CHECK(steps < 200);
+    first = round_of("RENEW");
+    printf("  round %d: %d steps, the first one after %lld ms\n", round, steps, static_cast<long long>(first - due));
+    CHECK(first - due < 2000 && r.count(r.uuids[0], "GetTransportInfo") == reads + 1);
     CHECK(r.ctl.subscription_count() == LARGE_SUBS && r.net.subscriptions() == LARGE_SUBS);
-    due = g_now + pause;
   }
   CHECK(!r.logged("Lost the") && r.count(r.uuids[0], "SUBSCRIBE") + r.count(r.uuids[1], "SUBSCRIBE") <= 9);
 }
@@ -2600,6 +2644,10 @@ void test_short_of_memory_household_gone() {
   r.net.rename(O, "Studio");
   CHECK(r.until([&](const State &) { return r.ctl.short_of_memory(); }));
   r.net.with(O, [](fake::Speaker &s) { s.dead = true; });
+  SsdpNotify n;
+  n.uuid = O;
+  n.alive = false;
+  ControllerTest::ssdp(r.ctl, n);
   r.advance(300000);
   r.step();
   r.step();
@@ -2739,7 +2787,7 @@ void no_search() {
 
 // Moves on by itself with each look, so that a search takes no real time: it
 // waits for the next packet, looks at the clock, and so on.
-int64_t search_clock() { return g_now += 100; }
+int64_t search_clock() { return g_now += 10; }
 
 // Answers the searches: the same packet again and again, from the first
 // question on, so that a search never waits for long.
@@ -3024,7 +3072,7 @@ void test_events_with_no_group() {
 void test_household_of_other_speaker() {
   Rig r;
   r.boot();
-  const int read = r.count(D, "Browse"), other = r.count(O, "Browse");
+  const int read = r.count(B, "Browse"), other = r.count(O, "Browse");
   GenaEvent ev;
   ev.service = Service::CONTENT_DIRECTORY;
   ev.properties = {{"FavoritesUpdateID", "new,1"}};
@@ -3034,7 +3082,9 @@ void test_household_of_other_speaker() {
   r.net.set_favorites(H1, {{"FV:2/9", "New", "x-sonosapi-stream:n"}});
   ev.ip = "10.0.0.3";
   ControllerTest::event(r.ctl, ev);
-  CHECK(r.count(D, "Browse") > read && r.count(O, "Browse") == other);
+  CHECK(r.logged("Favorites changed"));
+  r.step();
+  CHECK(r.count(B, "Browse") > read && r.count(O, "Browse") == other);
   CHECK(r.ctl.snapshot().favorites_for(K).size() == 1 && r.ctl.snapshot().favorites_for(O).size() == 1);
 }
 
@@ -3195,6 +3245,920 @@ void test_renewal_times() {
   }
 }
 
+// ---- The full read in parts ----
+
+// A port that another program has: no events, and all groups are polled.
+struct TakenPort {
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  uint16_t port = 0;
+  TakenPort() {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    socklen_t len = sizeof(a);
+    CHECK(::bind(this->fd, reinterpret_cast<sockaddr *>(&a), len) == 0 && ::listen(this->fd, 1) == 0);
+    ::getsockname(this->fd, reinterpret_cast<sockaddr *>(&a), &len);
+    this->port = ntohs(a.sin_port);
+  }
+  ~TakenPort() { ::close(this->fd); }
+};
+
+// Runs `work` with a pause from a person at every 23rd request, and returns
+// the most requests that one of them waited for. `taps`: how many there were.
+template<typename F> int longest_wait(Rig &r, const std::string &coordinator, int &taps, F work) {
+  r.net.take_calls();
+  std::vector<size_t> at;  // the requests before each tap
+  size_t requests = 0;
+  r.on_request = [&] {
+    if (requests++ % 23 == 11) {
+      at.push_back(requests - 1);
+      r.ctl.pause(coordinator);
+    }
+  };
+  work();
+  r.on_request = nullptr;
+  const auto calls = r.net.take_calls();
+  CHECK(calls.size() == requests);
+  size_t longest = 0;
+  taps = 0;
+  for (size_t from : at) {
+    const auto to = std::find(calls.begin() + static_cast<long>(from), calls.end(), "Pause");
+    if (to == calls.end())
+      continue;  // after the end
+    taps++;
+    longest = std::max(longest, static_cast<size_t>(to - calls.begin()) - from);
+  }
+  return static_cast<int>(longest);
+}
+
+long count_of(const std::vector<std::string> &calls, const char *action) {
+  return std::count(calls.begin(), calls.end(), action);
+}
+
+// 9 requests read one group.
+void test_read_command() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.advance(300000);
+  int taps = 0;
+  const int wait = longest_wait(r, r.uuids[0], taps, [&] { r.step(); });
+  printf("  %d commands, at most %d requests before one\n", taps, wait);
+  CHECK(taps >= 20 && wait <= 9);
+}
+
+// The first start: the read, then the subscriptions.
+void test_start_command() {
+  Rig r(TwoHouseholds{LARGE});
+  while (r.group(r.uuids[0]).transport_state.empty())
+    r.one();
+  int taps = 0, wait = longest_wait(r, r.uuids[0], taps, [&] {
+    while (r.ctl.subscription_count() <= 6)  // the ones for the lists come before the read
+      r.one();
+  });
+  printf("  read: %d commands, at most %d requests before one\n", taps, wait);
+  CHECK(taps >= 20 && wait <= 9);
+  wait = longest_wait(r, r.uuids[1], taps, [&] { r.step(); });
+  printf("  subscriptions: %d commands, at most %d requests before one\n", taps, wait);
+  CHECK(taps >= 6 && wait <= 9 && r.ctl.subscription_count() == LARGE_SUBS);
+}
+
+// All rooms join one group, then each one leaves: the old subscriptions end,
+// and the new groups are read and subscribed.
+void test_regroup_command() {
+  Rig r(LARGE);
+  r.boot();
+  const auto rooms = r.ctl.snapshot().rooms;
+  auto regroup = [&](bool together) {
+    for (const auto &x : rooms)
+      r.net.with(x.uuid, [&](fake::Speaker &s) { s.coordinator = together ? rooms[0].uuid : x.uuid; });
+    r.net.send_topology(rooms[0].household_id);
+    CHECK(r.until([&](const State &s) { return s.groups.size() == (together ? 1 : rooms.size()); }));
+    r.settle();
+  };
+  int taps = 0, wait = longest_wait(r, rooms[0].uuid, taps, [&] { regroup(true); });
+  printf("  together: %d commands, at most %d requests before one\n", taps, wait);
+  CHECK(taps >= 2 && wait <= 4 && r.net.subscriptions() == 2 + LARGE + 3);
+  wait = longest_wait(r, rooms[0].uuid, taps, [&] { regroup(false); });
+  printf("  apart: %d commands, at most %d requests before one\n", taps, wait);
+  CHECK(taps >= 10 && wait <= 9 && r.net.subscriptions() == 3 * LARGE + 3);
+  for (const auto &g : r.ctl.snapshot().groups)
+    CHECK(g.title == "First" && g.subscribed);
+}
+
+// What a full read asks for, and when the first rooms are complete.
+void test_read_requests() {
+  Rig r(TwoHouseholds{LARGE});
+  size_t requests = 0, second_list = 0, first_room = 0;
+  r.on_request = [&] { requests++; };
+  auto complete = [](const State &s, const std::string &u) {
+    return s.room(u) != nullptr && s.room(u)->volume_available && !s.group(u)->title.empty();
+  };
+  for (int i = 0; i < 500 && r.ctl.subscription_count() <= 6; i++) {
+    r.one();
+    const State s = r.ctl.snapshot();
+    if (second_list == 0 && s.room(r.uuids[LARGE]) != nullptr)
+      second_list = requests;
+    if (first_room == 0 && std::any_of(r.uuids.begin(), r.uuids.end(), [&](const auto &u) { return complete(s, u); }))
+      first_room = requests;
+  }
+  printf("  rooms of the second household after %d requests, the first complete room after %d\n",
+         static_cast<int>(second_list), static_cast<int>(first_room));
+  CHECK(second_list == 4 && first_room <= 32);
+  r.step();
+  const auto calls = r.net.take_calls();
+  CHECK(calls.size() == requests && count_of(calls, "GetHouseholdID") == 2 && count_of(calls, "GetTransportInfo") == 2 * LARGE);
+  CHECK(calls.size() == 2 + 2 * (1 + 1 + 4 + 12 * LARGE) + LARGE_SUBS);
+  // The one after 5 minutes.
+  r.settle();
+  r.net.take_calls();
+  r.advance(300000);
+  std::vector<int64_t> times;  // of each step
+  do {
+    const int64_t t0 = real_ms();
+    r.one();
+    times.push_back(real_ms() - t0);
+  } while (r.ctl.parts_left_for_test());
+  r.on_request = nullptr;
+  auto again = r.net.take_calls();
+  // Not the probe that can come after it.
+  while (!again.empty() && again.back().rfind("GetTransportInfo", 0) != 0 && count_of(again, "GetVolume") != 0)
+    again.pop_back();
+  CHECK(count_of(again, "GetTransportInfo") == 2 * LARGE && count_of(again, "GetRunningAlarmProperties") == 2 * LARGE);
+  CHECK(again.size() == 2 * (1 + 1 + 4 + 9 * LARGE));
+  std::sort(times.begin(), times.end());
+  printf("  %d requests in %d steps\n", static_cast<int>(again.size()), static_cast<int>(times.size()));
+  CHECK(times.size() > 2 * LARGE && times[times.size() / 2] < 150);  // a part does not wait 200 ms for an event
+}
+
+// A group goes away and a new one comes while the others are read.
+void test_read_regroup() {
+  Rig r(TwoHouseholds{LARGE});
+  const std::string leaves = r.uuids[LARGE - 1], joins = r.uuids[20], other = r.uuids[21];
+  r.net.with(leaves, [&](fake::Speaker &s) { s.coordinator = r.uuids[LARGE - 2]; });
+  r.boot();
+  CHECK(r.group(leaves).coordinator.empty());
+  r.advance(300000);
+  for (int i = 0; i < 12; i++)
+    r.one();
+  auto reads = [&](const std::string &u) { return r.count(u, "GetTransportInfo"); };
+  const int before = reads(joins);
+  r.net.with(joins, [&](fake::Speaker &s) { s.coordinator = other; });
+  r.net.with(leaves, [&](fake::Speaker &s) { s.coordinator = s.uuid; });
+  r.net.send_topology(r.net.get(leaves).household);
+  CHECK(r.net.get(joins).calls.size() != 0 && reads(leaves) == 0);
+  for (int i = 0; i < 20 && reads(leaves) == 0; i++)
+    r.one();
+  CHECK(reads(leaves) == 1 && reads(other) == 1);  // the new one comes before the rest
+  r.step();
+  CHECK(reads(leaves) == 1 && reads(other) == 2 && reads(joins) == before);
+  CHECK(r.group(leaves).title == "First" && r.group(leaves).subscribed && r.group(joins).coordinator.empty());
+  CHECK(!r.ctl.parts_left_for_test());
+}
+
+// A speaker changes while the controller reads it: its event comes after the
+// old value, and is not kept waiting until the end of the read.
+void test_read_event() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.advance(300000);
+  const std::string u = r.uuids[2];
+  const int reads = r.count(u, "GetGroupVolume");
+  bool sent = false;
+  r.on_request = [&] {
+    if (!sent && r.count(u, "GetGroupVolume") == reads + 1) {  // it has given the old one
+      sent = true;
+      r.net.set_volume(u, 77);
+      r.net.rename(u, "New name");
+    }
+  };
+  for (int i = 0; i < 100 && !sent; i++)
+    r.one();
+  CHECK(r.until([&](const State &s) { (void) s; return r.net.idle(); }) && sent);
+  CHECK(r.group(u).group_volume == 77 && r.room(u).volume == 77 && r.room(u).label == "New name");
+  r.on_request = nullptr;
+
+  // The same with single steps: before the last group is read.
+  r.settle();
+  r.advance(300000);
+  for (int i = 0; i < 12; i++)
+    r.one();
+  const std::string last = r.uuids[2 * LARGE - 1];
+  const int last_reads = r.count(last, "GetTransportInfo");
+  r.net.play_track(u, 1);
+  for (int i = 0; i < 40 && r.group(u).title != "Second"; i++)
+    r.one();
+  CHECK(r.group(u).title == "Second" && r.count(last, "GetTransportInfo") == last_reads);
+  CHECK(r.ctl.parts_left_for_test());
+}
+
+void send_broken_event(Rig &r, const std::string &sid) {
+  const int fd = fake::connect_local(r.ctl.event_port());
+  fake::send_text(fd, "NOTIFY /notify/1 HTTP/1.1\r\nSID: " + sid + "\r\nContent-Length: 500\r\n\r\ncut");
+  ::close(fd);
+}
+
+// One in each step does not put the full read off for ever, and the reads do
+// not pile up.
+void test_unreadable_events() {
+  Rig r;
+  r.boot();
+  const std::string sid = r.net.sid_of(K);
+  const int reads = r.count(D, "GetTransportInfo");
+  for (int s = 0; s < 60; s++) {
+    send_broken_event(r, sid);
+    r.step();
+    r.advance(1000);
+  }
+  const int more = r.count(D, "GetTransportInfo") - reads;
+  printf("  %d full reads in 60 s\n", more);
+  CHECK(more >= 8 && more <= 12);
+}
+
+// Three of them during a full read: one more read, 5 s after its end.
+void test_unreadable_in_read() {
+  Rig r(TwoHouseholds{8});
+  r.boot();
+  r.advance(300000);
+  const int reads = r.count(r.uuids[0], "GetTransportInfo");
+  auto more = [&] { return r.count(r.uuids[0], "GetTransportInfo") - reads; };
+  const std::string sid = r.net.sid_of(r.uuids[0]);
+  for (int i = 0; i < 9; i++) {
+    if (i % 3 == 0)
+      send_broken_event(r, sid);
+    r.one();
+  }
+  CHECK(r.ctl.parts_left_for_test() && r.logged("Could not read an event"));
+  r.advance(6000);  // the read takes longer than the 5 s
+  r.step();
+  CHECK(more() == 1);
+  r.advance(4900);
+  r.step();
+  CHECK(more() == 1);
+  r.advance(100);
+  r.step();
+  CHECK(more() == 2);
+  r.advance(200000);
+  r.step();
+  CHECK(more() == 2);
+}
+
+// hold() in the middle of a full read: nothing goes out, and then the rest.
+void test_read_hold() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.advance(300000);
+  g_started = real_ms();
+  clock_for_test = running_clock;
+  std::atomic<int> requests{0};
+  std::atomic<bool> run{true};
+  r.on_request = [&] { requests++; };
+  std::thread worker([&] {
+    while (run)
+      r.ctl.step();
+  });
+  const int64_t end = real_ms() + 20000;
+  while (requests < 50 && real_ms() < end)
+    std::this_thread::yield();
+  CHECK(r.ctl.hold(true));
+  const int held = requests;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(requests == held && held < 300);
+  r.ctl.hold(false);
+  const int all = 2 * (1 + 1 + 4 + 9 * LARGE);
+  while (requests < all && real_ms() < end)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  run = false;
+  worker.join();
+  r.on_request = nullptr;
+  for (const auto &u : r.uuids)
+    CHECK(r.count(u, "GetTransportInfo") == 2);
+}
+
+// stop() in the middle of the first one: the next start reads everything.
+void test_read_stop() {
+  Rig r(TwoHouseholds{8});
+  for (int i = 0; i < 12; i++)
+    r.one();
+  CHECK(r.ctl.parts_left_for_test() && r.group(r.uuids[15]).title.empty());
+  r.ctl.stop();
+  CHECK(r.net.subscriptions() == 0);
+  r.boot();
+  CHECK(r.count(r.uuids[0], "GetTransportInfo") == 2);
+  const State s = r.ctl.snapshot();
+  CHECK(s.groups.size() == 16 && r.net.subscriptions() == 2 * (3 * 8 + 3));
+  for (const auto &u : r.uuids)
+    CHECK(s.group(u)->title == "First" && s.group(u)->subscribed && s.room(u)->volume == 20);
+}
+
+// The speaker that gives the lists dies: another one of the household gives
+// them, and its events, at the first failure.
+void test_household_speaker_dies() {
+  Rig r;
+  r.boot();
+  const std::string first = r.net.alive()[0].first, ip = r.net.alive()[0].second;
+  CHECK(r.net.get(first).household == H1);
+  r.net.with(first, [](fake::Speaker &s) { s.dead = true; });
+  r.asked.clear();
+  r.net.set_favorites(H1, {{"FV:2/9", "Nine", "x-sonosapi-stream:s9"}});  // its last event
+  r.settle();
+  CHECK(r.ctl.snapshot().favorites_for(D).size() == 1 && r.logged("The lists of the household come from"));
+  printf("  %d requests to the dead speaker\n", r.asked[ip]);
+  CHECK(r.asked[ip] <= 4);
+  r.net.set_alarms(H1, {{"15", "05:00:00", D}});
+  r.net.rename(D, "Study");
+  CHECK(r.until([](const State &s) { return s.room(D)->label == "Study"; }));
+  r.settle();
+  r.net.start_alarm(D, "15");
+  CHECK(r.until([](const State &s) { return s.group(D)->alarm_running; }) && r.group(D).alarm.start_time == "05:00:00");
+}
+
+// In the middle of the read, after the room list.
+void test_household_speaker_dies_in_read() {
+  Rig r;
+  const std::string first = r.net.alive()[0].first;
+  r.on_request = [&] {
+    if (r.count(first, "GetZoneGroupState") == 1 && !r.net.get(first).dead)
+      r.net.with(first, [](fake::Speaker &s) { s.dead = true; });
+  };
+  r.boot();
+  r.on_request = nullptr;
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.ctl.snapshot().favorites_for(D).size() == 6);
+  CHECK(r.group(D).subscribed && r.group(D).title == r.net.get(D).meta);
+}
+
+// Nobody of the household answers: the tries end.
+void test_household_silent() {
+  Rig r;
+  r.boot();
+  r.advance(300000);
+  r.silence_ms = 4000;
+  for (const auto &u : {K, B, D, L})
+    r.net.with(u, [](fake::Speaker &s) { s.dead = true; });
+  r.asked.clear();
+  int steps = 0;
+  int64_t longest = 0;
+  do {
+    const int64_t t = g_now;
+    r.one();
+    longest = std::max<int64_t>(longest, g_now - t);
+  } while (r.ctl.parts_left_for_test() && ++steps < 200);
+  int asked = 0;
+  for (const char *ip : {"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.5"})
+    asked += r.asked[ip];
+  printf("  %d requests, %d steps, the longest %lld ms\n", asked, steps, static_cast<long long>(longest));
+  CHECK(steps < 100 && asked <= 12 && longest <= 4000);
+}
+
+// In a large household 3 speakers are asked for the lists, not all of them.
+void test_household_silent_large() {
+  Rig r(TwoHouseholds{16});
+  r.boot();
+  r.wait(290, [](const State &) { return false; }, 5);
+  for (int i = 0; i < 16; i++)
+    r.net.with(r.uuids[i], [](fake::Speaker &s) { s.dead = true; });
+  r.asked.clear();
+  r.advance(10000);
+  int before_groups = 0;
+  const int reads = r.count(r.uuids[16], "GetZoneGroupState");
+  for (int i = 0; i < 50 && r.count(r.uuids[16], "GetZoneGroupState") == reads; i++)
+    r.one();
+  for (const auto &a : r.asked)
+    before_groups += a.first.rfind("10.0.1.", 0) == 0 ? a.second : 0;
+  printf("  %d requests for the room list\n", before_groups);
+  CHECK(before_groups == 3);
+}
+
+// Lists that were never read come a minute later, without a full read, and
+// the tries end after 3.
+void test_lists_never_read() {
+  Rig r;
+  for (const auto &u : {K, B, D, L, std::string("RINCON_D2"), std::string("RINCON_L2")})
+    r.net.with(u, [](fake::Speaker &s) {
+      s.fault = fake::Fault::UPNP;
+      s.fault_action = "Browse";
+    });
+  r.boot();
+  CHECK(r.ctl.snapshot().favorites_for(K).empty() && r.ctl.snapshot().favorites_for(O).size() == 1);
+  const std::string speaker = r.net.alive()[0].first;
+  const int reads = r.count(D, "GetTransportInfo"), alarms = r.count(speaker, "ListAlarms");
+  for (int i = 1; i <= 3; i++) {
+    r.advance(59000);
+    r.step();
+    CHECK(r.count(speaker, "Browse") == i);
+    r.advance(1000);
+    r.step();
+    CHECK(r.count(speaker, "Browse") == i + 1);
+  }
+  r.advance(100000);
+  r.step();
+  CHECK(r.count(speaker, "Browse") == 4 && r.count(D, "GetTransportInfo") == reads && r.count(speaker, "ListAlarms") == alarms);
+  r.advance(20000);  // the full read
+  r.step();
+  CHECK(r.count(speaker, "Browse") == 5 && r.count(D, "GetTransportInfo") == reads + 1);
+  for (const auto &p : r.net.alive())
+    r.net.with(p.first, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  r.advance(60000);
+  r.step();
+  CHECK(r.ctl.snapshot().favorites_for(K).size() == 6);
+  r.advance(60000);
+  r.step();
+  CHECK(r.count(speaker, "Browse") == 7);  // two pages
+}
+
+// Too little RAM is no reason for that.
+void test_lists_no_ram() {
+  Rig r;
+  {
+    memory_for_test = [](size_t block, size_t) { return block != 8 * sizeof(Favorite); };
+    r.boot();
+    memory_for_test = nullptr;
+  }
+  CHECK(r.logged("not enough RAM") && r.ctl.snapshot().favorites_for(K).empty());
+  r.net.take_calls();
+  r.advance(120000);
+  r.step();
+  CHECK(count_of(r.net.take_calls(), "Browse") == 0);
+}
+
+// Three silent speakers, and a full read that starts 30 s before the first
+// renewal: no subscription ends.
+void test_read_before_renewals() {
+  Rig r(TwoHouseholds{LARGE});
+  // The clock jumps, and no room was asked in that time.
+  ControllerTest::config(r.ctl).offline_after_ms = 100000000;
+  r.answer_ms = 50;
+  int64_t first = 0;
+  while (first == 0) {
+    const int64_t t = g_now;
+    r.one();
+    if (r.ctl.subscription_count() > 6)  // the ones for the lists are due earlier
+      first = t;
+  }
+  r.boot();
+  r.silence_ms = 4000;
+  g_now = first + (1140 - 30) * 1000;
+  std::set<std::string> gone;
+  for (int i : {5, 25, 45}) {
+    gone.insert(r.net.get(r.uuids[i]).ip);
+    r.net.with(r.uuids[i], [](fake::Speaker &s) { s.dead = true; });
+  }
+  const int reads = r.count(r.uuids[63], "GetTransportInfo");
+  r.net.take_calls();
+  int renewed = 0;
+  int64_t longest = 0;
+  for (int i = 0; i < 600 && renewed < LARGE_SUBS - 9; i++) {
+    const int64_t t = g_now;
+    r.one();
+    longest = std::max<int64_t>(longest, g_now - t);
+    const auto calls = r.net.take_calls();
+    renewed += static_cast<int>(count_of(calls, "RENEW"));
+    if (calls.empty() && g_now == t)
+      r.advance(1000);
+  }
+  printf("  the last renewal %lld s after the first was due, the longest step %lld ms\n",
+         static_cast<long long>((g_now - first) / 1000 - 1140), static_cast<long long>(longest));
+  CHECK(renewed == LARGE_SUBS - 9 && g_now - first < 1200 * 1000 && longest < 4700);
+  r.settle();
+  CHECK(r.count(r.uuids[63], "GetTransportInfo") > reads);
+  for (const auto &l : r.log)
+    if (l.find("Lost the") != std::string::npos)
+      CHECK(std::any_of(gone.begin(), gone.end(), [&](const std::string &ip) { return l.find(ip + ";") != std::string::npos; }));
+  CHECK(r.ctl.subscription_count() == LARGE_SUBS - 9);
+}
+
+// The renewals become due in the middle of a full read: all of them come
+// before the next part.
+void test_renewals_in_read() {
+  Rig r(TwoHouseholds{LARGE});
+  r.boot();
+  r.advance(1139 * 1000);
+  for (int i = 0; i < 10; i++)
+    r.one();
+  CHECK(r.ctl.parts_left_for_test());
+  r.net.take_calls();
+  r.advance(2000);
+  for (int i = 0; i < 200 && ControllerTest::renewal_due(r.ctl); i++)
+    r.one();
+  auto calls = r.net.take_calls();
+  calls.resize(LARGE_SUBS - 1);  // the step with the last one can go on
+  CHECK(calls == std::vector<std::string>(LARGE_SUBS - 1, "RENEW"));
+  r.step();
+  CHECK(r.count(r.uuids[63], "GetTransportInfo") == 2);
+}
+
+// Slow speakers: a part does not wait for 4 of their replies.
+void test_subscribe_slow() {
+  Rig r(TwoHouseholds{8});
+  while (r.ctl.subscription_count() <= 6)  // the ones for the lists come before the read
+    r.one();
+  r.answer_ms = 150;
+  r.net.take_calls();
+  r.one();
+  CHECK(r.net.take_calls() == std::vector<std::string>(2, "SUBSCRIBE"));
+}
+
+// A search that misses a household does not remove it while a room is online.
+void test_search_misses_household() {
+  Rig r;
+  r.boot();
+  const size_t subs = r.net.subscriptions();
+  r.ctl.set_discover_for_test([] { return std::vector<DiscoveredPlayer>{{"10.0.0.3", D, ""}}; });
+  const int office = r.count(O, "GetTransportInfo");
+  r.wait(290, [](const State &) { return false; }, 10);  // with the probes
+  r.net.take_calls();
+  r.advance(10000);
+  r.step();
+  auto calls = r.net.take_calls();
+  CHECK(count_of(calls, "UNSUBSCRIBE") == 0 && count_of(calls, "SUBSCRIBE") == 0 && r.net.subscriptions() == subs);
+  CHECK(r.count(O, "GetTransportInfo") == office + 1);
+  r.net.set_favorites(H2, {{"FV:2/9", "Nine", "x-sonosapi-stream:s9"}});
+  CHECK(r.until([](const State &s) { return s.favorites_for(O)[0]->title == "Nine"; }));
+  // All its rooms are offline: it goes, and comes back with the next answer.
+  r.net.with(O, [](fake::Speaker &s) { s.dead = true; });
+  SsdpNotify n;
+  n.uuid = O;
+  n.alive = false;
+  ControllerTest::ssdp(r.ctl, n);
+  auto next_read = [&] { r.wait(300, [](const State &) { return false; }, 10); };
+  next_read();
+  CHECK(ControllerTest::households(r.ctl) == 1);
+  r.net.with(O, [](fake::Speaker &s) { s.dead = false; });
+  r.ctl.set_discover_for_test([] {
+    return std::vector<DiscoveredPlayer>{{"10.0.0.3", D, ""}, {"10.0.0.7", O, ""}};
+  });
+  next_read();
+  r.settle();
+  CHECK(ControllerTest::households(r.ctl) == 2 && r.ctl.subscription_count() == subs && r.group(O).subscribed);
+}
+
+// The speakers that give the lists of two households change their addresses:
+// each household asks one of its own.
+void test_households_swap_addresses() {
+  Rig r;
+  r.boot();
+  CHECK(r.net.alive()[0].first == B);
+  r.net.with(B, [](fake::Speaker &s) { s.ip = "10.0.0.7"; });
+  r.net.with(O, [](fake::Speaker &s) { s.ip = "10.0.0.2"; });
+  r.advance(300000);
+  r.step();
+  CHECK(r.room(B).household_id == H1 && r.room(O).household_id == H2 && r.ctl.snapshot().rooms.size() == 5);
+  CHECK(r.room(B).ip == "10.0.0.7" && r.room(O).ip == "10.0.0.2");
+  CHECK(r.ctl.snapshot().favorites_for(O).size() == 1 && r.ctl.snapshot().favorites_for(K).size() == 6);
+}
+
+// Two of the same household say they are players, and the first one is dead:
+// the next search takes the other one.
+void test_first_player_dead() {
+  Rig r;
+  r.net.with(B, [](fake::Speaker &s) { s.dead = true; });
+  r.ctl.set_discover_for_test([] { return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, H1}, {"10.0.0.1", K, H1}}; });
+  r.boot();
+  CHECK(r.ctl.snapshot().rooms.empty() && r.asked["10.0.0.2"] <= 6);
+  r.advance(300000);
+  r.step();
+  CHECK(r.ctl.snapshot().rooms.size() == 4 && r.group(K).title == "First");
+}
+
+// A room that goes offline before its first read: its return reads it, also
+// if its volume is fixed.
+void test_new_room_offline() {
+  TakenPort taken;  // an event would say that it is fixed
+  Rig r;
+  ControllerTest::config(r.ctl).event_port = taken.port;
+  r.one();
+  r.one();
+  CHECK(r.ctl.snapshot().rooms.size() == 4 && r.count(L, "GetVolume") == 0);
+  r.net.with(L, [](fake::Speaker &s) { s.dead = true; });
+  SsdpNotify n;
+  n.uuid = L;
+  n.ip = "10.0.0.5";
+  n.alive = false;
+  ControllerTest::ssdp(r.ctl, n);
+  r.asked.clear();
+  r.step();
+  CHECK(r.asked["10.0.0.5"] == 0 && !r.room(L).online);
+  r.net.with(L, [](fake::Speaker &s) { s.dead = false; });
+  n.alive = true;
+  ControllerTest::ssdp(r.ctl, n);
+  r.settle();
+  CHECK(r.room(L).fixed_volume && r.room(L).volume_available);
+}
+
+// Players with no answer about their household: one is asked before the
+// groups are read, the others after that.
+void test_silent_lookups() {
+  Rig r;
+  r.ctl.set_discover_for_test([] {
+    return std::vector<DiscoveredPlayer>{{"10.0.0.2", B, ""},          {"10.9.9.1", "RINCON_X1", ""},
+                                         {"10.9.9.2", "RINCON_X2", ""}, {"10.9.9.3", "RINCON_X3", ""},
+                                         {"10.0.0.7", O, ""}};
+  });
+  bool early = true;
+  int silent = 0;
+  for (int i = 0; i < 200 && (i == 0 || r.ctl.parts_left_for_test()); i++) {
+    r.one();
+    if (early && !r.group(K).title.empty() && r.count(D, "GetTransportInfo") == 1 && r.count(L, "GetTransportInfo") == 1) {
+      early = false;
+      silent = r.asked["10.9.9.1"] + r.asked["10.9.9.2"] + r.asked["10.9.9.3"];
+    }
+  }
+  CHECK(!early && silent == 1);
+  CHECK(r.asked["10.9.9.1"] == 1 && r.asked["10.9.9.2"] == 1 && r.asked["10.9.9.3"] == 1);
+  CHECK(r.group(O).subscribed && r.ctl.snapshot().rooms.size() == 5);
+}
+
+// An offline coordinator gets no request in a full read, and its return reads it.
+void test_read_offline_group() {
+  Rig r;
+  r.boot();
+  SsdpNotify n;
+  n.uuid = D;
+  n.ip = "10.0.0.3";
+  n.alive = false;
+  ControllerTest::ssdp(r.ctl, n);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  r.ctl.set_discover_for_test([] { return std::vector<DiscoveredPlayer>{{"10.0.0.1", K, ""}, {"10.0.0.7", O, ""}}; });
+  const int reads = r.count(D, "GetTransportInfo");
+  r.wait(290, [](const State &) { return false; }, 10);
+  r.advance(10000);
+  r.one();
+  while (r.ctl.parts_left_for_test())
+    r.one();
+  CHECK(r.count(D, "GetTransportInfo") == reads && r.count(L, "GetTransportInfo") == 2);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
+  n.alive = true;
+  ControllerTest::ssdp(r.ctl, n);
+  r.step();
+  CHECK(r.count(D, "GetTransportInfo") == reads + 1);
+}
+
+// One round of the poll takes longer than its 10 s. The rooms still get their
+// probes in between, and a silent member of a group goes offline.
+void test_poll_and_probes() {
+  TakenPort taken;
+  Rig r(TwoHouseholds{LARGE});
+  ControllerTest::config(r.ctl).event_port = taken.port;
+  const std::string member = r.uuids[40];
+  r.net.with(member, [&](fake::Speaker &s) { s.coordinator = r.uuids[39]; });
+  r.answer_ms = 50;
+  r.silence_ms = 4000;
+  r.boot();
+  CHECK(r.ctl.event_port() == 0 && r.ctl.subscription_count() == 0);
+  std::vector<int> probes;
+  for (const auto &u : r.uuids)
+    probes.push_back(r.count(u, "GetVolume"));
+  const int reads = r.count(r.uuids[0], "GetTransportInfo");
+  int taps = 0;
+  const int wait = longest_wait(r, r.uuids[0], taps, [&] {
+    for (const int64_t end = g_now + 200000; g_now < end; r.advance(200))
+      r.one();
+  });
+  int least = 1000;
+  for (size_t i = 0; i < probes.size(); i++)
+    least = std::min(least, r.count(r.uuids[i], "GetVolume") - probes[i]);
+  printf("  %d rounds of the poll and at least %d probes of each room in 200 s; %d requests before a command\n",
+         r.count(r.uuids[0], "GetTransportInfo") - reads, least, wait);
+  CHECK(least >= 2 && taps > 20 && wait <= 18);  // the command reads its group too
+  CHECK(r.count(r.uuids[1], "GetTransportInfo") >= 3);
+  r.net.with(member, [](fake::Speaker &s) { s.dead = true; });
+  int s = 0;
+  for (; s < 120000 && r.room(member).online; s += 200) {
+    r.advance(200);
+    r.one();
+  }
+  CHECK(!r.room(member).online && r.room(r.uuids[39]).online);
+}
+
+// What counts as subscribed is right after each part of the pass. A room that
+// returns in the middle does not start the pass again.
+void test_subscriptions_in_parts() {
+  Rig r(TwoHouseholds{LARGE});
+  const std::string refuses = r.uuids[0], returns = r.uuids[50];
+  r.net.with(refuses, [](fake::Speaker &s) { s.refuse_subscribe = true; });
+  while (r.ctl.subscription_count() <= 6)  // the ones for the lists come before the read
+    r.one();
+  size_t parts = 0, some = 0;
+  bool returned = false;
+  while (r.ctl.parts_left_for_test() && parts < 200) {
+    const State s = r.ctl.snapshot();
+    size_t subscribed = 0;
+    for (const auto &g : s.groups) {
+      const int events = r.count(g.coordinator, "SUBSCRIBE");
+      subscribed += g.subscribed;
+      CHECK(g.subscribed == ControllerTest::has_events(r.ctl, g.coordinator));
+      CHECK(!g.subscribed || events >= 2);
+    }
+    CHECK(ControllerTest::rooms_subscribed(r.ctl) == ControllerTest::rooms_with_events(r.ctl));
+    some += subscribed > 0 && subscribed < s.groups.size() - 1;
+    if (++parts == 5) {
+      r.leave_and_return(returns, r.net.get(returns).ip);
+      returned = true;
+    }
+    r.one();
+    if (parts == 5)
+      CHECK(r.group(returns).subscribed);
+  }
+  CHECK(returned && parts >= (LARGE_SUBS - 6) / 4 - 2 && some > 10);
+  CHECK(r.count(refuses, "SUBSCRIBE") <= 6);  // each one once: 2 as a group, 1 as a room, 3 for the household
+  CHECK(!r.group(refuses).subscribed && r.group(returns).subscribed);
+}
+
+// The event about new favorites asks for nothing: a part reads them.
+void test_favorites_event_marks() {
+  Rig r;
+  r.boot();
+  r.net.set_favorites(H1, {{"FV:2/9", "Nine", "x-sonosapi-stream:s9"}});
+  while (!r.net.idle())
+    r.one();
+  r.step();
+  r.net.take_calls();
+  GenaEvent ev;
+  ev.ip = r.net.alive()[0].second;
+  ev.service = Service::CONTENT_DIRECTORY;
+  ev.properties = {{"FavoritesUpdateID", "RINCON_K,99"}};
+  ControllerTest::event(r.ctl, ev);
+  CHECK(r.net.take_calls().empty() && ControllerTest::marks(r.ctl));
+  r.one();
+  CHECK(count_of(r.net.take_calls(), "Browse") == 1 && !ControllerTest::marks(r.ctl));
+}
+
+// The favorites and the groups change while the first read goes on: the
+// events for the lists are there before it.
+void test_change_in_first_read() {
+  Rig r(TwoHouseholds{8});
+  while (r.group(r.uuids[0]).title.empty())
+    r.one();
+  CHECK(r.ctl.subscription_count() == 6 && r.group(r.uuids[15]).title.empty());
+  r.net.set_favorites("Sonos_S1", {{"FV:2/9", "Nine", "x-sonosapi-stream:s9"}});
+  r.net.rename(r.uuids[1], "New name");
+  for (int i = 0; i < 400 && !r.net.idle(); i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (i % 100 == 99)
+      r.one();
+  }
+  for (int i = 0; i < 4; i++)
+    r.one();
+  CHECK(r.room(r.uuids[1]).label == "New name" && r.group(r.uuids[15]).title.empty());
+  r.settle();
+  CHECK(r.ctl.snapshot().favorites_for(r.uuids[0]).size() == 1);
+}
+
+// 70 favorites are one part of 14 requests.
+void test_many_favorites() {
+  Rig r;
+  std::vector<fake::Favorite> many;
+  for (int i = 0; i < 70; i++)
+    many.push_back({"FV:2/" + std::to_string(i), "Radio", "x-sonosapi-stream:n" + std::to_string(i)});
+  r.net.set_favorites(H1, many);
+  r.boot();
+  r.advance(300000);
+  int taps = 0;
+  size_t most = 0;
+  r.net.take_calls();
+  for (int i = 0; i < 100 && (i == 0 || r.ctl.parts_left_for_test()); i++, taps++) {
+    r.one();
+    most = std::max(most, r.net.take_calls().size());
+  }
+  printf("  at most %d requests in a step\n", static_cast<int>(most));
+  CHECK(most == 14 && r.ctl.snapshot().favorites_for(K).size() == 70);
+}
+
+// ---- The search for players ----
+
+std::atomic<int> g_speed{10};  // of the clock in SearchNet
+
+// A socket that gets the questions of the search, and a clock that runs.
+struct SearchNet {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  uint16_t port = 0;
+  std::vector<bool> questions;  // true: mDNS
+  std::string answer;           // to SSDP
+  static int64_t clock() { return g_now + g_speed * (real_ms() - g_started); }
+
+  explicit SearchNet(Rig &r) {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(a);
+    CHECK(::bind(this->fd, reinterpret_cast<sockaddr *>(&a), len) == 0);
+    ::getsockname(this->fd, reinterpret_cast<sockaddr *>(&a), &len);
+    this->port = ntohs(a.sin_port);
+    set_udp_route_for_test([this](std::string &host, uint16_t &to) {
+      host = "127.0.0.1";
+      to = this->port;
+    });
+    r.ctl.set_discover_for_test(nullptr);
+    g_started = real_ms();
+    g_speed = 10;
+    clock_for_test = clock;
+  }
+  ~SearchNet() {
+    no_search();
+    ::close(this->fd);
+  }
+  // Takes the questions that came, and answers.
+  void poll() {
+    char buf[1024];
+    sockaddr_in from{};
+    socklen_t len = sizeof(from);
+    ssize_t n;
+    while ((n = ::recvfrom(this->fd, buf, sizeof(buf), MSG_DONTWAIT, reinterpret_cast<sockaddr *>(&from), &len)) > 0) {
+      const bool ssdp = std::string(buf, static_cast<size_t>(n)).compare(0, 8, "M-SEARCH") == 0;
+      this->questions.push_back(!ssdp);
+      if (ssdp && !this->answer.empty())
+        ::sendto(this->fd, this->answer.data(), this->answer.size(), 0, reinterpret_cast<sockaddr *>(&from), len);
+    }
+  }
+};
+
+const std::string KITCHEN_ANSWER =
+    "HTTP/1.1 200 OK\r\nLOCATION: http://10.0.0.1:1400/xml/device_description.xml\r\n"
+    "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\nUSN: uuid:RINCON_K::urn:schemas-upnp-org:device:ZonePlayer:1\r\n"
+    "X-RINCON-HOUSEHOLD: Sonos_H1\r\n\r\n";
+
+// No player: the next search starts at once. One comes, and it is found.
+void test_search_again() {
+  Rig r;
+  SearchNet s(r);
+  const int64_t t0 = SearchNet::clock();
+  while (s.questions.size() < 9 && SearchNet::clock() - t0 < 100000) {
+    r.one();
+    s.poll();
+  }
+  const int64_t ms = SearchNet::clock() - t0;
+  printf("  the third search began after %lld ms\n", static_cast<long long>(ms));
+  s.questions.resize(9);
+  CHECK(s.questions == (std::vector<bool>{true, true, false, false, true, true, false, false, true}));
+  CHECK(ms >= 8000 && ms < 16000);
+  s.answer = KITCHEN_ANSWER;
+  for (int i = 0; i < 400 && r.ctl.snapshot().rooms.empty(); i++) {
+    r.one();
+    s.poll();
+  }
+  CHECK(r.ctl.snapshot().rooms.size() == 4);
+}
+
+// Commands run while the search of a full read goes on.
+void test_search_command() {
+  Rig r;
+  r.boot();
+  SearchNet s(r);
+  r.advance(300000);
+  g_speed = 1;
+  int searching = 0, wait = 0;
+  for (int i = 0; i < 400 && (i == 0 || ControllerTest::searching(r.ctl)); i++) {
+    const int before = r.count(K, "Pause");
+    if (i > 0 && ControllerTest::searching(r.ctl)) {
+      r.ctl.pause(K);
+      searching++;
+      r.one();
+      wait += r.count(K, "Pause") != before + 1;
+    } else {
+      r.one();
+    }
+    s.poll();
+  }
+  printf("  %d commands in the search\n", searching);
+  CHECK(searching >= 10 && wait == 0);
+  r.step();
+  CHECK(r.ctl.snapshot().rooms.size() == 5 && r.net.subscriptions() == r.ctl.subscription_count());
+}
+
+// No network, or hold(), in the middle of a search: it starts again.
+void test_search_cut_off() {
+  for (bool hold : {false, true}) {
+    Rig r;
+    SearchNet s(r);
+    g_speed = 1;
+    r.one();
+    r.one();
+    s.poll();
+    CHECK(s.questions == std::vector<bool>{true});
+    if (hold) {
+      std::atomic<bool> held{false};
+      std::thread other([&] {
+        held = r.ctl.hold(true, 100000);
+        r.ctl.hold(false);
+      });
+      const int64_t end = real_ms() + 10000;
+      while (!held && real_ms() < end)
+        r.ctl.step();
+      other.join();
+      CHECK(held);
+    } else {
+      r.ctl.no_network();
+      r.one();
+    }
+    s.poll();
+    const int64_t t0 = SearchNet::clock();
+    while (std::count(s.questions.begin(), s.questions.end(), false) == 0 && SearchNet::clock() - t0 < 60000) {
+      r.one();
+      s.poll();
+    }
+    CHECK(std::count(s.questions.begin(), s.questions.end(), true) == 3);  // two of a whole search, and the one before
+  }
+}
+
 const Test TESTS[] = {
     {"ram_layout", test_ram_layout},
     {"layout_keeps_values", test_layout_keeps_values},
@@ -3257,6 +4221,39 @@ const Test TESTS[] = {
     {"renewal_stop", test_renewal_stop},
     {"renewal_granted_time", test_renewal_granted_time},
     {"renewal_short_time", test_renewal_short_time},
+    {"read_command", test_read_command},
+    {"start_command", test_start_command},
+    {"regroup_command", test_regroup_command},
+    {"read_requests", test_read_requests},
+    {"read_regroup", test_read_regroup},
+    {"read_event", test_read_event},
+    {"unreadable_events", test_unreadable_events},
+    {"unreadable_in_read", test_unreadable_in_read},
+    {"read_hold", test_read_hold},
+    {"read_stop", test_read_stop},
+    {"household_speaker_dies", test_household_speaker_dies},
+    {"household_speaker_dies_in_read", test_household_speaker_dies_in_read},
+    {"household_silent", test_household_silent},
+    {"lists_never_read", test_lists_never_read},
+    {"lists_no_ram", test_lists_no_ram},
+    {"read_before_renewals", test_read_before_renewals},
+    {"search_misses_household", test_search_misses_household},
+    {"households_swap_addresses", test_households_swap_addresses},
+    {"first_player_dead", test_first_player_dead},
+    {"new_room_offline", test_new_room_offline},
+    {"household_silent_large", test_household_silent_large},
+    {"renewals_in_read", test_renewals_in_read},
+    {"subscribe_slow", test_subscribe_slow},
+    {"silent_lookups", test_silent_lookups},
+    {"read_offline_group", test_read_offline_group},
+    {"poll_and_probes", test_poll_and_probes},
+    {"subscriptions_in_parts", test_subscriptions_in_parts},
+    {"favorites_event_marks", test_favorites_event_marks},
+    {"change_in_first_read", test_change_in_first_read},
+    {"many_favorites", test_many_favorites},
+    {"search_again", test_search_again},
+    {"search_command", test_search_command},
+    {"search_cut_off", test_search_cut_off},
     {"lost_subscription", test_lost_subscription},
     {"unreadable_event", test_unreadable_event},
     {"unknown_event", test_unknown_event},
