@@ -1,6 +1,6 @@
 {
   "sonos/clock.h": 99,
-  "sonos/controller.cpp": 94,
+  "sonos/controller.cpp": 95,
   "sonos/controller.h": 99,
   "sonos/didl.cpp": 99,
   "sonos/discovery.cpp": 97,
@@ -26,10 +26,10 @@
   "dial_art/png_small.cpp": 47,
   "lvgl_screenshot/lvgl_screenshot.cpp": 0,
   "lvgl_screenshot/lvgl_screenshot.h": 0,
-  "panel_settings/panel_settings.cpp": 44,
+  "panel_settings/panel_settings.cpp": 98,
   "panel_settings/panel_settings.h": 39,
   "panel_settings/web_page.h": 0,
-  "sonos/sonos_component.cpp": 85,
+  "sonos/sonos_component.cpp": 94,
   "sonos/sonos_component.h": 99,
   "sonos_dial_ui/sonos_dial_ui.cpp": 65,
   "sonos_dial_ui/sonos_dial_ui.h": 74,
@@ -43,6 +43,6 @@
   "speaker_guard/guard.h": 99,
   "speaker_guard/speaker_guard.h": 0,
   "Core": 96,
-  "Screen": 75,
-  "Combined": 84
+  "Screen": 83,
+  "Combined": 89
 }
