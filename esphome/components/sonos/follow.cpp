@@ -247,7 +247,11 @@ void Controller::tend_lists_() {
       if (h != this->households_.end())
         h->second.rooms_due = true;
     }
-    if (opened && !this->all_places_here_() && !this->reading_ && this->last_read_ != 0) {
+    // When the page opens, for any. Later only for one that was there.
+    const bool lost = std::any_of(this->systems_.begin(), this->systems_.end(), [this](const SonosSystem &s) {
+      return !s.household.empty() && !this->household_ip_.count(s.household);
+    });
+    if ((opened ? !this->all_places_here_() : again && lost) && !this->reading_ && this->last_read_ != 0) {
       this->look_only_ = true;
       this->read_soon_ = 0;
     }

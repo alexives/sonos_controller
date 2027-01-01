@@ -107,6 +107,12 @@ struct ControllerTest {
   static void http(Controller &c, const std::string &ip, HttpOutcome o) { c.on_http(ip, o); }
   static ControllerConfig &config(Controller &c) { return c.cfg_; }
   static void discover(Controller &c) { c.start_read_(); }
+  // As its event would do: only the room list, and nothing of a full read.
+  static void new_list(Controller &c, const std::string &household) {
+    c.households_[household].rooms_due = c.households_[household].alarms_due = false;
+    if (c.refresh_topology_(household, c.household_ip_[household], nullptr))
+      c.layout_changed_(household);
+  }
   static bool marks(Controller &c) { return c.parts_left_(); }
   static bool searching(Controller &c) { return c.search_.running(); }
   static size_t households(Controller &c) { return c.household_ip_.size(); }
@@ -4357,6 +4363,9 @@ const Test TESTS[] = {
     {"follow_address_taken", test_follow_address_taken},
     {"follow_room_moves", test_follow_room_moves},
     {"follow_new_id", test_follow_new_id},
+    {"follow_other_speaker_gone", test_follow_other_speaker_gone},
+    {"follow_line_of_another", test_follow_line_of_another},
+    {"follow_group_volume_no_event", test_follow_group_volume_no_event},
     {"follow_favorites", test_follow_favorites},
     {"follow_favorites_fail", test_follow_favorites_fail},
     {"follow_no_partner", test_follow_no_partner},

@@ -1,4 +1,5 @@
 // The Sonos systems on the settings page, and in NVS.
+#include <algorithm>
 #include <cstring>
 
 #include "esphome/components/sonos/sonos_component.h"
@@ -13,6 +14,8 @@ static const char *const TAG = "panel_settings";
 
 using ::sonos_core::SonosSystem;
 using ::sonos_core::SonosSystems;
+
+static const uint32_t SAVE_AGAIN_MS = 30000;  // after a save that failed
 
 // In a blob of its own: a version without it knows only the default room.
 static const uint32_t SYSTEMS_MAGIC = 0x53505931;  // "SPY1"
@@ -65,6 +68,8 @@ void PanelSettings::setup_systems_() {
   }
   this->sonos_->add_on_change_callback(::sonos_core::Change::SYSTEMS,
                                        [this](const std::string &, const std::string &) { this->save_systems_(); });
+  this->sonos_->add_on_change_callback(::sonos_core::Change::TOPOLOGY,
+                                       [this](const std::string &, const std::string &) { this->see_default_room_(); });
   this->save_systems_();  // if the controller was first
 }
 
@@ -91,9 +96,26 @@ void PanelSettings::save_systems_() {
     for (size_t n = 0; n < s.names.size() && n < 2; n++)
       copy_name(to.names[n], sizeof(to.names[n]), s.names[n]);
   }
-  if (!this->systems_pref_.save(st.get()) || !global_preferences->sync())
-    ESP_LOGW(TAG, "Could not save the Sonos systems");
+  if (!this->systems_pref_.save(st.get()) || !global_preferences->sync()) {
+    // sync() also fails when it cannot write a setting of another component.
+    auto there = std::make_unique<StoredSystems>();
+    if (!this->systems_pref_.load(there.get()) || memcmp(there.get(), st.get(), sizeof(StoredSystems)) != 0) {
+      ESP_LOGW(TAG, "Could not save the Sonos systems; trying again in %u s", (unsigned) (SAVE_AGAIN_MS / 1000));
+      this->set_timeout("systems", SAVE_AGAIN_MS, [this]() { this->save_systems_(); });
+      return;
+    }
+  }
   this->saved_systems_ = std::move(now);
+}
+
+// The system of the default room, also later when the room has no power and is
+// in no list.
+void PanelSettings::see_default_room_() {
+  this->sonos_->controller().read([this](const ::sonos_core::State &s) {
+    const auto *room = s.room(this->default_room_);
+    if (room != nullptr)
+      this->default_room_system_ = {room->uuid, room->household_id};
+  });
 }
 
 // "system:0" = 1 or 0, "forget:0", "use_again:0". The number is the place.
@@ -107,23 +129,25 @@ bool PanelSettings::apply_system_(const std::string &key, const std::string &val
   auto &ctl = this->sonos_->controller();
   const size_t place = key[colon + 1] - '0';
   const SonosSystems before = ctl.systems();
+  this->see_default_room_();
   if (what == "system")
     ctl.set_system_on(place, value == "1");
   else if (what == "forget")
     ctl.forget_system(place);
   else
     ctl.use_system_again(place);
-  // The default room cannot be in a system that is off or forgotten.
+  // The default room cannot be in a system that is off or forgotten. One whose
+  // system is not known stays: it can be in the other one.
+  const auto &seen = this->default_room_system_;
   const SonosSystems now = ctl.systems();
   bool lost = false;
   for (size_t i = 0; i < now.size(); i++) {
     if (before[i].household.empty() || !before[i].on || (now[i].household == before[i].household && now[i].on))
       continue;
     lost |= this->dial_;  // its room is in the one that was on
-    ctl.read([&](const ::sonos_core::State &s) {
-      const auto *room = s.room(this->default_room_);
-      lost |= room != nullptr && room->household_id == before[i].household;
-    });
+    const auto &speakers = before[i].speakers;
+    lost |= seen.first == this->default_room_ ? seen.second == before[i].household
+                                              : std::count(speakers.begin(), speakers.end(), this->default_room_) != 0;
   }
   if (lost)
     this->set_default_room("");

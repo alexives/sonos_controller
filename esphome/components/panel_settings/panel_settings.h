@@ -181,11 +181,13 @@ class PanelSettings : public Component, public AsyncWebHandler {
   // The Sonos systems (systems.cpp).
   void setup_systems_();
   void save_systems_();
+  void see_default_room_();
   bool apply_system_(const std::string &key, const std::string &value);  // false: not a key for them
   std::map<std::string, std::string> system_types_();  // household -> "S1" or "S2", with both on
   std::string systems_json_();  // empty: nothing to say about them
   ESPPreferenceObject systems_pref_;
   ::sonos_core::SonosSystems saved_systems_;
+  std::pair<std::string, std::string> default_room_system_;  // the room, and the ID of its system
   std::string album_link_;  // under secret_lock_
   uint32_t photos_after_s_{120};
 

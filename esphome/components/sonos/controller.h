@@ -248,6 +248,7 @@ class Controller : private HttpObserver {
   void use_players_(std::vector<DiscoveredPlayer> players, const char *how);
   void found_household_(const std::string &household, const std::string &ip);
   void drop_lost_households_();
+  void lose_household_(const std::string &household);
   bool parts_left_() const;
   bool read_part_();  // false: none was left
   bool read_household_part_(bool Household::*due);

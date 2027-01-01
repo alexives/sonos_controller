@@ -425,6 +425,8 @@ void PanelSettings::set_default_room(const std::string &uuid) {
   if (uuid == this->default_room_ || uuid.size() >= 32)
     return;
   this->default_room_ = uuid;
+  if (this->sonos_ != nullptr)
+    this->see_default_room_();
   this->save_();
 }
 

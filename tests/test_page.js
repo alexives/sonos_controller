@@ -377,6 +377,32 @@ const tests = {
     assert.equal(page.document.activeElement, page.handle(0));
   },
 
+  async a_select_with_the_focus() {
+    const page = await Page.open();
+    const room = page.document.getElementById('default_room'), zone = page.document.getElementById('tz');
+    room.tagName = zone.tagName = 'SELECT';
+    const answer = async (known, rooms) => {
+      page.get('load')();
+      const s = {...JSON.parse(page.json()), rooms_known: known, rooms};
+      page.next('/api/state').answer(200, JSON.stringify(s));
+      await settle();
+    };
+    const kitchen = [{uuid: 'K', name: 'Kitchen', shown: true}], bath = [{uuid: 'B', name: 'Bath', shown: true}];
+    await answer(false, []);
+    // The rooms come while the list that waits for them is open.
+    room.focus();
+    await answer(true, kitchen);
+    assert.match(room.innerHTML, /Kitchen/);
+    // Then it is a list like the others: new data waits.
+    await answer(true, bath);
+    assert.match(room.innerHTML, /Kitchen/);
+    page.document.activeElement = null;
+    await answer(false, []);
+    zone.focus();
+    await answer(true, bath);
+    assert.doesNotMatch(room.innerHTML, /Bath/);
+  },
+
   async the_page_scrolls_at_the_edges() {
     const page = await Page.open(40);
     const h = page.handle(0);

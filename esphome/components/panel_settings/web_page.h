@@ -238,7 +238,9 @@ function render(s){shown=s;const on=document.activeElement,k=on&&on.className=='
 }
 let last='';
 async function load(){if(held())return;const from=turn;try{const r=await fetch('/api/state');if(r.status==401){location.reload();return}
- const t=await r.text();if(from!=turn||held()||t==last||(document.activeElement&&document.activeElement.tagName=='SELECT'))return;last=t;render(JSON.parse(t))}catch(e){}}
+ const t=await r.text();if(from!=turn||held()||t==last)return;const s=JSON.parse(t),e=document.activeElement;
+ // An open list stays as it is, but not one that waits for its rooms.
+ if(e&&e.tagName=='SELECT'&&!(e==$('default_room')&&shown&&shown.rooms_known===false&&s.rooms_known))return;last=t;render(s)}catch(e){}}
 async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
 async function diag(){if(!getSelection().isCollapsed)return;try{const r=await fetch('/api/diagnostics');if(r.ok)$('diag').textContent=await r.text()}catch(e){}}
 function copy(t){const a=document.createElement('textarea');a.value=t;a.readOnly=true;a.style.cssText='position:fixed;top:0;opacity:0;font-size:16px';

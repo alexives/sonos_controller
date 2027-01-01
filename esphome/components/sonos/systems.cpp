@@ -623,6 +623,9 @@ Controller::Read Controller::read_line_(const std::string &household, const std:
     this->log_(LogLevel::WARN, "Topology from %s: %s", ip.c_str(), err.c_str());
     return Read::FAILED;
   }
+  // Its address can belong to a speaker of the other system now.
+  if (this->moved_(household, ip, reader->list, nullptr) || this->is_of_another_(household, reader->list))
+    return Read::FAILED;
   const int place = this->place_of_(household);
   this->see_list_(household, reader->list, reader.get());
   if (this->following_ && !reader->host.empty() && this->topology_.empty())

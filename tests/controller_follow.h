@@ -159,6 +159,56 @@ void test_follow_choices() {
   CHECK(kept() == 0 && asked_since(r, before) == (std::set<std::string>{"10.0.0.3"}));
 }
 
+// Three rooms in the S1 system. The Dial knows one speaker of it.
+void other_home(fake::Network &net) {
+  homes(net);
+  net.add("RINCON_P2", "10.0.3.2", "Shed", HP);
+  net.add("RINCON_P3", "10.0.3.3", "Yard", HP);
+}
+
+// The speaker that is known for the other system is gone when that one is
+// chosen: the others give the rooms.
+void test_follow_other_speaker_gone() {
+  for (bool moved : {false, true}) {
+    Rig r(other_home);
+    find(r, {A1, A2, P1, "RINCON_P2", "RINCON_P3"});
+    r.ctl.follow_room("");
+    r.boot();
+    CHECK(ControllerTest::list_speaker(r.ctl, HP) == "10.0.3.1" && r.ctl.systems()[1].rooms == 3);
+    if (moved) {
+      r.net.with(P1, [](fake::Speaker &s) { s.ip = "10.0.3.9"; });
+      find(r, {A1, A2, P1, "RINCON_P2", "RINCON_P3"});
+    } else {
+      kill(r, {P1});
+      find(r, {A1, A2, "RINCON_P2", "RINCON_P3"});
+    }
+    r.ctl.set_system_on(1, true);
+    minutes(r, 1);
+    CHECK(choices(r).size() >= 2 && ControllerTest::list_speaker(r.ctl, HP) != "10.0.3.1" && r.ctl.systems()[1].here);
+  }
+}
+
+// The address of the system that is off belongs to a speaker of the other one now.
+void test_follow_line_of_another() {
+  Rig r(homes);
+  find(r, {A1, A2, P1});
+  r.ctl.follow_room(A1);
+  r.boot();
+  const SonosSystem was = r.ctl.systems()[1];
+  CHECK(was.household == HP && was.type == 1 && !was.on && was.speakers == (Labels{P1}));
+  r.net.with(P1, [](fake::Speaker &s) { s.ip = "10.0.3.9"; });
+  r.net.with(A2, [](fake::Speaker &s) { s.ip = "10.0.3.1"; });
+  find(r, {A1, A2, P1});
+  for (int i = 0; i < 12; i++) {
+    r.advance(10000);
+    r.ctl.room_choices();
+    r.step();
+    const SonosSystem now = r.ctl.systems()[1];
+    CHECK(now.type == 1 && now.speakers == was.speakers && now.names == was.names && !now.must_save(was));
+  }
+  CHECK(r.ctl.systems()[1].here && ControllerTest::list_speaker(r.ctl, HP) == "10.0.3.9" && shown(r) == (Labels{"Attic"}));
+}
+
 // The page finds a system that came later.
 void test_follow_page_searches() {
   Rig r(homes);
@@ -226,6 +276,22 @@ void test_follow_group_volume() {
   ControllerTest::discover_soon(r.ctl);
   CHECK(r.until([](const State &s) { return s.room(K) != nullptr && s.room(K)->label == "Cookhouse"; }));
   CHECK(r.ctl.view(K).group.group_volume == 20);
+}
+
+// The room list comes and no event with the new group volume: it is read.
+void test_follow_group_volume_no_event() {
+  Rig r;
+  r.ctl.follow_room(K);
+  r.boot();
+  CHECK(r.ctl.view(K).group.group_volume == 30);
+  r.net.with(K, [](fake::Speaker &s) { s.mute_events = true; });
+  const int reads = r.count(K, "GetGroupVolume");
+  r.net.leave(B);
+  ControllerTest::new_list(r.ctl, H1);
+  r.step();
+  r.settle();
+  CHECK(r.ctl.snapshot().rooms.size() == 1 && r.ctl.view(K).group.group_volume == 20);
+  CHECK(r.count(K, "GetGroupVolume") == reads + 1);
 }
 
 // Another room is chosen, also one of the other system.

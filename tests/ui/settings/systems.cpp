@@ -124,6 +124,48 @@ UI_TEST(settings_two_systems_forget) {
   CHECK(has(again.state(), TWO + "true,\"can\":true}"));
 }
 
+// The flash takes nothing for a while: the change is saved later.
+UI_TEST(settings_two_systems_save_fails) {
+  Device d;
+  d.start();
+  CHECK(rooms_are(3) && here(2));
+  CHECK(t->quiet());
+  chip::nvs.full = true;
+  d.set("system:1", "0");
+  CHECK(rooms_are(2));
+  CHECK(t->quiet());
+  chip::nvs.full = false;
+  for (int i = 0; i < 4; i++)
+    t->advance(10000);
+  CHECK(t->quiet());
+  forget_all();
+  Device again(KEEP);
+  again.start();
+  const auto now = controller().systems();
+  CHECK(now[1].household == "Sonos_H2" && !now[1].on && now[0].on);
+}
+
+// The default room has no power and is in no list when its system goes off.
+UI_TEST(settings_two_systems_room_without_power) {
+  Device d;
+  d.start();
+  CHECK(rooms_are(3) && here(2));
+  d.set("default_room", "RINCON_K");
+  t->net.with("RINCON_K", [](fake::Speaker &x) {
+    x.household = "Sonos_GONE";
+    x.dead = true;
+  });
+  t->net.leave("RINCON_B");  // the others say so in a new list
+  CHECK(rooms_are(2));
+  // The other system: the room can come back.
+  d.set("system:1", "0");
+  CHECK(d.settings.default_room() == "RINCON_K");
+  d.set("system:1", "1");
+  CHECK(rooms_are(2));
+  d.set("system:0", "0");
+  CHECK(d.settings.default_room().empty());
+}
+
 // Keys that name no place change nothing.
 UI_TEST(settings_two_systems_wrong_keys) {
   Device d;

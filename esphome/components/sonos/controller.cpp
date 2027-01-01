@@ -681,6 +681,8 @@ void Controller::use_players_(std::vector<DiscoveredPlayer> players, const char 
     for (auto it = from.begin(); it != from.end();)
       it = in.count(*it) ? std::next(it) : from.erase(it);
   };
+  for (const auto &hk : this->household_ip_)
+    ips.insert(hk.second);
   keep(this->fixed_open_, current);
   keep(this->silent_ips_, ips);
   // The answer of a speaker can get lost: a household with a room that is
@@ -694,8 +696,27 @@ void Controller::use_players_(std::vector<DiscoveredPlayer> players, const char 
     else if (topo == this->topology_.end() && this->following_ && !hk.second.empty() && !this->silent_ips_.count(hk.second))
       this->found_household_(hk.first, hk.second);  // no room is known: the read of its list tells
   }
+  // One with no rooms and a speaker that is not there: with its place open, the
+  // others are asked in this search and not in the next one.
+  for (auto it = this->household_ip_.begin(); it != this->household_ip_.end();) {
+    const std::string household = (it++)->first;
+    if (this->found_.count(household) == 0 && this->topology_.count(household) == 0)
+      this->lose_household_(household);
+  }
   this->add_lookups_(std::move(unknown));
   this->drop_lost_households_();
+}
+
+// No speaker of it is known. It keeps its place.
+void Controller::lose_household_(const std::string &household) {
+  const int place = this->place_of_(household);
+  if (place >= 0) {
+    std::lock_guard<std::mutex> g(this->lock_);
+    this->systems_[place].here = false;
+    this->note_(Change::SYSTEMS, "");
+  }
+  this->households_.erase(household);
+  this->household_ip_.erase(household);
 }
 
 void Controller::found_household_(const std::string &household, const std::string &ip) {
@@ -718,18 +739,9 @@ void Controller::drop_lost_households_() {
   if (!this->lookups_.empty() || !this->late_lookups_.empty())
     return;  // one of these can be in it
   for (auto it = this->household_ip_.begin(); it != this->household_ip_.end();) {
-    if (this->found_.count(it->first)) {
-      ++it;
-      continue;
-    }
-    const int place = this->place_of_(it->first);
-    if (place >= 0) {
-      std::lock_guard<std::mutex> g(this->lock_);
-      this->systems_[place].here = false;
-      this->note_(Change::SYSTEMS, "");
-    }
-    this->households_.erase(it->first);
-    it = this->household_ip_.erase(it);
+    const std::string household = (it++)->first;
+    if (this->found_.count(household) == 0)
+      this->lose_household_(household);
   }
 }
 
@@ -811,6 +823,14 @@ bool Controller::read_household_part_(bool Household::*due) {
   if (this->silent_ips_.count(ip) && h.speakers < OTHER_SPEAKERS && this->other_speaker_(household)) {
     h.speakers++;
     h.*due = true;
+    return true;
+  }
+  if (due == &Household::rooms_due && this->following_ && this->is_on_(household) && this->silent_ips_.count(ip) &&
+      this->topology_.count(household) == 0) {
+    // A Dial shows no rooms until another speaker of it is found.
+    this->lose_household_(household);
+    const int64_t now = now_ms();
+    this->read_soon_ = std::min(this->read_soon_, now - this->search_from_ < NOT_HERE_MS ? now + NOT_HERE_MS : 0);
     return true;
   }
   if (due == &Household::rooms_due)
@@ -1191,8 +1211,10 @@ void Controller::rebuild_layout_() {
       gs.id = gr.id;
       gs.household_id = hk.first;
       // The ring of the Dial must not start from the volume of other rooms.
-      if (this->following_ && !std::is_permutation(gs.members.begin(), gs.members.end(), gr.members.begin(), gr.members.end()))
+      if (this->following_ && !std::is_permutation(gs.members.begin(), gs.members.end(), gr.members.begin(), gr.members.end())) {
         gs.group_volume = -1;
+        this->raw_[gr.coordinator].due = true;  // the event with the new one can be lost, or be here already
+      }
       gs.members = gr.members;
       gs.more = gr.more;
       order_members(gs, rooms);
