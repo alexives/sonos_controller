@@ -20,7 +20,7 @@ concurrency:
 jobs:
   core:
     name: Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -42,7 +42,7 @@ jobs:
         if: always()
         with:
           name: ui
-          path: tests/build/ui-amd64/out/
+          path: tests/build/ui-arm64/out/
           if-no-files-found: ignore
           retention-days: 7
 

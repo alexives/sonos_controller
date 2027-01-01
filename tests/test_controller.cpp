@@ -4011,6 +4011,11 @@ template<typename F> int longest_wait(Rig &r, const std::string &coordinator, in
   r.on_request = nullptr;
   const auto calls = r.net.take_calls();
   CHECK(calls.size() == requests);
+  if (calls.size() != requests) {  // say why, for a computer that nobody can look at
+    printf("  %d requests, %d arrived\n", static_cast<int>(requests), static_cast<int>(calls.size()));
+    for (size_t i = r.log.size() - std::min<size_t>(r.log.size(), 40); i < r.log.size(); i++)
+      printf("  log: %s\n", r.log[i].c_str());
+  }
   size_t longest = 0;
   taps = 0;
   if (calls.size() != requests)
