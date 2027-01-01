@@ -14,6 +14,7 @@
 #include <thread>
 
 #include <sys/select.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -825,6 +826,7 @@ void test_read_of_other_household() {
   State s = r.ctl.snapshot();
   CHECK(s.rooms.size() == 5 && r.room(K).household_id == H1 && r.room(O).household_id == H2);
   CHECK(s.favorites_for(K).size() == 6 && s.favorites_for(O).size() == 1);
+  CHECK(r.asked[""] == 0);  // the Office has no speaker to ask now
 }
 
 // Only one household is read from the wrong speaker, so its rooms are in no
@@ -4159,7 +4161,90 @@ void test_search_cut_off() {
   }
 }
 
+// Opens no more sockets while it exists.
+struct NoSockets {
+  rlimit old{};
+  NoSockets() {
+    CHECK(getrlimit(RLIMIT_NOFILE, &this->old) == 0);
+    rlimit none = this->old;
+    none.rlim_cur = 0;
+    CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0);
+  }
+  ~NoSockets() { setrlimit(RLIMIT_NOFILE, &this->old); }
+};
+
+// No socket is free, with and without an event port: the steps still wait, and
+// the search starts again every 2 s.
+void test_search_no_socket() {
+  for (bool port : {true, false}) {
+    Rig r;
+    SearchNet s(r);
+    g_speed = 1;
+    if (port)
+      r.ctl.start();
+    int steps = 0;
+    {
+      NoSockets none;
+      for (const int64_t end = real_ms() + 3000; real_ms() < end; steps++)
+        r.one();
+    }
+    CHECK(steps > 1 && steps <= 16);
+    const auto tries = std::count_if(r.log.begin(), r.log.end(), [](const auto &l) {
+      return l == "Discovery: socket failed; trying again in 2 s";
+    });
+    CHECK(tries == 2);
+    r.advance(2000);
+    r.one();
+    s.poll();
+    CHECK(s.questions == std::vector<bool>{true});
+  }
+}
+
+// The same after hold() or a network loss in the search of a later read: it
+// does not wait for the next one, 5 minutes later.
+void test_search_cut_no_socket() {
+  Rig r;
+  r.boot();
+  SearchNet s(r);
+  g_speed = 1;
+  r.advance(300000);
+  r.one();
+  CHECK(ControllerTest::searching(r.ctl));
+  r.ctl.no_network();
+  {
+    NoSockets none;
+    r.one();
+  }
+  CHECK(!ControllerTest::searching(r.ctl) && r.logged("Discovery: socket failed; trying again in 2 s"));
+  s.poll();
+  s.questions.clear();
+  r.one();
+  CHECK(!ControllerTest::searching(r.ctl));
+  r.advance(2000);
+  r.one();
+  s.poll();
+  CHECK(ControllerTest::searching(r.ctl) && s.questions == std::vector<bool>{true});
+}
+
+// Favorite pictures wait for the end of a full read.
+void test_busy() {
+  Rig r;
+  CHECK(!r.ctl.busy());
+  r.one();
+  CHECK(r.ctl.busy());
+  r.boot();
+  CHECK(!r.ctl.busy());
+  r.advance(300000);
+  r.one();
+  CHECK(r.ctl.busy());
+  r.step();
+  CHECK(!r.ctl.busy());
+}
+
 const Test TESTS[] = {
+    {"search_no_socket", test_search_no_socket},
+    {"search_cut_no_socket", test_search_cut_no_socket},
+    {"busy", test_busy},
     {"ram_layout", test_ram_layout},
     {"layout_keeps_values", test_layout_keeps_values},
     {"layout_in_two_households", test_layout_in_two_households},

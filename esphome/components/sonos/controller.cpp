@@ -17,6 +17,7 @@ namespace {
 constexpr int64_t NEVER = INT64_MAX;
 constexpr int SEARCH_MS = 2000;       // mDNS, and SSDP again
 constexpr int SEARCH_PART_MS = 100;   // of that, in one step
+constexpr int SEARCH_AGAIN_MS = 2000;  // after a search that could not start: no socket is free
 constexpr int READ_AGAIN_MS = 5000;   // after an event that could not be read
 constexpr int OTHER_SPEAKERS = 2;     // that take over in one full read, 4 s each
 constexpr int LIST_RETRY_MS = 60000;  // for a list that was never read
@@ -360,7 +361,8 @@ void Controller::stop() {
   this->search_.stop();
   this->lookups_.clear();
   this->sync_ = this->reading_ = this->polling_ = false;
-  this->read_soon_ = 0;
+  this->read_soon_ = this->search_again_ = 0;
+  this->busy_ = false;
   for (auto &h : this->households_)
     h.second = Household{};
   std::lock_guard<std::mutex> g(this->lock_);
@@ -407,11 +409,12 @@ void Controller::step() {
   }
   // Nobody took the answers in that time.
   if (cut_off && this->search_.running())
-    this->search_.start(PlayerSearch::How::MDNS, SEARCH_MS);
+    this->start_search_(PlayerSearch::How::MDNS);
   // A full read takes long in a large home: the renewals come first.
-  if (!this->reading_ && (this->household_ip_.empty() ||
-                          (now >= std::min(this->read_soon_, this->last_read_ + this->cfg_.discovery_interval_ms) &&
-                           !this->gena_.renewal_due())))
+  if (!this->reading_ && now >= this->search_again_ &&
+      (this->household_ip_.empty() ||
+       (now >= std::min(this->read_soon_, this->last_read_ + this->cfg_.discovery_interval_ms) &&
+        !this->gena_.renewal_due())))
     this->start_read_();
   if (this->search_.running())
     this->search_part_();
@@ -478,6 +481,7 @@ void Controller::step() {
     this->check_silence_();
     this->last_liveness_ = now_ms();
   }
+  this->busy_ = this->reading_ || this->parts_left_();
 }
 
 void Controller::run_commands_() {
@@ -527,13 +531,22 @@ void Controller::start_read_() {
   this->search_from_ = now_ms();
 #ifdef SONOS_TEST_HOOKS
   if (this->discover_for_test_) {
-    this->use_players_(this->discover_for_test_(), "test", "");
+    this->use_players_(this->discover_for_test_(), "test");
     return;
   }
 #endif
+  this->start_search_(PlayerSearch::How::MDNS);
+}
+
+// If it cannot start, this read ends and the next one comes soon. Not at once:
+// the steps would follow each other with no wait.
+void Controller::start_search_(PlayerSearch::How how) {
   std::string err;
-  if (!this->search_.start(PlayerSearch::How::MDNS, SEARCH_MS, &err))
-    this->use_players_({}, "mDNS", err);
+  if (this->search_.start(how, SEARCH_MS, &err))
+    return;
+  this->log_(LogLevel::WARN, "Discovery: %s; trying again in %d s", err.c_str(), SEARCH_AGAIN_MS / 1000);
+  this->reading_ = false;
+  this->read_soon_ = this->search_again_ = now_ms() + SEARCH_AGAIN_MS;
 }
 
 void Controller::search_part_() {
@@ -541,15 +554,15 @@ void Controller::search_part_() {
     return;
   const bool mdns = this->search_.how() == PlayerSearch::How::MDNS;
   auto players = this->search_.take();
-  std::string err;
-  if (players.empty() && mdns && this->search_.start(PlayerSearch::How::SSDP, SEARCH_MS, &err))
-    return;
-  this->use_players_(std::move(players), mdns ? "mDNS" : "SSDP", err);
+  if (players.empty() && mdns)
+    this->start_search_(PlayerSearch::How::SSDP);
+  else
+    this->use_players_(std::move(players), mdns ? "mDNS" : "SSDP");
 }
 
-void Controller::use_players_(std::vector<DiscoveredPlayer> players, const char *how, const std::string &err) {
-  this->log_(LogLevel::INFO, "Discovery: %u players by %s in %d ms%s%s", (unsigned) players.size(), how,
-             (int) (now_ms() - this->search_from_), err.empty() ? "" : ", ", err.c_str());
+void Controller::use_players_(std::vector<DiscoveredPlayer> players, const char *how) {
+  this->log_(LogLevel::INFO, "Discovery: %u players by %s in %d ms", (unsigned) players.size(), how,
+             (int) (now_ms() - this->search_from_));
   this->sync_ = true;
   this->found_.clear();
   this->lookups_.clear();
@@ -1350,7 +1363,7 @@ std::deque<std::pair<std::string, Service>> Controller::wanted_subscriptions_() 
     for (const auto &r : hk.second.rooms)
       want.emplace_back(r.ip, Service::RENDERING_CONTROL);
     auto ip = this->household_ip_.find(hk.first);
-    if (ip != this->household_ip_.end()) {
+    if (ip != this->household_ip_.end() && !ip->second.empty()) {
       want.emplace_back(ip->second, Service::ZONE_GROUP_TOPOLOGY);
       want.emplace_back(ip->second, Service::ALARM_CLOCK);
       want.emplace_back(ip->second, Service::CONTENT_DIRECTORY);

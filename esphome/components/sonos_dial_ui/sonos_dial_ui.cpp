@@ -555,7 +555,13 @@ void SonosDialUi::loop() {
   }
   if (this->in_use_ && quiet >= IN_USE_MS) {
     this->in_use_ = false;
-    this->art_->set_in_use(false);
+  }
+  // A download holds the Sonos task: between two of them it gets only one step
+  // of a full read done.
+  const bool art_waits = this->in_use_ || this->sonos_->controller().busy();
+  if (art_waits != this->art_waits_) {
+    this->art_waits_ = art_waits;
+    this->art_->set_in_use(art_waits);
   }
 
   // Not more than 5 times a second, also when every speaker reports something.
@@ -823,8 +829,9 @@ void SonosDialUi::set_dim_(bool dim) {
 void SonosDialUi::input_() {
   this->last_input_ = millis();
   this->redraw_ = true;
-  if (!this->in_use_) {
-    this->in_use_ = true;
+  this->in_use_ = true;
+  if (!this->art_waits_) {
+    this->art_waits_ = true;
     this->art_->set_in_use(true);
   }
 }

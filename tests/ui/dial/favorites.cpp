@@ -1,5 +1,9 @@
 // The Dial's favorites.
+#include <atomic>
+
 #include "speakers.h"
+
+#include "esphome/components/sonos/clock.h"
 
 using namespace dial;
 
@@ -275,6 +279,11 @@ UI_TEST(favorites_order_of_seventy) {
 }
 
 UI_TEST(art_loads_while_in_use) {
+  static std::atomic<int64_t> skipped{0};  // of the clock of the controller
+  sonos_core::clock_for_test = []() -> int64_t {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count() + skipped;
+  };
   CHECK(home());
   auto in_use = [] {
     bool on = false;
@@ -288,6 +297,12 @@ UI_TEST(art_loads_while_in_use) {
   settle();
   CHECK(in_use());
   t->advance(2100);
+  CHECK(t->until([&] { return !in_use(); }));
+  // Nor while a full read has more to ask.
+  t->net.options.reply_delay_ms = 50;
+  skipped += 300000;
+  CHECK(t->until(in_use));
+  t->net.options.reply_delay_ms = 0;
   CHECK(t->until([&] { return !in_use(); }));
   // The download of the art can stop the speaker traffic for a moment.
   bool held = false;

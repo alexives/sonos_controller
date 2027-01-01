@@ -656,8 +656,10 @@ bool HttpServer::is_slow_(const std::string &sender) {
 }
 
 int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose, const IsKnown &is_known) {
-  if (this->fd_ < 0)
+  if (this->fd_ < 0) {  // the caller has no other wait
+    usleep(static_cast<useconds_t>(timeout_ms) * 1000);
     return 0;
+  }
   int handled = 0;
   int briefs = 0;
   int wait_ms = timeout_ms;

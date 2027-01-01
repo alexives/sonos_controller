@@ -97,6 +97,9 @@ class Controller : private HttpObserver {
   // it waits; false (and no hold) if that takes more than `timeout_ms`.
   // Commands and events wait too: keep it to a few seconds.
   bool hold(bool on, int timeout_ms = 10000);
+  // Any thread: a full read is not at its end, or something else is still to
+  // read. Each hold() in that time makes it longer.
+  bool busy() const { return this->busy_; }
   uint16_t event_port() const { return this->gena_.port(); }
   size_t subscription_count() const { return this->gena_.count(); }
   void log_state();
@@ -185,7 +188,8 @@ class Controller : private HttpObserver {
   // old reply cannot replace a newer event.
   void start_read_();   // the search for players, then everything
   void search_part_();  // while the search runs
-  void use_players_(std::vector<DiscoveredPlayer> players, const char *how, const std::string &err);
+  void start_search_(PlayerSearch::How how);
+  void use_players_(std::vector<DiscoveredPlayer> players, const char *how);
   void found_household_(const std::string &household, const std::string &ip);
   void drop_lost_households_();
   bool parts_left_() const;
@@ -265,7 +269,7 @@ class Controller : private HttpObserver {
   std::map<std::string, GroupRaw> raw_;                         // by coordinator
   std::map<std::string, Alarms> alarms_;                        // by household
 
-  std::atomic<bool> hold_{false}, held_{false};
+  std::atomic<bool> hold_{false}, held_{false}, busy_{false};
   std::atomic<bool> short_of_memory_{false};
 
   // Worker only.
@@ -302,6 +306,7 @@ class Controller : private HttpObserver {
   bool reading_ = false;      // from the search to its last part
   int64_t last_read_ = 0;     // its end
   int64_t read_soon_ = 0;     // the next one is due then, or after discovery_interval_ms; NEVER: only the latter
+  int64_t search_again_ = 0;  // after a search that could not start: no read before this
   PlayerSearch search_;
   int64_t search_from_ = 0;
   std::set<std::string> found_;           // households, in this read

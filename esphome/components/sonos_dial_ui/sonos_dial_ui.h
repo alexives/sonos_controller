@@ -143,6 +143,7 @@ class SonosDialUi : public Component {
   int64_t short_since_{0};     // too little RAM for the room list since (core clock), 0 = enough
   bool low_memory_{false};     // and for so long that the screen says it
   bool in_use_{false};
+  bool art_waits_{false};  // as set_in_use() has it
   bool dimmed_{false};
   int ring_at_{0};
   // The volume that the ring asked for, until the speaker reports it.
