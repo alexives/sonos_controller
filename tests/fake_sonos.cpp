@@ -645,7 +645,9 @@ std::string Network::track_meta_(const Speaker &s) {
     const Track &t = s.queue[s.track];
     return didl("<item id=\"-1\" parentID=\"-1\" restricted=\"true\"><res protocolInfo=\"http:*:audio/mp4:*\">" +
                 esc(t.uri) + "</res><r:streamContent></r:streamContent>" +
-                (this->options.art ? "<upnp:albumArtURI>/getaa?s=1&amp;u=" + esc(t.uri) + "</upnp:albumArtURI>" : "") +
+                (!t.art.empty()        ? "<upnp:albumArtURI>" + esc(t.art) + "</upnp:albumArtURI>"
+                 : this->options.art ? "<upnp:albumArtURI>/getaa?s=1&amp;u=" + esc(t.uri) + "</upnp:albumArtURI>"
+                                       : "") +
                 "<dc:title>" + esc(t.title) +
                 "</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><dc:creator>" + esc(t.artist) +
                 "</dc:creator><upnp:album>" + esc(t.album) + "</upnp:album></item>");

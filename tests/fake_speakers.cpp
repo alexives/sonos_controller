@@ -21,6 +21,8 @@
 //   /alarm?3  an alarm starts on player 3, until Snooze or Stop on the device
 //   /alarm_end?3   it ends on the speaker
 //   /favorites?<url>   20 favorites with the pictures <url>/1 to <url>/20
+//   /favorites?70,<url>   the same with 70 favorites
+//   /pictures?<url>   the songs get the pictures <url>/1 and <url>/2, from the next song on
 // Players count through all households: with 16 in each, 17 is the first of
 // the second one.
 //
@@ -144,14 +146,24 @@ int main(int argc, char **argv) {
                 commands(u) + "\n";
       }
     } else if (path == "GET /favorites") {
+      const size_t comma = arg.find(',');
+      const bool counted = number > 0 && comma != std::string::npos;
+      const int count = counted ? static_cast<int>(number) : 20;
+      const std::string url = counted ? arg.substr(comma + 1) : arg;
       std::vector<fake::Favorite> favs;
-      for (int f = 1; f <= 20; f++) {
+      for (int f = 1; f <= count; f++) {
         const std::string n = std::to_string(f);
         favs.push_back({"FV:2/" + n, "Radio " + n, "x-sonosapi-stream:s" + n});
-        favs.back().art = arg + "/" + n;
+        favs.back().art = url + "/" + n;
       }
       for (int h = 0; h < households; h++)
         net.set_favorites(net.get(uuids[static_cast<size_t>(h * players)]).household, favs);
+    } else if (path == "GET /pictures") {
+      for (const auto &u : uuids)
+        net.with(u, [&](fake::Speaker &s) {
+          for (size_t t = 0; t < s.queue.size(); t++)
+            s.queue[t].art = arg + "/" + std::to_string(t + 1);
+        });
     } else if (one.empty()) {
       body = "unknown command or player\n";
     } else if (path == "GET /gone") {

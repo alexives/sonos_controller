@@ -23,6 +23,7 @@ namespace fake {
 
 struct Track {
   std::string title, artist, album, uri;
+  std::string art = "";  // the full address of its picture; empty: see Options::art
 };
 
 struct Favorite {
