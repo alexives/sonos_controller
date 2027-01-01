@@ -657,7 +657,11 @@ bool HttpServer::is_slow_(const std::string &sender) {
 
 int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose, const IsKnown &is_known) {
   if (this->fd_ < 0) {  // the caller has no other wait
-    usleep(static_cast<useconds_t>(timeout_ms) * 1000);
+#ifndef ESP_PLATFORM
+    if (event_can_come_for_test != nullptr)  // a test does not wait for what cannot come
+      timeout_ms = std::min(timeout_ms, 1);
+#endif
+    sleep_ms(timeout_ms);
     return 0;
   }
   int handled = 0;
