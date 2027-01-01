@@ -277,17 +277,16 @@ UI_TEST(settings_two_systems_after_update) {
   d.settings.set_dial(true);
   d.start();
   d.set("default_room", "RINCON_O");
-  {
-    std::lock_guard<std::mutex> guard(chip::nvs.lock);
-    CHECK(chip::nvs.blobs.erase(esphome::fnv1_hash("panel_settings_systems")) <= 1);
-  }
   Device again(KEEP);
+  again.no_systems = true;
   again.settings.set_dial(true);
   again.start();
   CHECK(again.settings.default_room() == "RINCON_O");
-  CHECK(t->until([] { return controller().view("RINCON_O").found; }));
-  const auto now = controller().systems();
-  CHECK((now[0].household == "Sonos_H2" && now[0].on) || (now[1].household == "Sonos_H2" && now[1].on));
+  CHECK(t->until([] {
+    const auto now = controller().systems();
+    return controller().view("RINCON_O").found &&
+           ((now[0].household == "Sonos_H2" && now[0].on) || (now[1].household == "Sonos_H2" && now[1].on));
+  }));
 }
 
 }  // namespace

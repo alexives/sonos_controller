@@ -32,7 +32,7 @@ using esphome::ui_test::t;
 enum Memory { EMPTY, KEEP };
 
 struct Device {
-  explicit Device(Memory memory = EMPTY) : first_boot(memory == EMPTY) {
+  explicit Device(Memory memory = EMPTY) : no_systems(memory == EMPTY) {
     std::lock_guard<std::mutex> guard(chip::nvs.lock);
     if (memory == EMPTY)
       chip::nvs.blobs.clear();
@@ -43,7 +43,7 @@ struct Device {
     this->settings.set_base(&this->web);
     t->on_main([this] {
       // The panel_settings of the build can have saved the systems since then.
-      if (this->first_boot) {
+      if (this->no_systems) {
         std::lock_guard<std::mutex> guard(chip::nvs.lock);
         chip::nvs.blobs.erase(esphome::fnv1_hash("panel_settings_systems"));
       }
@@ -98,7 +98,7 @@ struct Device {
   // Not on the stack: the logger keeps a pointer to it.
   esphome::panel_settings::PanelSettings &settings = *new esphome::panel_settings::PanelSettings;
   esphome::web_server_base::WebServerBase web;
-  const bool first_boot;
+  bool no_systems;  // none are saved when it starts
 };
 
 inline bool has(const std::string &text, const std::string &part) { return text.find(part) != std::string::npos; }
