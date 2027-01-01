@@ -20,6 +20,25 @@
 #include "http.h"
 #include "memory.h"
 
+// tsan has an operator new of its own, and on Linux there can be only one. So a
+// build with tsan does not measure the RAM, and the others do.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define NO_MEASURED_RAM
+#endif
+#endif
+#ifdef NO_MEASURED_RAM
+constexpr bool MEASURED = false;
+#else
+constexpr bool MEASURED = true;
+#endif
+// A check of what measure() gives.
+#define CHECK_RAM(cond) \
+  do {                  \
+    if (MEASURED)       \
+      CHECK(cond);      \
+  } while (0)
+
 namespace {
 
 // What the code on this thread takes from the RAM, for measure().
@@ -29,9 +48,10 @@ struct Heap {
   size_t largest = 0;
 };
 thread_local Heap t_heap;
-constexpr size_t HEAD = 16;  // before each block: its size
-
 }  // namespace
+
+#ifndef NO_MEASURED_RAM
+static constexpr size_t HEAD = 16;  // before each block: its size
 
 void *operator new(size_t size) {
   auto *p = static_cast<char *>(malloc(size + HEAD));
@@ -56,6 +76,7 @@ void operator delete(void *at) noexcept {
   free(p);
 }
 void operator delete(void *at, size_t) noexcept { operator delete(at); }
+#endif
 
 namespace {
 
@@ -1493,16 +1514,16 @@ void test_ram_layout() {
     const size_t one = n * sizeof(GroupState), both = one + n * sizeof(RoomState);
     const Used first = ControllerTest::layout(ctl, H1, room_list(n, false));
     CHECK(ctl.snapshot().rooms.size() == static_cast<size_t>(n) && ctl.snapshot().groups.size() == static_cast<size_t>(n));
-    CHECK(first.largest == one);
-    CHECK(first.peak < static_cast<long>(both + n * 512));
+    CHECK_RAM(first.largest == one);
+    CHECK_RAM(first.peak < static_cast<long>(both + n * 512));
     CHECK(ControllerTest::state(ctl).rooms.capacity() == static_cast<size_t>(n));
     // One group, and back.
     const Used together = ControllerTest::layout(ctl, H1, room_list(n, true));
     CHECK(ctl.snapshot().groups.size() == 1 && ctl.snapshot().groups[0].members.size() == static_cast<size_t>(n));
-    CHECK(together.largest < one / 2 && together.peak < static_cast<long>(n) * 200);
+    CHECK_RAM(together.largest < one / 2 && together.peak < static_cast<long>(n) * 200);
     const Used apart = ControllerTest::layout(ctl, H1, room_list(n, false));
     CHECK(ctl.snapshot().groups.size() == static_cast<size_t>(n));
-    CHECK(apart.largest < 256 && apart.peak < static_cast<long>(n) * 512);
+    CHECK_RAM(apart.largest < 256 && apart.peak < static_cast<long>(n) * 512);
     printf("    %2d rooms: new %zu/%ld, together %zu/%ld, apart %zu/%ld bytes (largest block/peak)\n", n, first.largest,
            first.peak, together.largest, together.peak, apart.largest, apart.peak);
   }
@@ -1610,7 +1631,7 @@ void test_ram_view() {
     }
   // Each one like the small home; "+ 7" or "+ 63" in the name is one letter more.
   for (size_t i = 0; i < used.size(); i++)
-    CHECK(used[i].largest < 100 && used[i].peak < 1000 && used[i].peak <= used[i % 2].peak + 16);
+    CHECK_RAM(used[i].largest < 100 && used[i].peak < 1000 && used[i].peak <= used[i % 2].peak + 16);
 }
 
 void test_view() {
@@ -1676,7 +1697,7 @@ void test_ram_regroup() {
   CHECK(r.group(lead).members.size() == 31);
   printf("    32 rooms: %zu/%ld bytes (largest block/peak)\n", u.largest, u.peak);
   // The message is 16 KB after the filter, and is read in steps of 4 KB.
-  CHECK(u.largest < 20000 && u.peak < 38000);
+  CHECK_RAM(u.largest < 20000 && u.peak < 38000);
 }
 
 // While one of these exists, the RAM is short for every step that needs
@@ -1706,7 +1727,7 @@ void test_layout_fits() {
   CHECK(!ControllerTest::fits(ctl, H1, room_list(8, false)));
   CHECK(g_block == 8 * group && g_total == 8 * (room + group + 2 * texts));
   const Used used = ControllerTest::layout(ctl, H1, room_list(8, false));
-  CHECK(used.largest <= g_block && used.peak <= static_cast<long>(g_total));
+  CHECK_RAM(used.largest <= g_block && used.peak <= static_cast<long>(g_total));
   // One group: nothing grows, but some RAM must be free.
   CHECK(!ControllerTest::fits(ctl, H1, room_list(8, true)) && g_block == 0 && g_total == 0);
   // The groups come back into the block that is there.
@@ -1964,8 +1985,9 @@ void test_ram_event_body() {
     });
   });
   ::close(fd);
-  CHECK(read && u.largest >= body.size());
-  CHECK(in_use >= 0 && in_use < 5000);
+  CHECK(read);
+  CHECK_RAM(u.largest >= body.size());
+  CHECK_RAM(in_use >= 0 && in_use < 5000);
   client.stop();
 }
 
@@ -1979,9 +2001,11 @@ void test_ram_log_and_group_all() {
   int lines = 0;
   ctl.set_log([&](LogLevel, const char *m) { lines += strstr(m, "Song") != nullptr; });
   Used u = measure([&] { ctl.log_state(); });
-  CHECK(lines == 32 && u.peak < 1000);
+  CHECK(lines == 32);
+  CHECK_RAM(u.peak < 1000);
   u = measure([&] { ctl.group_all(t.rooms[0].uuid); });
-  CHECK(ControllerTest::queued(ctl) == 31 && u.largest < 32 * sizeof(GroupState) / 2);
+  CHECK(ControllerTest::queued(ctl) == 31);
+  CHECK_RAM(u.largest < 32 * sizeof(GroupState) / 2);
 }
 
 const Test TESTS[] = {
