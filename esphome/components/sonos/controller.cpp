@@ -553,7 +553,17 @@ void Controller::run_commands_() {
       this->pending_group_volume_.erase(cmd.target);
       this->pending_room_volume_.erase(cmd.target);
     } else {
-      ok = this->find_target_(cmd.target, err) && cmd.run(err);
+      ok = this->find_target_(cmd.target, err);
+      if (ok) {
+        ok = cmd.run(err);
+      } else {
+        // The next volume is a new command, and does not wait for this one.
+        std::lock_guard<std::mutex> g(this->lock_);
+        if (cmd.label == "SetGroupVolume")
+          this->pending_group_volume_.erase(cmd.target);
+        else if (cmd.label == "SetVolume")
+          this->pending_room_volume_.erase(cmd.target);
+      }
     }
     if (ok) {
       this->log_(LogLevel::DEBUG, "%s on %s: OK", cmd.label.c_str(), cmd.target.c_str());
@@ -1464,6 +1474,7 @@ Controller::Read Controller::read_favorites_(const std::string &household, const
   // Only what can play is kept, as it arrives.
   std::vector<Favorite> found;
   bool fits = true;
+  int total = 0;
   std::string err;
   if (this->following_)
     return this->read_followed_favorites_(household, ip);
@@ -1485,12 +1496,18 @@ Controller::Read Controller::read_favorites_(const std::string &household, const
         }
         found.push_back(make_favorite(std::move(item), household));
       },
-      &err);
-  // The new list, with a copy of what the other households have. No lock:
-  // only this thread changes it.
+      &err, &total);
   size_t others = 0;
   for (const auto &f : this->state_.favorites)
     others += f.household_id != household;
+  // A read that took too long has the first ones: better than none, and no
+  // reason to lose a whole list.
+  bool &part = this->households_[household].part_of_favorites;
+  const bool first_ones =
+      !ok && err == FAVORITES_TOO_LONG && (part || others == this->state_.favorites.size());
+  ok |= first_ones;
+  // The new list, with a copy of what the other households have. No lock:
+  // only this thread changes it.
   const size_t size = (found.size() + others) * sizeof(Favorite);
   bool no_ram = err.find(HTTP_NO_MEMORY) != std::string::npos;
   if (ok && !(fits && memory_free(size, size + others * 512))) {
@@ -1502,6 +1519,9 @@ Controller::Read Controller::read_favorites_(const std::string &household, const
     this->log_(LogLevel::WARN, "Favorites from %s: %s", ip.c_str(), err.c_str());
     return no_ram ? Read::NO_RAM : Read::FAILED;
   }
+  part = first_ones;
+  if (part)
+    this->log_(LogLevel::WARN, "Reading the favorites takes too long: the first %u of %d", (unsigned) found.size(), total);
   std::lock_guard<std::mutex> g(this->lock_);
   std::vector<Favorite> all;
   all.reserve(found.size() + others);
@@ -1841,7 +1861,7 @@ void Controller::handle_event_(GenaEvent &ev) {
         std::lock_guard<std::mutex> g(this->lock_);
         GroupRaw &raw = this->raw_[coord];
         if (has_snooze)
-          raw.snooze_seq = ev.seq;
+          raw.snooze.by(ev);
         for (auto &gs : this->state_.groups) {
           if (gs.coordinator != coord)
             continue;
@@ -1854,11 +1874,14 @@ void Controller::handle_event_(GenaEvent &ev) {
               gs.crossfade = c.val == "1";
             else if (c.name == "AVTransportURI")
               gs.av_transport_uri = c.val;
-            else if (c.name == "EnqueuedTransportURI")
+            else if (c.name == "EnqueuedTransportURI") {
               raw.enqueued_uri = c.val;
+              raw.enqueued.by(ev);
+            }
             else if (c.name == "CurrentTransportActions")
               gs.actions = parse_transport_actions(c.val);
             else if (c.name == "CurrentValidPlayModes") {
+              raw.play_modes.by(ev);
               raw.valid_play_modes = c.val;
               raw.valid_play_modes_known = true;
             }
@@ -1901,8 +1924,10 @@ void Controller::handle_event_(GenaEvent &ev) {
           gs.group_volume = atoi(v.c_str());
         if (!(v = ev.property("GroupMute")).empty())
           gs.group_mute = v == "1";
-        if (!(v = ev.property("GroupVolumeChangeable")).empty())
+        if (!(v = ev.property("GroupVolumeChangeable")).empty()) {
           gs.group_volume_changeable = v == "1";
+          this->raw_[coord].volume_changeable.by(ev);
+        }
         this->note_(Change::GROUP, coord);
       }
       break;
@@ -1996,6 +2021,15 @@ void Controller::handle_event_(GenaEvent &ev) {
   }
 }
 
+void Controller::Told::by(const GenaEvent &ev) {
+  this->sid = std::hash<std::string>{}(ev.sid);
+  this->seq = ev.seq;
+}
+
+bool Controller::Told::before(const GenaEvent &ev) const {
+  return this->sid != std::hash<std::string>{}(ev.sid) || static_cast<int32_t>(ev.seq - this->seq) > 0;
+}
+
 bool Controller::handle_old_event_(const GenaEvent &ev) {
   this->log_(LogLevel::DEBUG, "An old %s event from %s", service_info(ev.service).name, ev.ip.c_str());
   switch (ev.service) {
@@ -2010,17 +2044,30 @@ bool Controller::handle_old_event_(const GenaEvent &ev) {
         std::lock_guard<std::mutex> g(this->lock_);
         GroupRaw &raw = this->raw_[coord];
         raw.due = true;
-        const GroupState *gs = this->state_.group(coord);
-        alarm = gs != nullptr && gs->alarm_running;
-        // No read says these three.
+        // No read says these four.
+        const std::string changeable = ev.property("GroupVolumeChangeable");
+        const bool use = !changeable.empty() && raw.volume_changeable.before(ev);
+        if (use)
+          raw.volume_changeable.by(ev);
+        for (auto &gs : this->state_.groups) {
+          if (gs.coordinator != coord)
+            continue;
+          alarm = gs.alarm_running;
+          if (use) {
+            gs.group_volume_changeable = changeable == "1";
+            this->note_(Change::GROUP, coord);
+          }
+        }
         for (const auto &c : ev.last_change) {
-          if (c.name == "EnqueuedTransportURI" && raw.enqueued_uri.empty()) {
+          if (c.name == "EnqueuedTransportURI" && raw.enqueued.before(ev)) {
+            raw.enqueued.by(ev);
             raw.enqueued_uri = c.val;
-          } else if (c.name == "CurrentValidPlayModes" && !raw.valid_play_modes_known) {
+          } else if (c.name == "CurrentValidPlayModes" && raw.play_modes.before(ev)) {
+            raw.play_modes.by(ev);
             raw.valid_play_modes = c.val;
             raw.valid_play_modes_known = true;
-          } else if (c.name == "SnoozeRunning" && static_cast<int32_t>(ev.seq - raw.snooze_seq) > 0) {
-            raw.snooze_seq = ev.seq;
+          } else if (c.name == "SnoozeRunning" && raw.snooze.before(ev)) {
+            raw.snooze.by(ev);
             snooze = c.val == "1";
           }
         }
@@ -2032,8 +2079,11 @@ bool Controller::handle_old_event_(const GenaEvent &ev) {
     case Service::RENDERING_CONTROL:
       for (const auto &hk : this->topology_)
         for (const auto &r : hk.second.rooms)
-          if (r.ip == ev.ip)
+          if (r.ip == ev.ip) {
             this->volume_again_.insert(r.uuid);
+            if (!ev.change("OutputFixed").empty())
+              this->fixed_open_.insert(r.uuid);
+          }
       return true;
     case Service::ZONE_GROUP_TOPOLOGY: {
       this->event_reader_.reset();

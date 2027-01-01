@@ -94,7 +94,9 @@ bool browse_favorites(const std::string &ip, Favorites &out, std::string *error 
 // The same, one favorite at a time in small pages, so that the whole reply
 // (40 KB for 25 favorites) is never in RAM. `item` gets each favorite and its
 // index; index 0 can come again: the favorites changed between two pages and
-// the read starts over. A read that takes too long or too many pages fails.
+// the read starts over. A read that takes too long or too many pages ends with
+// the error FAVORITES_TOO_LONG: `item` got the first ones, and `total` is set.
+constexpr const char *FAVORITES_TOO_LONG = "Browse: the list does not end";
 using FavoriteFn = std::function<void(int index, DidlItem &&item)>;
 // `goes_on` gets what the first page says, before its items; false ends the read.
 using FavoritesGoOn = std::function<bool(int total, const std::string &update_id)>;

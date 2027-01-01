@@ -287,13 +287,14 @@ bool GenaClient::renew_some_(const Lost &on_lost, const std::set<std::string> &o
     const std::string ip = s->ip;
     const Service svc = s->service;
     const bool ask = !offline.count(ip);
-    bool answered = false;
+    bool answered = false, refused = false;
     if (ask) {
       calls++;
       HttpOutcome outcome;
       if (this->renew_(*s, outcome))
         continue;
       answered = outcome != HttpOutcome::NO_ANSWER;  // a fault on this side is no silence
+      refused = outcome == HttpOutcome::ANSWER;
     }
     std::vector<Service> lost;
     for (auto it = this->subs_.begin(); it != this->subs_.end();) {
@@ -304,7 +305,7 @@ bool GenaClient::renew_some_(const Lost &on_lost, const std::set<std::string> &o
         ++it;
       }
     }
-    if (answered)
+    if (refused)
       this->renew_all_of_(ip);
     if (on_lost)
       for (Service l : lost)

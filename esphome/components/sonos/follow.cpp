@@ -287,7 +287,7 @@ Controller::Read Controller::read_followed_favorites_(const std::string &househo
   const int64_t now = now_ms();
   std::vector<Favorite> found;
   std::string err, id;
-  int total = -1, more = 0;
+  int total = -1, more = 0, seen = 0;
   bool same = false, dropped = false;
   auto fits = [&] {
     const size_t block =
@@ -307,6 +307,7 @@ Controller::Read Controller::read_followed_favorites_(const std::string &househo
           found.clear();
           more = 0;
         }
+        seen = index + 1;
         if (!favorite_is_playable(item))
           return;
         if (more == 0 && !fits() && !dropped) {
@@ -330,7 +331,10 @@ Controller::Read Controller::read_followed_favorites_(const std::string &househo
       });
   if (ok && same)
     return Read::OK;
-  if (!ok) {
+  // A read that took too long has the first ones: better than none, and no
+  // reason to lose a whole list. The next read waits as long as after a full one.
+  const bool part = !ok && err == FAVORITES_TOO_LONG && (dropped || last.part || this->state_.favorites.empty());
+  if (!ok && !part) {
     this->log_(LogLevel::WARN, "Favorites from %s: %s", ip.c_str(), err.c_str());
     last.changed = true;
     const bool no_ram = err.find(HTTP_NO_MEMORY) != std::string::npos;
@@ -345,11 +349,15 @@ Controller::Read Controller::read_followed_favorites_(const std::string &househo
   last.total = total;
   last.at = now;
   last.changed = false;
+  last.part = part;
+  const int unread = part ? std::max(0, std::min(total, 1000) - seen) : 0;
+  if (part)
+    this->log_(LogLevel::WARN, "Reading the favorites takes too long: %d are left out", unread);
   if (more != 0)
     this->log_(LogLevel::WARN, "Not enough RAM for %d of the favorites", more);
   {
     std::lock_guard<std::mutex> g(this->lock_);
-    this->state_.favorites_more = more;
+    this->state_.favorites_more = more + unread;
     this->take_favorites_(household, std::move(found));
   }
   // Before some of them are left out for longer, the pictures go. A picture

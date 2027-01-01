@@ -194,16 +194,18 @@ bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string
   // favorite of very many. 1000 favorites are 200 full pages, and 150 ms for
   // each: twenty times what a real speaker with 70 favorites needs.
   static const int MAX_PAGES = 250, MAX_MS = 30000;
-  int start = 0, restarts = 0;
+  int start = 0, restarts = 0, all = 0;
   std::string first_id;
   const int64_t end = now_ms() + MAX_MS;
   for (int pages = 0;; pages++) {
     if (pages >= MAX_PAGES || now_ms() >= end) {
       if (error != nullptr)
-        *error = "Browse: the list does not end";
+        *error = FAVORITES_TOO_LONG;
+      if (total != nullptr)
+        *total = all;
       return false;
     }
-    int returned, all;
+    int returned;
     std::string id;
     std::vector<DidlItem> items;
     {

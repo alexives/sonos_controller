@@ -824,6 +824,33 @@ void test_follow_favorites_and_picture() {
   CHECK(r.ctl.view(D).favorites.size() == 20 && r.ctl.view(D).favorites_more == 0);
 }
 
+// The list does not fit beside the old one, and its read takes too long: what
+// fits is shown, the rest is counted, and no read follows at once.
+void test_follow_slow_favorites() {
+  Ram ram;
+  Rig r;
+  r.ctl.follow_room(D);
+  r.boot();
+  r.answer_ms = 700;
+  // One refusal: the first ones do not fit until the old list is gone.
+  static std::atomic<int> refused;
+  refused = 0;
+  memory_for_test = [](size_t block, size_t) { return block != 12 * sizeof(Favorite) || refused++ > 0; };
+  r.net.set_favorites(H1, favorites_from(0, 250));
+  CHECK(r.until([&](const State &) { return r.ctl.view(D).favorites_more > 0; }));
+  const size_t n = r.ctl.view(D).favorites.size();
+  CHECK(refused > 1 && n > 8 && n + r.ctl.view(D).favorites_more == 250 && r.logged("takes too long"));
+  r.answer_ms = 0;
+  const int reads = r.count(D, "Browse");
+  r.advance(6000);
+  r.step();
+  r.settle();
+  CHECK(r.count(D, "Browse") == reads && r.ctl.view(D).favorites.size() == n);
+  // The next one that is fast enough has all.
+  r.net.set_favorites(H1, favorites_from(0, 250));
+  CHECK(r.until([&](const State &) { return r.ctl.view(D).favorites.size() == 250 && r.ctl.view(D).favorites_more == 0; }));
+}
+
 // Only a part of the RAM is there again: only the last steps come back.
 void test_follow_back_in_part() {
   Ram ram;

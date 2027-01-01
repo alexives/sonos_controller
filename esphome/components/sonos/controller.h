@@ -196,6 +196,13 @@ class Controller : private HttpObserver {
     std::string target;
     std::function<bool(std::string &error)> run;
   };
+  // The newest event that had some value.
+  struct Told {
+    size_t sid = 0;  // a hash; 0: none
+    uint32_t seq = 0;
+    void by(const GenaEvent &ev);
+    bool before(const GenaEvent &ev) const;  // also when that was another subscription
+  };
   // Worker-only extras per group, not shown to the UI.
   struct GroupRaw {
     std::string enqueued_uri;
@@ -204,7 +211,8 @@ class Controller : private HttpObserver {
     bool group_subscribed = false;
     bool av_subscribed = false;
     bool due = false;  // read_part_() reads it
-    uint32_t snooze_seq = 0;  // of the newest event with SnoozeRunning
+    // The newest events with the values that no read gives.
+    Told snooze, enqueued, play_modes, volume_changeable;
   };
   enum class Read : uint8_t { OK, FAILED, NO_RAM };
   struct LookedUp {
@@ -236,6 +244,7 @@ class Controller : private HttpObserver {
     int speakers = 0;   // that took over in this full read
     int retries = 0;    // of what was never read, since the last full read
     int64_t retry_at = 0;  // 0: none
+    bool part_of_favorites = false;  // the read took too long: these are the first ones
   };
 
   void log_(LogLevel level, const char *fmt, ...);
@@ -483,6 +492,7 @@ class Controller : private HttpObserver {
     int total = -1;
     int64_t at = 0;
     bool changed = false;  // an event said so, or more of them can fit now
+    bool part = false;     // the read took too long: these are the first ones
   } favorites_read_;
 
   std::set<std::string> new_rooms_;       // volume and fixed volume not read yet

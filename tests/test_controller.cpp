@@ -1109,6 +1109,27 @@ void test_command_not_sent() {
   CHECK(r.count(D, "Play") == 1);
 }
 
+// A volume command that finds no speaker does not stop the ones after it.
+void test_volume_after_failure() {
+  Rig r;
+  r.boot();
+  auto volumes = [&](int v, int group) {
+    r.ctl.set_room_volume(D, v);
+    r.ctl.set_group_volume(K, group);
+    r.one();
+  };
+  r.advance(2000);
+  r.not_sent = r.net.get(D).ip;
+  volumes(5, 25);
+  r.advance(2000);
+  r.not_sent = r.net.get(K).ip;
+  volumes(6, 26);
+  CHECK(r.net.get(D).volume == 6 && !r.failure(K).empty());
+  r.not_sent.clear();
+  volumes(7, 27);
+  CHECK(r.net.get(D).volume == 7 && r.count(K, "SetGroupVolume") == 2);
+}
+
 // ---- Lost events ----
 
 // A speaker that got no reply sends the event again, after a newer one.
@@ -1267,6 +1288,38 @@ void test_old_event_means_read() {
   CHECK(r.group(D).play_modes.shuffle != shuffle);
 }
 
+// What no read gives, or not each one: the newest event that has it counts.
+void test_old_event_has_the_newest() {
+  Rig r;
+  r.boot();
+  const std::string modes = "<r:CurrentValidPlayModes val=\"";
+  auto volume_fixed = [&] { return !r.group(D).group_volume_changeable; };
+  send_event(r, D, "AVTransport", 9, modes + "SHUFFLE\"/>");
+  send_event(r, D, "AVTransport", 12, "<CurrentCrossfadeMode val=\"0\"/>");
+  CHECK(r.group(D).play_modes.shuffle);
+  send_event(r, D, "AVTransport", 11, modes + "\"/><r:EnqueuedTransportURI val=\"" + xml_escape(ALBUM) + "\"/>");
+  r.step();
+  CHECK(!r.group(D).play_modes.shuffle && r.group(D).playing_favorite == "FV:2/2");
+  send_event(r, D, "AVTransport", 10, modes + "SHUFFLE\"/><r:EnqueuedTransportURI val=\"\"/>");
+  r.step();
+  CHECK(!r.group(D).play_modes.shuffle && r.group(D).playing_favorite == "FV:2/2");
+
+  send_event(r, D, "GroupRenderingControl", 9, "<GroupVolume>20</GroupVolume>");
+  CHECK(!volume_fixed());
+  send_event(r, D, "GroupRenderingControl", 8, "<GroupVolumeChangeable>0</GroupVolumeChangeable>");
+  CHECK(volume_fixed());
+  send_event(r, D, "GroupRenderingControl", 7, "<GroupVolumeChangeable>1</GroupVolumeChangeable>");
+  CHECK(volume_fixed());
+
+  r.net.with(D, [](fake::Speaker &s) { s.fixed = true; });
+  send_event(r, D, "RenderingControl", 9, "<Mute channel=\"Master\" val=\"0\"/>");
+  r.step();
+  CHECK(!r.room(D).fixed_volume);
+  send_event(r, D, "RenderingControl", 8, "<OutputFixed val=\"1\"/>");
+  r.step();
+  CHECK(r.room(D).fixed_volume);
+}
+
 // The device starts again, and nobody ends its subscriptions from before that.
 // Their time is over two minutes later, and the speakers drop the new ones too.
 void test_lost_after_restart() {
@@ -1406,6 +1459,25 @@ void test_refused_renewal_means_all() {
   for (int i = 0; i < 20 && r.net.subscriptions() != n; i++)
     r.step();
   CHECK(r.net.subscriptions() == n && r.ctl.subscription_count() == n);
+}
+
+// A fault on this side says nothing about the other subscriptions of the speaker.
+void test_renewal_fault_here() {
+  ControllerConfig c = Rig::config();
+  c.offline_after_ms = 100000000;  // the clock jumps
+  Rig r(c);
+  r.boot();
+  const size_t n = r.ctl.subscription_count();
+  r.advance(600000);
+  r.step();
+  r.settle();
+  r.ctl.play(D);  // renews one of the three
+  r.step();
+  r.advance(1141000 - 600000);
+  r.not_sent = r.net.get(D).ip;
+  for (int i = 0; i < 20; i++)
+    r.one();
+  CHECK(r.ctl.subscription_count() == n - 2);
 }
 
 // An event can be late, and one that got lost says nothing about the others.
@@ -4660,6 +4732,36 @@ void test_many_favorites() {
   CHECK(most == 14 && r.ctl.snapshot().favorites_for(K).size() == 70);
 }
 
+std::vector<fake::Favorite> favorites_from(int first, int count) {
+  std::vector<fake::Favorite> out;
+  for (int i = first; i < first + count; i++)
+    out.push_back({"FV:2/" + std::to_string(i), "Fav " + std::to_string(i), "x-sonosapi-stream:n" + std::to_string(i)});
+  return out;
+}
+
+// A read that takes too long: the first ones, when there is no whole list.
+void test_slow_favorites() {
+  Rig r;
+  r.net.set_favorites(H1, favorites_from(0, 250));
+  r.answer_ms = 700;
+  r.boot();
+  auto shown = [&] { return r.ctl.snapshot().favorites_for(K).size(); };
+  CHECK(shown() == 215 && r.logged("the first 215 of 250"));
+  // Still too long: the new ones.
+  r.net.set_favorites(H1, favorites_from(1, 250));
+  CHECK(r.until([](const State &s) { return s.favorites_for(K)[0]->id == "FV:2/1"; }));
+  CHECK(shown() == 215);
+  r.answer_ms = 0;
+  r.net.set_favorites(H1, favorites_from(0, 250));
+  CHECK(r.until([&](const State &) { return shown() == 250; }));
+  // A whole list stays.
+  r.answer_ms = 700;
+  r.log.clear();
+  r.net.set_favorites(H1, favorites_from(1, 250));
+  CHECK(r.until([&](const State &) { return r.logged("does not end"); }));
+  CHECK(shown() == 250);
+}
+
 // ---- The search for players ----
 
 std::atomic<int> g_speed{10};  // of the clock in SearchNet
@@ -4958,6 +5060,8 @@ const Test TESTS[] = {
     {"follow_back_later", test_follow_back_later},
     {"follow_title_short", test_follow_title_short},
     {"follow_favorites_and_picture", test_follow_favorites_and_picture},
+    {"follow_slow_favorites", test_follow_slow_favorites},
+    {"slow_favorites", test_slow_favorites},
     {"follow_back_in_part", test_follow_back_in_part},
     {"ram_layout", test_ram_layout},
     {"layout_keeps_values", test_layout_keeps_values},
@@ -5012,15 +5116,18 @@ const Test TESTS[] = {
     {"command_doubt", test_command_doubt},
     {"command_no_subscription", test_command_no_subscription},
     {"command_not_sent", test_command_not_sent},
+    {"volume_after_failure", test_volume_after_failure},
     {"old_event_last", test_old_event_last},
     {"event_numbers", test_event_numbers},
     {"old_event_says_more", test_old_event_says_more},
     {"old_events_of_all", test_old_events_of_all},
+    {"old_event_has_the_newest", test_old_event_has_the_newest},
     {"old_event_means_read", test_old_event_means_read},
     {"lost_after_restart", test_lost_after_restart},
     {"renewals_after_start", test_renewals_after_start},
     {"untold_changes", test_untold_changes},
     {"refused_renewal_means_all", test_refused_renewal_means_all},
+    {"renewal_fault_here", test_renewal_fault_here},
     {"late_event_is_told", test_late_event_is_told},
     {"renewal", test_renewal},
     {"renewal_command", test_renewal_command},
