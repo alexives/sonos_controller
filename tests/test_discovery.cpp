@@ -733,15 +733,15 @@ static void test_discover() {
 
 // A search with the real clock ends, and it sees what comes.
 static void test_search_in_real_time() {
-  const int fd = udp_socket(0, INADDR_LOOPBACK);
-  const uint16_t to = port_of(fd);
-  set_udp_route_for_test([to](std::string &host, uint16_t &port) {
-    host = "127.0.0.1";
-    port = to;
-  });
   std::string got;
-  // Again when this computer was too slow for the answer.
+  // Again when this computer was too slow for the answer: with a new socket, so
+  // that no request of the last search is left in it.
   for (int i = 0; i < 20 && got.empty(); i++) {
+    const int fd = udp_socket(0, INADDR_LOOPBACK);
+    set_udp_route_for_test([to = port_of(fd)](std::string &host, uint16_t &port) {
+      host = "127.0.0.1";
+      port = to;
+    });
     std::thread player([fd] {
       char buf[2048];
       sockaddr_in from{};
@@ -752,10 +752,10 @@ static void test_search_in_real_time() {
     });
     got = text(ssdp_discover(200));
     player.join();
+    ::close(fd);
   }
   CHECK(got == "10.0.0.7 RINCON_A Sonos_H1;");
   Responder::no_network();
-  ::close(fd);
 }
 
 // ---- The listener ----

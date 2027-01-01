@@ -713,6 +713,89 @@ void test_real_time() {
   ::close(lfd);
 }
 
+// The limit that the system has for a wait on this side of the connection of
+// `peer`, the socket of the sender. -1: not found.
+int64_t system_limit_ms(int peer) {
+  sockaddr_in want{}, a{};
+  socklen_t len = sizeof(want);
+  getsockname(peer, reinterpret_cast<sockaddr *>(&want), &len);
+  for (int fd = 0; fd < 256; fd++) {
+    len = sizeof(a);
+    if (getpeername(fd, reinterpret_cast<sockaddr *>(&a), &len) != 0 || a.sin_family != AF_INET ||
+        a.sin_port != want.sin_port)
+      continue;
+    timeval tv{};
+    len = sizeof(tv);
+    getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len);
+    return static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+  }
+  return -1;
+}
+
+// The system gets a new limit before each wait: the full time when the headers
+// show a known sender, then what is left of it.
+void test_real_limit_of_each_wait() {
+  HttpServer server;
+  CHECK(server.start(0));
+  HttpServer::Limits l;
+  l.idle_ms = 120000;
+  l.event_ms = 60000;
+  l.other_ms = 10000;
+  server.set_limits_for_test(l);
+  const int fd = fake::connect_local(server.port());
+  fake::send_text(fd, "NOTIFY / HTTP/1.1\r\nSID: known\r\nContent-Length: 2\r\n\r\n");
+  std::vector<int64_t> limits;  // of the wait for each byte of the body
+  const int handled = server.poll(
+      60000, [](const HttpRequest &) { return 200; },
+      [&](const std::map<std::string, std::string> &) -> BodyFilter {
+        fake::send_text(fd, "a");
+        return [&](std::string &piece) {
+          if (piece.empty())
+            return;
+          limits.push_back(system_limit_ms(fd));
+          if (piece == "a") {
+            // real time: the time that is left must get less
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            fake::send_text(fd, "b");
+          }
+        };
+      },
+      [](const std::string &, const std::map<std::string, std::string> &headers) { return headers.count("sid") > 0; });
+  ::close(fd);
+  CHECK(handled == 1 && limits.size() == 2);
+  if (limits.size() == 2)
+    CHECK(limits[0] > 20000 && limits[0] <= 60000 && limits[1] > 0 && limits[1] <= limits[0] - 100);
+}
+
+// The RAM is free after a short time, and the wait for it is a real one: tries
+// with no time between them would all fail.
+// real time: another task gives the RAM back while this one waits
+void test_real_wait_for_ram() {
+  static std::chrono::steady_clock::time_point free_at;
+  HttpServer server;
+  CHECK(server.start(0));
+  const int fd = fake::connect_local(server.port());
+  fake::send_text(fd, "NOTIFY / HTTP/1.1\r\nContent-Length: 6000\r\n\r\n" + std::string(6000, 'x'));
+  free_at = {};
+  memory_for_test = [](size_t, size_t) {
+    const auto now = std::chrono::steady_clock::now();
+    if (free_at == std::chrono::steady_clock::time_point{})
+      free_at = now + std::chrono::milliseconds(200);  // from the first question
+    return now >= free_at;
+  };
+  HttpServer::Limits l;
+  l.idle_ms = l.event_ms = 60000;
+  server.set_limits_for_test(l);
+  size_t got = 0;
+  CHECK(server.poll(60000, [&](const HttpRequest &r) {
+    got = r.body.size();
+    return 200;
+  }) == 1);
+  memory_for_test = nullptr;
+  CHECK(got == 6000 && server.failed() == 0);
+  ::close(fd);
+}
+
 // ---- Senders that are not known, and known ones that are slow ----
 
 const std::string START = "NOTIFY / HTTP/1.1\r\n", KNOWN = START + "SID: known\r\n";
@@ -1298,6 +1381,8 @@ const Test TESTS[] = {
     {"slow_event", test_slow_event},
     {"slow_events_in_a_row", test_slow_events_in_a_row},
     {"real_time", test_real_time},
+    {"real_limit_of_each_wait", test_real_limit_of_each_wait},
+    {"real_wait_for_ram", test_real_wait_for_ram},
     {"known_sender_behind_others", test_known_sender_behind_others},
     {"sender_again_and_again", test_sender_again_and_again},
     {"others_without_end", test_others_without_end},
