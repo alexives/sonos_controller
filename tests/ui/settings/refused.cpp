@@ -44,7 +44,7 @@ UI_TEST(settings_refused_without_sign_in) {
     }
     r = ask("POST", "/api/set", "k=return_timeout&v=999");
     CHECK(r.status == 401 && r.body == "Sign in first.");
-    r = ask("POST", "/api/password", "current=" + password + "&next=madeup-pass-1");
+    r = ask("POST", "/api/password", "next=madeup-pass-1");
     CHECK(r.status == 401 && r.body == "Sign in first.");
     CHECK(ask("POST", "/api/firmware", "k=1").status == 0);  // not taken at all
     d.loop();

@@ -146,7 +146,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
   void save_dial_();
   bool save_favorite_order_();
   void push_to_sonos_();
-  bool set_password_(const std::string &current, const std::string &next, std::string &error);
+  bool set_password_(const std::string &next, std::string &error);
   void apply_(const std::string &key, const std::string &value);
   std::string state_json_();
   void refresh_state_(bool changed);

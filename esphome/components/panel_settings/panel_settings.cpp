@@ -398,11 +398,7 @@ std::string PanelSettings::ap_name() const {
   return buf;
 }
 
-bool PanelSettings::set_password_(const std::string &current, const std::string &next, std::string &error) {
-  if (!this->check_password(current)) {
-    error = "The current password is wrong.";
-    return false;
-  }
+bool PanelSettings::set_password_(const std::string &next, std::string &error) {
   if (next.size() < 8 || next.size() > 15) {
     error = "Use 8 to 15 characters.";
     return false;
@@ -1173,7 +1169,7 @@ void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
     this->take_order_(request);
   } else if (url == "/api/password") {
     std::string error;
-    if (this->set_password_(request->arg("current"), request->arg("next"), error)) {
+    if (this->set_password_(request->arg("next"), error)) {
       {
         LockGuard guard(this->io_lock_);
         this->changes_.emplace_back("password_saved", "");

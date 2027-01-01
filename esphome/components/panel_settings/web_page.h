@@ -42,6 +42,8 @@ input[type=checkbox]{width:24px;height:24px;flex:none;accent-color:#6FE3B5}
 label.f{display:flex;flex-direction:column;gap:6px;font-size:15px;font-weight:500;color:#AEB6D9}
 label.c{display:flex;align-items:center;justify-content:space-between;min-height:44px;font-size:17px;font-weight:600}
 select,input[type=password],input[type=time]{height:44px;border-radius:12px;border:0;padding:0 12px;font:inherit;font-size:17px;background:#26306A;color:#fff;width:100%}
+input[type=time]{-webkit-appearance:none;appearance:none;min-width:0}input[type=time]::-webkit-date-and-time-value{text-align:left}
+.note:empty{display:none}
 button{height:48px;border-radius:24px;border:0;background:#fff;color:#1C1E4A;font:inherit;font-size:17px;font-weight:600}
 button:disabled{opacity:.6}
 button.small{height:36px;border-radius:18px;padding:0 14px;font-size:15px;flex:none;background:#26306A;color:#fff}
@@ -129,7 +131,6 @@ static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 </section>
 <section><h2>Password</h2>
 <span class="note">The password protects this page and the panel's setup WiFi.</span>
-<label class="f">Current password<input type="password" id="pw_cur" autocomplete="current-password"></label>
 <label class="f">New password<input type="password" id="pw_new" autocomplete="new-password"></label>
 <div class="msg" id="pw_msg"></div>
 <button type="button" id="pw_btn">Change password</button>
@@ -258,8 +259,8 @@ $('upd_btn').onclick=()=>{set('install','1');toast('Installing. The '+(shown.dia
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
 $('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));
 $('pw_btn').onclick=async()=>{const m=$('pw_msg');m.className='msg';m.textContent='';
- const r=await post('/api/password',{current:$('pw_cur').value,next:$('pw_new').value});const t=await r.text();
- m.className='msg '+(r.ok?'ok':'err');m.textContent=r.ok?'Password changed. Old QR codes no longer sign in.':t;if(r.ok){$('pw_cur').value='';$('pw_new').value=''}};
+ const r=await post('/api/password',{next:$('pw_new').value});const t=await r.text();
+ m.className='msg '+(r.ok?'ok':'err');m.textContent=r.ok?'Password changed. Old QR codes no longer sign in.':t;if(r.ok)$('pw_new').value=''};
 $('fw_btn').onclick=async()=>{const f=$('fw').files[0],m=$('fw_msg');if(!f){m.className='msg err';m.textContent='Pick a .bin file first.';return}
  busy=true;$('fw_btn').disabled=true;m.className='msg';m.textContent='Uploading\u2026 Do not close this page.';
  try{const r=await fetch('/api/firmware',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});const t=await r.text();

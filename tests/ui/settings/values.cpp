@@ -263,15 +263,13 @@ UI_TEST(settings_change_password) {
   CHECK(ota.password == first && ap_password() == first);
 
   const std::pair<std::string, std::string> refused[] = {
-      {"current=wrong-password&next=madeup-pass-1", "current password is wrong"},
-      {"next=madeup-pass-1", "current password is wrong"},
-      {"current=" + first + "&next=seven77", "8 to 15"},
-      {"current=" + first + "&next=sixteen-sixteen1", "8 to 15"},
-      {"current=" + first, "8 to 15"},
-      {"current=" + first + "&next=with+a+space", "no spaces"},
-      {"current=" + first + "&next=umlaut-%C3%A4-pass", "no spaces"},
-      {"current=" + first + "&next=madeup%7Fpass", "no spaces"},
-      {"current=" + first + "&next=madeup%09pass", "no spaces"},
+      {"next=seven77", "8 to 15"},
+      {"next=sixteen-sixteen1", "8 to 15"},
+      {"", "8 to 15"},
+      {"next=with+a+space", "no spaces"},
+      {"next=umlaut-%C3%A4-pass", "no spaces"},
+      {"next=madeup%7Fpass", "no spaces"},
+      {"next=madeup%09pass", "no spaces"},
   };
   for (const auto &r : refused) {
     auto reply = d.post("/api/password", r.first);
@@ -282,7 +280,7 @@ UI_TEST(settings_change_password) {
 
   for (const std::string &next : {std::string("!8chars~"), std::string("fifteen-fifteen")}) {
     const std::string before = d.settings.password(), old_cookie = d.cookie();
-    auto reply = d.post("/api/password", "current=" + before + "&next=" + Device::encode(next));
+    auto reply = d.post("/api/password", "next=" + Device::encode(next));
     CHECK(reply.status == 200 && reply.body == "ok" && d.settings.password() == next);
     // This browser stays signed in; the others do not.
     CHECK(d.cookie() != old_cookie && reply.header("Set-Cookie") ==
