@@ -81,6 +81,7 @@ jobs:
           path: |
             esphome/.esphome/build/${{ matrix.device }}/build/firmware.factory.bin
             esphome/.esphome/build/${{ matrix.device }}/build/firmware.ota.bin
+            esphome/.esphome/build/${{ matrix.device }}/build/firmware.elf
           if-no-files-found: error
           include-hidden-files: true   # .esphome is a hidden folder
           retention-days: 7
@@ -106,6 +107,14 @@ jobs:
           "${GITHUB_REF_NAME#v}"
           "https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
 
+      # Only these files turn the address of a crash (the Diagnostics part of
+      # the settings page) into a line of the source, and a new build gives
+      # other ones. They are 30 MB each, so the install site does not have them.
+      - name: Name the files for crash addresses
+        run: |
+          mv firmware/sonos-panel/firmware.elf sonos-panel.elf
+          mv firmware/sonos-dial/firmware.elf sonos-dial.elf
+
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -114,6 +123,7 @@ jobs:
           site/sonos-panel.factory.bin site/sonos-panel.ota.bin
           site/sonos-dial.factory.bin site/sonos-dial.ota.bin
           site/manifest.json
+          sonos-panel.elf sonos-dial.elf
           --title "Sonos Controller ${GITHUB_REF_NAME#v}"
           --generate-notes
 
