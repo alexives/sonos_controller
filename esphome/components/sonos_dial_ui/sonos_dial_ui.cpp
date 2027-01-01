@@ -868,13 +868,18 @@ void SonosDialUi::render_message_() {
   } else {
     title = this->view_.label + " is offline";
   }
+  // The title takes two lines with a long room name.
+  lv_point_t p;
+  lv_text_get_size(&p, title.c_str(), this->f_("f20s"), 0, 0, 200, LV_TEXT_FLAG_NONE);
+  if (p.y > 2 * lv_font_get_line_height(this->f_("f20s"))) {
+    // Only a room name is this long. Cut off, it would hide what is wrong.
+    title = this->view_.label;
+    sub = "Offline, trying again";
+  }
   set_text(this->m_icon_, icon);
   set_fill(this->m_circle_, color, color);
   set_text(this->m_title_, title);
   set_text(this->m_text_, sub);
-  // Under the title, which takes two lines with a long room name.
-  lv_point_t p;
-  lv_text_get_size(&p, title.c_str(), this->f_("f20s"), 0, 0, 200, LV_TEXT_FLAG_NONE);
   const int y = p.y > 30 ? 180 : 156;
   if (lv_obj_get_style_y(this->m_text_, LV_PART_MAIN) != y)
     lv_obj_set_y(this->m_text_, y);

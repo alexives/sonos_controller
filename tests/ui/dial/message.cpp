@@ -144,4 +144,19 @@ UI_TEST(favorite_in_a_room_that_is_offline) {
   CHECK(t->net.get(K).count("SetAVTransportURI") == 0 && t->shown_part("Starting") == 0);
 }
 
+// A name that needs more than two lines does not hide what is wrong.
+UI_TEST(room_offline_very_long_name) {
+  sonos_core::clock_for_test = moved_clock;
+  CHECK(home());
+  const std::string name = "The upstairs reading room at the far end of the house";
+  t->net.rename(K, name);
+  CHECK(t->until([&] {
+    const auto s = t->sonos()->controller().snapshot();
+    return s.room(K) != nullptr && s.room(K)->label == name;
+  }));
+  CHECK(goes_offline("Offline, trying again"));
+  CHECK(t->shown_part("The upstairs reading") == 1 && t->shown("Trying again") == 0);
+  t->picture("offline_long_name");
+}
+
 }  // namespace
