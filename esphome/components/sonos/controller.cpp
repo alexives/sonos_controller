@@ -419,7 +419,8 @@ void Controller::step() {
     const int64_t held = now_ms() - from;
     this->silence_from_ += held;
     for (auto &seen : this->last_seen_)
-      seen.second += held;
+      if (seen.second != 0)  // 0 is one that said byebye: replace_speakers_() looks for it
+        seen.second += held;
   }
   if (!this->started_)
     this->start();

@@ -439,6 +439,22 @@ void test_follow_room_returns_badly() {
   }
 }
 
+// The speaker that gives the lists says byebye, and then a picture or an update
+// holds the worker. Another speaker still takes its place at once.
+void test_follow_hold_after_byebye() {
+  for (int ms : {0, 3000}) {
+    Rig r;
+    r.ctl.follow_room(D);
+    r.boot();
+    CHECK(ControllerTest::list_speaker(r.ctl, H1) == r.net.get(D).ip);
+    byebye(r, D);
+    CHECK(!known(r.ctl.snapshot().room(D)).online);
+    held_step(r, ms);
+    const std::string now = ControllerTest::list_speaker(r.ctl, H1);
+    CHECK(!now.empty() && now != r.net.get(D).ip);
+  }
+}
+
 // The coordinator goes away, and the room is only a member.
 void test_follow_coordinator_offline() {
   Rig r;

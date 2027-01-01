@@ -2277,24 +2277,29 @@ void test_gap_in_steps() {
   CHECK(r.wait(60, [](const State &s) { return !known(s.room(D)).online; }) > 0);
 }
 
+// A step that first waits in hold() for that time.
+void held_step(Rig &r, int ms) {
+  std::atomic<bool> done{false};
+  std::thread other([&] {
+    CHECK(r.ctl.hold(true));
+    r.advance(ms);
+    r.ctl.hold(false);
+    done = true;
+  });
+  while (!ControllerTest::hold_asked(r.ctl))  // no step before it
+    std::this_thread::yield();
+  while (!done)
+    r.ctl.step();
+  other.join();
+}
+
 // An install of new firmware held the worker for longer than a room can be
 // silent, and the renewals are due after it: nobody was asked yet.
 void test_long_hold() {
   Rig r;
   r.boot();
   r.to_renewals();
-  std::atomic<bool> done{false};
-  std::thread other([&] {
-    CHECK(r.ctl.hold(true));
-    r.advance(300000);
-    r.ctl.hold(false);
-    done = true;
-  });
-  while (!ControllerTest::hold_asked(r.ctl))  // no step before it: that would do the renewals
-    std::this_thread::yield();
-  while (!done)
-    r.ctl.step();
-  other.join();
+  held_step(r, 300000);
   for (int i = 0; i < 8; i++)
     r.step();
   for (const auto &room : r.ctl.snapshot().rooms)
@@ -5078,6 +5083,7 @@ const Test TESTS[] = {
     {"follow_command_with_no_list", test_follow_command_with_no_list},
     {"follow_room_returns", test_follow_room_returns},
     {"follow_room_returns_badly", test_follow_room_returns_badly},
+    {"follow_hold_after_byebye", test_follow_hold_after_byebye},
     {"follow_coordinator_offline", test_follow_coordinator_offline},
     {"follow_not_found", test_follow_not_found},
     {"follow_found_later", test_follow_found_later},
