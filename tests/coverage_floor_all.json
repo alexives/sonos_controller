@@ -30,8 +30,12 @@
   "dial_art/png_small.cpp": 99,
   "lvgl_screenshot/lvgl_screenshot.cpp": 0,
   "lvgl_screenshot/lvgl_screenshot.h": 0,
+  "panel_settings/diagnostics.cpp": 99,
+  "panel_settings/diagnostics.h": 99,
   "panel_settings/panel_settings.cpp": 98,
-  "panel_settings/panel_settings.h": 39,
+  "panel_settings/panel_settings.h": 49,
+  "panel_settings/restart_log.cpp": 99,
+  "panel_settings/restart_log.h": 74,
   "panel_settings/web_page.h": 0,
   "sonos/sonos_component.cpp": 94,
   "sonos/sonos_component.h": 99,
@@ -50,5 +54,5 @@
   "speaker_guard/speaker_guard.h": 0,
   "Core": 98,
   "Screen": 95,
-  "Combined": 96
+  "Combined": 97
 }
