@@ -3374,10 +3374,15 @@ void test_read_requests() {
   r.settle();
   r.net.take_calls();
   r.advance(300000);
+  // A step that wants to wait for an event waits its whole time here. Else it
+  // would return at once when none can come, and the times would show nothing.
+  event_can_come_for_test = nullptr;
   std::vector<int64_t> times;  // of each step
   do {
+    // real time: the wait of a step is what this checks
     const int64_t t0 = real_ms();
     r.one();
+    // real time: the same
     times.push_back(real_ms() - t0);
   } while (r.ctl.parts_left_for_test());
   r.on_request = nullptr;
@@ -3505,6 +3510,7 @@ void test_unreadable_in_read() {
 }
 
 // hold() in the middle of a full read: nothing goes out, and then the rest.
+// real time: the worker is a thread of its own, and hold() needs a clock that runs
 void test_read_hold() {
   Rig r(TwoHouseholds{LARGE});
   r.boot();
@@ -3994,6 +4000,7 @@ void test_change_in_first_read() {
   r.net.set_favorites("Sonos_S1", {{"FV:2/9", "Nine", "x-sonosapi-stream:s9"}});
   r.net.rename(r.uuids[1], "New name");
   for (int i = 0; i < 400 && !r.net.idle(); i++) {
+    // real time: the fake speakers send their events in real time
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     if (i % 100 == 99)
       r.one();
@@ -4035,6 +4042,7 @@ struct SearchNet {
   uint16_t port = 0;
   std::vector<bool> questions;  // true: mDNS
   std::string answer;           // to SSDP
+  // real time: a search waits at its socket in real time
   static int64_t clock() { return g_now + g_speed * (real_ms() - g_started); }
 
   explicit SearchNet(Rig &r) {
@@ -4050,6 +4058,7 @@ struct SearchNet {
       to = this->port;
     });
     r.ctl.set_discover_for_test(nullptr);
+    // real time: the start of clock()
     g_started = real_ms();
     g_speed = 10;
     clock_for_test = clock;
@@ -4142,7 +4151,9 @@ void test_search_cut_off() {
         held = r.ctl.hold(true, 100000);
         r.ctl.hold(false);
       });
+      // real time: the long limit of a wait for the other thread
       const int64_t end = real_ms() + 10000;
+      // real time: the same
       while (!held && real_ms() < end)
         r.ctl.step();
       other.join();
@@ -4180,11 +4191,15 @@ void test_search_no_socket() {
     Rig r;
     SearchNet s(r);
     g_speed = 1;
+    // Each step waits its whole time for an event, as on a device. Else it would
+    // return at once, because the fake speakers have none to send.
+    event_can_come_for_test = nullptr;
     if (port)
       r.ctl.start();
     int steps = 0;
     {
       NoSockets none;
+      // real time: the steps in a fixed time are what this counts
       for (const int64_t end = real_ms() + 3000; real_ms() < end; steps++)
         r.one();
     }

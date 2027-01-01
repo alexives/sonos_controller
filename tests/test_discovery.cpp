@@ -595,6 +595,9 @@ struct Responder {
   }
   ~Responder() { this->stop(); }
 
+  // The time in which the program does something else.
+  static void pass(int64_t ms) { now_ += ms; }
+
   // Between the tests, no search gets anywhere.
   static void no_network() {
     set_udp_route_for_test([](std::string &host, uint16_t &port) {
@@ -704,16 +707,16 @@ static void test_search_parts() {
   PlayerSearch s;
   CHECK(!s.running() && s.receive(1000) && s.take().empty());
   CHECK(s.start(PlayerSearch::How::MDNS, 600) && s.running() && s.how() == PlayerSearch::How::MDNS);
-  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  Responder::pass(700);
   int64_t inside = 0;
   int parts = 0;
   for (bool over = false; !over && parts < 100; parts++) {
     const int64_t t0 = now_ms();
     over = s.receive(100);
     inside += now_ms() - t0;
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the answer waits here
+    Responder::pass(20);  // the answer waits here
   }
-  CHECK(parts >= 3 && inside >= 595);
+  CHECK(parts >= 3 && inside == 600);
   CHECK(text(s.take()) == "10.0.0.7 RINCON_A ;" && !s.running());
   // A new one takes nothing over from the one before.
   CHECK(s.start(PlayerSearch::How::MDNS, 600) && s.start(PlayerSearch::How::SSDP, 600));

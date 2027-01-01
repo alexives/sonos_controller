@@ -280,6 +280,7 @@ UI_TEST(favorites_order_of_seventy) {
 
 UI_TEST(art_loads_while_in_use) {
   static std::atomic<int64_t> skipped{0};  // of the clock of the controller
+  // real time: the clock of the controller runs, and the test can move it forward
   sonos_core::clock_for_test = []() -> int64_t {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count() + skipped;
