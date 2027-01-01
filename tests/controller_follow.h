@@ -725,7 +725,7 @@ void test_follow_short_at_start() {
 // No room is chosen: the choice shows what fits, and says that there is more.
 void test_follow_choice_short() {
   Ram ram;
-  Ram::set(700, 5000);
+  Ram::set(8 * sizeof(RoomChoice) + 316, 5000);  // eight rooms
   Rig r(24);
   r.ctl.follow_room("");
   for (int i = 0; i < 20; i++) {

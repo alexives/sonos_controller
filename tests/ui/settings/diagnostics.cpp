@@ -39,18 +39,20 @@ struct Started : Device {
   }
 };
 
-size_t flash_bytes() {
-  std::lock_guard<std::mutex> guard(chip::nvs.lock);
-  size_t n = 0;
-  for (const auto &b : chip::nvs.blobs)
-    n += b.second.size();
-  return n;
-}
-
-// The blobs, to see whether one was written.
+// The blobs, to see whether one was written. Not the Sonos systems: they are
+// saved once, when the Sonos task finds them, which can be in any of these tests.
 std::map<uint32_t, std::vector<uint8_t>> flash() {
   std::lock_guard<std::mutex> guard(chip::nvs.lock);
-  return chip::nvs.blobs;
+  auto blobs = chip::nvs.blobs;
+  blobs.erase(esphome::fnv1_hash("panel_settings_systems"));
+  return blobs;
+}
+
+size_t flash_bytes() {
+  size_t n = 0;
+  for (const auto &b : flash())
+    n += b.second.size();
+  return n;
 }
 
 void keep_a_crash() {
