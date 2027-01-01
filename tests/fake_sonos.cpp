@@ -15,12 +15,24 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <utility>
+
+// The tests of the core have it. A program with no core, and the UI tests, do not.
+#if __has_include("http.h")
+#include "http.h"
+#endif
 
 namespace fake {
 
 namespace {
+
+// The network that started last.
+std::atomic<Network *> g_network{nullptr};
+// A test connected, and the system can need a moment to hand that over: how many
+// times event_can_come() still says yes, whatever the network does.
+std::atomic<int> g_connecting{0};
 
 const std::pair<const char *, const char *> EVENT_PATHS[] = {
     {"/MediaRenderer/AVTransport/Event", "AVTransport"},
@@ -117,7 +129,11 @@ int listen_local(uint16_t &port) {
   return listen_on("127.0.0.1", port);
 }
 
-int connect_local(uint16_t port) { return connect_to("127.0.0.1", port); }
+int connect_local(uint16_t port) {
+  const int fd = connect_to("127.0.0.1", port);
+  g_connecting = 200;  // asked once each millisecond: as long as one step of the controller waits
+  return fd;
+}
 
 int connect_to(const std::string &host, uint16_t port, int timeout_ms) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -172,6 +188,8 @@ int Speaker::count(const std::string &action) const {
 Network::Network() { signal(SIGPIPE, SIG_IGN); }
 
 Network::~Network() {
+  Network *self = this;
+  g_network.compare_exchange_strong(self, nullptr);
   {
     std::lock_guard<std::mutex> g(this->lock_);
     this->stop_ = true;
@@ -197,7 +215,20 @@ Speaker &Network::add(const std::string &uuid, const std::string &ip, const std:
   return s;
 }
 
+bool Network::event_can_come() {
+  if (g_connecting > 0) {
+    g_connecting--;
+    return true;
+  }
+  Network *net = g_network;
+  return net == nullptr || !net->idle();
+}
+
 void Network::start() {
+  g_network = this;
+#if __has_include("http.h")
+  sonos_core::event_can_come_for_test = event_can_come;
+#endif
   for (auto &kv : this->speakers_) {
     Server &srv = this->servers_[kv.first];
     srv.port = kv.second.port;

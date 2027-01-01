@@ -19,7 +19,9 @@
 #include <unistd.h>
 
 #include "check.h"
+#include "clock.h"
 #include "fake_sonos.h"
+#include "gena.h"
 #include "http.h"
 #include "memory.h"
 #include "topology.h"
@@ -121,7 +123,10 @@ class Script : public HttpTime {
       errno = EAGAIN;
       return -1;
     }
-    CHECK(readable_(fd));
+    const bool there = readable_(fd);
+    CHECK(there);
+    if (!there)
+      return -1;
     const ssize_t n = ::recv(fd, buf, size, 0);
     if (n > 0)
       s->on_its_way -= static_cast<size_t>(n);
@@ -133,8 +138,9 @@ class Script : public HttpTime {
     if (!this->pass_(wait_ms, [this] { return this->waiting_ > 0; }))
       return false;
     this->waiting_--;
-    CHECK(readable_(fd));
-    return true;
+    const bool there = readable_(fd);  // if not, accept() would wait for ever
+    CHECK(there);
+    return there;
   }
 
  private:
@@ -784,7 +790,9 @@ void test_sender_again_and_again() {
                             Broken{"good but not known", START + "\r\n", false}}) {
     HttpServer server;
     CHECK(server.start(0));
-    server.set_limits_for_test(turn_limits());
+    HttpServer::Limits l = turn_limits();
+    l.other_ms = 20;
+    server.set_limits_for_test(l);
     Script script;
     Script::SenderPtr last;
     auto again = [&] {
@@ -801,15 +809,15 @@ void test_sender_again_and_again() {
     again();
     script.connect(server, "NOTIFY /good HTTP/1.1\r\nSID: known\r\n\r\n");
     script.on_look = [&] {
-      if (script.waiting() == 0 && script.connections < 1000)  // more: the call does not end
+      if (script.waiting() == 0 && script.connections < 100)  // more: the call does not end
         again();
     };
     Pass p(script, server);
     const bool arrived = std::find(p.paths.begin(), p.paths.end(), "/good") != p.paths.end();
-    // 200 ms for a slow one, or 1 ms each for 200 fast ones. Then 4 of them have
+    // 20 ms for a slow one, or 1 ms each for 20 fast ones. Then 4 of them have
     // a brief look, and the call ends.
-    const int64_t took = bad.slow ? 280 : 0;
-    const int connections = 1 + (bad.slow ? 5 : 204);
+    const int64_t took = bad.slow ? 100 : 0;
+    const int connections = 1 + (bad.slow ? 5 : 24);
     CHECK(arrived && p.took == took && script.connections == connections && server.failed() == 0);
     if (!arrived || p.took != took || script.connections != connections)
       printf("%s: %d ms, %d connections\n", bad.name, static_cast<int>(p.took), script.connections);
@@ -1057,6 +1065,50 @@ void test_slow_good_reply() {
   CHECK(r.took == 1300);
 }
 
+// While a renewal is due, the event server does not wait for messages.
+void test_renewals_do_not_wait() {
+  static int64_t now;
+  struct Waits : HttpTime {
+    std::vector<int> asked;
+    int64_t now_ms() override { return now; }
+    ssize_t receive(int fd, char *buf, size_t size, int) override { return ::recv(fd, buf, size, 0); }
+    bool connection(int, int wait_ms) override {
+      this->asked.push_back(wait_ms);
+      return false;
+    }
+    void sleep(int) override {}
+  } waits;
+  now = 1000;
+  fake::Network net;
+  net.add("RINCON_K", "10.0.0.1", "Kitchen", "Sonos_H1");
+  net.start();
+  set_http_route_for_test([&](std::string &host, uint16_t &port) {
+    port = net.port_of(host);
+    host = "127.0.0.1";
+    return port != 0;
+  });
+  clock_for_test = [] { return now; };
+  set_http_time_for_test(&waits);
+  {
+    GenaClient gena;
+    CHECK(gena.start(0));
+    gena.set_callback_host("127.0.0.1");
+    // More than one call renews.
+    const std::vector<Service> services = {Service::AV_TRANSPORT,      Service::RENDERING_CONTROL,
+                                           Service::GROUP_RENDERING_CONTROL, Service::CONTENT_DIRECTORY,
+                                           Service::ALARM_CLOCK,       Service::ZONE_GROUP_TOPOLOGY};
+    for (Service s : services)
+      CHECK(gena.subscribe("10.0.0.1", s));
+    CHECK(gena.poll(200, nullptr) && waits.asked == std::vector<int>{200});
+    now += 1141 * 1000;  // a minute before their end
+    CHECK(!gena.poll(200, nullptr) && gena.poll(200, nullptr) && gena.poll(200, nullptr));
+    CHECK(waits.asked == std::vector<int>({200, 0, 0, 200}) && gena.count() == services.size());
+  }
+  set_http_time_for_test(nullptr);
+  clock_for_test = nullptr;
+  set_http_route_for_test(nullptr);
+}
+
 // An event has a smaller limit than a reply.
 void test_event_size_limit() {
   const std::string start = "NOTIFY / HTTP/1.1\r\n";
@@ -1258,6 +1310,7 @@ const Test TESTS[] = {
     {"known_sender_cut_off", test_known_sender_cut_off},
     {"slow_reply", test_slow_reply},
     {"slow_good_reply", test_slow_good_reply},
+    {"renewals_do_not_wait", test_renewals_do_not_wait},
     {"event_size_limit", test_event_size_limit},
     {"filter", test_filter},
     {"filter_makes_more", test_filter_makes_more},

@@ -191,6 +191,9 @@ class Network {
   std::vector<std::string> take_calls();
   Stats take_stats();  // since the last call
   bool idle();  // no event waits to go out
+  // False when the network that started last is idle: the event server of the
+  // core then does not wait (sonos/http.h).
+  static bool event_can_come();
 
  private:
   struct Sub {

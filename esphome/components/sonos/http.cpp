@@ -132,17 +132,27 @@ ssize_t receive(int fd, char *buf, size_t size, int wait_ms, int &set_ms) {
   return ::recv(fd, buf, size, 0);
 }
 
-// Whether a connection to the listening socket `fd` comes within `wait_ms`.
-bool wait_for_connection(int fd, int wait_ms) {
-#ifndef ESP_PLATFORM
-  if (g_time != nullptr)
-    return g_time->connection(fd, wait_ms);
-#endif
+bool wait_readable(int fd, int wait_ms) {
   fd_set rfds;
   FD_ZERO(&rfds);
   FD_SET(fd, &rfds);
   timeval tv{wait_ms / 1000, (wait_ms % 1000) * 1000};
   return select(fd + 1, &rfds, nullptr, nullptr, &tv) > 0;
+}
+
+// Whether a connection to the listening socket `fd` comes within `wait_ms`.
+bool wait_for_connection(int fd, int wait_ms) {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->connection(fd, wait_ms);
+  // Looks each millisecond whether the wait still makes sense.
+  if (auto can_come = event_can_come_for_test.load()) {
+    for (; wait_ms > 1 && !wait_readable(fd, 1); wait_ms--)
+      if (!can_come())
+        return false;
+  }
+#endif
+  return wait_readable(fd, wait_ms);
 }
 
 void sleep_ms(int ms) {

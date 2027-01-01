@@ -2,6 +2,9 @@
 // IPv4 literal addresses only: Sonos speakers are always addressed by IP.
 #pragma once
 
+#ifndef ESP_PLATFORM
+#include <atomic>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -109,6 +112,9 @@ class HttpTime {
   ~HttpTime() = default;
 };
 void set_http_time_for_test(HttpTime *time);
+// Whether an event can still come. When it says no, HttpServer::poll() returns
+// at once and does not wait for its whole time. nullptr: always the whole time.
+inline std::atomic<bool (*)()> event_can_come_for_test{nullptr};
 #endif
 
 // Splits "http://192.168.1.10:1400/xml/x.xml" into host, port and path.
