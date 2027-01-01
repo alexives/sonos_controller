@@ -323,6 +323,7 @@ class Controller : private HttpObserver {
 
   // One room (follow.cpp).
   void apply_follow_();
+  bool wait_for_room_() const;
   bool room_here_() const;  // it is online and its speaker gives the lists
   std::shared_ptr<RoomListReader> new_reader_(bool with_room = true);
   bool follow_list_(const std::string &household, const std::string &ip, const Topology &list,
@@ -520,6 +521,7 @@ class Controller : private HttpObserver {
   bool look_only_ = false;         // this read only searches, for the settings page
   bool page_open_ = false, choices_wanted_ = false, room_absent_ = false;
   int64_t last_choices_ = 0, missing_since_ = 0;
+  int64_t commands_wait_ = 0;  // for the list with the new room, until this time
   int64_t ram_wait_ = 0, picture_since_ = 0, back_at_ = 0, back_wait_ = RamLimits::BACK_MS;
   int64_t came_back_ = 0, group_again_ = 0, favorites_again_ = 0;  // 0: none
   struct {

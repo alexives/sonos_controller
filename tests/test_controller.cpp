@@ -5073,6 +5073,8 @@ const Test TESTS[] = {
     {"follow_group_changes", test_follow_group_changes},
     {"follow_group_volume", test_follow_group_volume},
     {"follow_room_changes", test_follow_room_changes},
+    {"follow_command_at_once", test_follow_command_at_once},
+    {"follow_command_with_no_list", test_follow_command_with_no_list},
     {"follow_room_returns", test_follow_room_returns},
     {"follow_room_returns_badly", test_follow_room_returns_badly},
     {"follow_coordinator_offline", test_follow_coordinator_offline},

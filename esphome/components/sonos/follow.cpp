@@ -15,6 +15,7 @@ constexpr int NOT_FOUND_MS = 30000;
 constexpr int SPARES = 3;
 constexpr int FAVORITES_MS = 3600000;  // read in full after this time, also with no change
 constexpr int FAVORITES_AGAIN_MS = 5000;
+constexpr int COMMANDS_WAIT_MS = 5000;  // after a change of room
 
 }  // namespace
 
@@ -53,6 +54,7 @@ void Controller::apply_follow_() {
     this->room_ = this->follow_next_;
   }
   this->missing_since_ = 0;
+  this->commands_wait_ = now_ms() + COMMANDS_WAIT_MS;
   this->room_absent_ = false;
   this->host_.clear();
   this->spares_.clear();
@@ -70,6 +72,18 @@ void Controller::apply_follow_() {
   }
   if (!marked)
     this->read_soon_ = 0;
+}
+
+// The screen shows a room of the same group at once, and the user can turn the
+// ring before the new list is there. No command waits long: one that comes much
+// later is a surprise.
+bool Controller::wait_for_room_() const {
+  if (!this->following_ || this->room_.empty() || now_ms() >= this->commands_wait_)
+    return false;
+  for (const auto &hk : this->topology_)
+    if (hk.second.room(this->host_) != nullptr)
+      return false;
+  return true;
 }
 
 bool Controller::room_online_(const std::string &uuid) {

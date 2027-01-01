@@ -547,7 +547,7 @@ void Controller::run_commands_() {
     Command cmd;
     {
       std::lock_guard<std::mutex> g(this->lock_);
-      if (this->queue_.empty())
+      if (this->queue_.empty() || this->wait_for_room_())
         return;
       cmd = std::move(this->queue_.front());
       this->queue_.pop_front();

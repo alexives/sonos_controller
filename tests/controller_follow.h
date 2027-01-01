@@ -336,6 +336,51 @@ void test_follow_room_changes() {
   CHECK(r.ctl.view(D).found && r.ctl.systems()[0].on && !r.ctl.systems()[1].on && r.net.subscriptions() == 6);
 }
 
+// The ring turns when the new room shows, and the list for it is not read yet.
+void test_follow_command_at_once() {
+  Rig r;
+  r.ctl.follow_room(K);
+  r.boot();
+  r.ctl.follow_room(B);
+  CHECK(r.ctl.snapshot().room(B) != nullptr);  // it is in the group that shows
+  r.ctl.set_room_volume(B, 42);
+  r.ctl.set_room_volume(B, 44);
+  r.step();
+  r.settle();
+  CHECK(r.net.get(B).volume == 44 && r.count(B, "SetVolume") == 1 && r.failure(B).empty());
+  // One for the old room, which is in no list now, does not hold up the others.
+  r.ctl.follow_room(D);
+  r.ctl.pause(K);
+  r.ctl.set_room_volume(D, 33);
+  r.step();
+  r.settle();
+  CHECK(r.net.get(D).volume == 33 && r.count(K, "Pause") == 0);
+  CHECK(r.failure(K).find("unknown speaker") != std::string::npos && r.failure(D).empty());
+}
+
+// No list comes: the command fails soon, and does not come later.
+void test_follow_command_with_no_list() {
+  Rig r;
+  r.ctl.follow_room(K);
+  r.boot();
+  const int volume = r.net.get(B).volume;
+  kill(r, {K, B, D, L});
+  r.ctl.follow_room(B);
+  r.ctl.set_room_volume(B, 42);
+  r.one();
+  CHECK(r.failure(B).empty());
+  r.advance(4900);
+  r.one();
+  CHECK(r.failure(B).empty());
+  r.advance(200);
+  r.one();
+  CHECK(r.failure(B).find("unknown speaker") != std::string::npos);
+  for (const auto &u : {K, B, D, L})
+    r.net.with(u, [](fake::Speaker &s) { s.dead = false; });
+  minutes(r, 3);
+  CHECK(r.ctl.view(B).found && r.net.get(B).volume == volume && r.count(B, "SetVolume") == 0);
+}
+
 // The room goes away and comes back, or restarts.
 void test_follow_room_returns() {
   Rig r;
