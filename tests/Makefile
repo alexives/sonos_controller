@@ -46,7 +46,9 @@ FAKE := ../esphome/components/sonos_fake
 CXX := clang++
 JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
 WARN := -Wall -Wextra -Wno-unused-parameter
-FLAGS_asan := -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined
+# Not vptr: it opens a pipe to look at an object, and calls each one bad while a
+# test leaves no free file descriptor.
+FLAGS_asan := -O1 -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined
 FLAGS_tsan := -O1 -fsanitize=thread
 FLAGS_coverage := -O0 -fprofile-instr-generate -fcoverage-mapping
 
