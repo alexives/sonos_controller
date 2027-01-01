@@ -36,6 +36,7 @@ inline std::atomic<size_t> largest_malloc{SIZE_MAX};  // it gives nullptr for mo
 inline std::atomic<bool> no_task{false};    // xTaskCreate() fails
 inline std::atomic<int> tasks{0};           // how many run
 inline std::atomic<uint32_t> slept_ms{0};   // by vTaskDelay(), all tasks together
+inline std::atomic<int> semaphore_waits{0};  // xSemaphoreTake() calls that may wait
 inline std::atomic<int> restarts{0}, nvs_erased{0};  // the program goes on after both
 
 // What is not given back yet: esp_http_client clients, and blocks of

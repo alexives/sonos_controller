@@ -1,6 +1,7 @@
 // GET /ui of a development build.
 #include <cstdint>
 
+#include "chip.h"
 #include "speakers.h"
 
 #include "esphome/components/web_server_base/web_server_base.h"
@@ -222,9 +223,10 @@ UI_TEST(ui_shot) {
   // The last strip that fits.
   CHECK(!shot("224").empty());
   // A row with no strip is refused at once, with no wait for the display.
-  const auto before = std::chrono::steady_clock::now();
+  const int waits = chip::semaphore_waits;
+  CHECK(waits > 0);  // the strips above waited for it
   CHECK(get("/ui?shot=225").status == 500 && get("/ui?shot=-1").status == 500);
-  CHECK(std::chrono::steady_clock::now() - before < std::chrono::seconds(2));
+  CHECK(chip::semaphore_waits == waits);
   CHECK(get("/ui?shot=999").body == "no picture");
 }
 
