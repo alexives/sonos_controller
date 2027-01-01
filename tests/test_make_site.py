@@ -71,7 +71,7 @@ class MakeSite(unittest.TestCase):
         self.manifest()
         self.assertEqual(
             sorted(p.name for p in self.out.iterdir()),
-            ["index.html", "manifest.json", "sonos-dial.factory.bin", "sonos-dial.ota.bin",
+            ["index.html", "manifest.json", "quick-start.html", "sonos-dial.factory.bin", "sonos-dial.ota.bin",
              "sonos-panel.factory.bin", "sonos-panel.ota.bin"],
         )
         for name, content in (
@@ -80,6 +80,7 @@ class MakeSite(unittest.TestCase):
             ("sonos-dial.factory.bin", b"dial factory"),
             ("sonos-dial.ota.bin", DIAL_OTA),
             ("index.html", (ROOT / "install/index.html").read_bytes()),
+            ("quick-start.html", (ROOT / "install/quick-start.html").read_bytes()),
         ):
             self.assertEqual((self.out / name).read_bytes(), content, name)
 
@@ -128,6 +129,7 @@ class MakeSite(unittest.TestCase):
         used = re.findall(r"""(?:href|src|manifest)=["']([^"'#]+)["']|fetch\(["']([^"']+)""", page)
         local = {a or b for a, b in used if not (a or b).startswith("https://")}
         self.assertIn("manifest.json", local)
+        self.assertIn("quick-start.html", local)
         for name in local:
             self.assertTrue((self.out / name).is_file(), name)
 
