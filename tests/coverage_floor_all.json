@@ -41,6 +41,8 @@
   "sonos_fake/sonos_fake.h": 0,
   "sonos_ui/album.cpp": 99,
   "sonos_ui/album.h": 0,
+  "sonos_ui/pictures.cpp": 94,
+  "sonos_ui/pictures.h": 99,
   "sonos_ui/sonos_ui.cpp": 97,
   "sonos_ui/sonos_ui.h": 65,
   "speaker_guard/guard.cpp": 99,
