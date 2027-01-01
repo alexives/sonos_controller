@@ -255,7 +255,7 @@ static lv_obj_t *slider(lv_obj_t *parent, int w, int track_h, int knob, lv_color
   lv_obj_set_style_border_width(s, 2, LV_PART_KNOB);
   int k = (knob - track_h) / 2;
   lv_obj_set_style_pad_all(s, k, LV_PART_KNOB);
-  lv_obj_set_ext_click_area(s, 16);
+  lv_obj_set_ext_click_area(s, 20);
   return s;
 }
 
@@ -1542,7 +1542,7 @@ void SonosUi::rebuild_groups_(const State &state) {
       this->on_(icon_button(top, 48, WHITE, this->f_("i18"), ICON_NEXT, INK), K_MINI_NEXT, row, this->ev_groups_);
     if (inf.kind != Info::OFFLINE && variable_members(s, *g) > 0 && g->group_volume >= 0) {
       lv_obj_t *vr = box(card, 384, 40);
-      flex(vr, LV_FLEX_FLOW_ROW, 12);
+      flex(vr, LV_FLEX_FLOW_ROW, 16);  // more than half a knob: at 0 and 100 it covers no text
       text(vr, this->f_("f16s"), WHITE, g->members.size() > 1 ? "Group volume" : "Volume");
       lv_obj_t *sl = slider(vr, 200, 10, 28, lv_color_hex(WHITE), LV_OPA_20, YELLOW);
       lv_obj_set_flex_grow(sl, 1);
@@ -1578,7 +1578,8 @@ void SonosUi::rebuild_groups_(const State &state) {
         }
         if (!r->fixed_volume && r->volume_available && r->online && r->volume >= 0) {
           lv_obj_t *vr = box(m, 390, 40);
-          flex(vr, LV_FLEX_FLOW_ROW, 12);
+          flex(vr, LV_FLEX_FLOW_ROW, 16);
+          lv_obj_set_style_pad_left(vr, 16, 0);  // the row cuts off what is outside: at 0, half the knob
           lv_obj_t *sl = slider(vr, 300, 10, 28, lv_color_hex(TRACK), LV_OPA_COVER, MINT.a);
           lv_obj_set_flex_grow(sl, 1);
           lv_slider_set_value(sl, r->volume, LV_ANIM_OFF);
