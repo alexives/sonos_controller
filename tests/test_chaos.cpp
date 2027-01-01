@@ -35,6 +35,10 @@ struct ControllerTest {
     std::lock_guard<std::mutex> g(c.lock_);
     return c.queue_.size();
   }
+  // Each event comes from the address that its speaker has at that moment.
+  static void senders(Controller &c, fake::Network &net) {
+    c.gena_.set_sender_for_test([&net](const std::string &sid) { return net.get(sid.substr(5, sid.find("_sub") - 5)).ip; });
+  }
   // The rest is for the thread that calls step().
   static size_t recoveries(Controller &c) { return c.recover_.size(); }
   static const std::map<std::string, Alarms> &alarms(Controller &c) { return c.alarms_; }
@@ -182,6 +186,7 @@ class Home {
     });
     clock_for_test = test_clock;
     this->ctl.set_callback_host("127.0.0.1");
+    ControllerTest::senders(this->ctl, this->net);
     this->ctl.set_log([this](LogLevel, const char *m) { this->read_log_(m); });
     this->ctl.set_discover_for_test([this] {
       std::vector<DiscoveredPlayer> out;

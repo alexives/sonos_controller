@@ -21,6 +21,7 @@
 #include "discovery.h"
 #include "fake_sonos.h"
 #include "http.h"
+#include "memory.h"
 
 using namespace sonos_core;
 
@@ -962,8 +963,8 @@ static void test_no_socket() {
 
 // ---- The device description ----
 
-// Reads the description of 10.0.0.7 from a server that sends `reply`.
-static bool device_info(const std::string &reply, DeviceInfo &info, std::string *error, std::string *request = nullptr) {
+// Calls `read` with a server at 10.0.0.7 that sends `reply`.
+static bool with_reply(const std::string &reply, const std::function<bool()> &read, std::string *request = nullptr) {
   uint16_t port = 0;
   int lfd = fake::listen_local(port);
   std::string asked;
@@ -986,13 +987,41 @@ static bool device_info(const std::string &reply, DeviceInfo &info, std::string 
     fake::send_text(fd, reply);
     ::close(fd);
   });
-  const bool ok = read_device_info("10.0.0.7", info, error);
+  const bool ok = read();
   server.join();
   ::close(lfd);
   set_http_route_for_test(nullptr);
   if (request != nullptr)
     *request = asked + got.substr(0, got.find("\r\n"));
   return ok;
+}
+
+static bool device_info(const std::string &reply, DeviceInfo &info, std::string *error, std::string *request = nullptr) {
+  return with_reply(reply, [&] { return read_device_info("10.0.0.7", info, error); }, request);
+}
+
+// Only the ID, with no check of the RAM: the rest of the file is not kept.
+static void test_speaker_uuid() {
+  const std::string head = "HTTP/1.1 200 OK\r\n\r\n";
+  std::string uuid, err, request;
+  auto read = [&](const std::string &reply) {
+    return with_reply(reply, [&] { return read_speaker_uuid("10.0.0.7", uuid, &err); }, &request);
+  };
+  static std::atomic<int> asked{0};
+  memory_for_test = [](size_t, size_t) {
+    asked++;
+    return false;
+  };
+  const std::string rest(60000, 'x');
+  CHECK(read(head + "<root><device><UDN>uuid:RINCON_A</UDN>" + rest + "</device></root>") && uuid == "RINCON_A" && asked == 0);
+  CHECK(request == "10.0.0.7:1400 GET /xml/device_description.xml HTTP/1.1" && err.empty());
+  memory_for_test = nullptr;
+  for (const std::string &bad : {head, head + "<html>a printer</html>", head + "<UDN>RINCON_B</UDN>", head + rest + "<UDN>uuid:X</UDN>",
+                                 std::string("HTTP/1.1 404 Not Found\r\n\r\n<UDN>uuid:X</UDN>")}) {
+    err.clear();
+    CHECK(!read(bad) && uuid == "RINCON_A" && err == "no speaker ID from 10.0.0.7");
+  }
+  CHECK(!read("") && uuid == "RINCON_A" && !err.empty());
 }
 
 static void test_device_info() {
@@ -1052,6 +1081,7 @@ int main(int argc, char **argv) {
       {"listener_errors", test_listener_errors},
       {"no_socket", test_no_socket},
       {"device_info", test_device_info},
+      {"speaker_uuid", test_speaker_uuid},
   };
   return run_tests(tests, argc > 1 ? argv[1] : nullptr);
 }

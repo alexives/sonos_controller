@@ -167,5 +167,7 @@ struct DeviceInfo {
 bool parse_device_description(const std::string &xml, DeviceInfo &info);
 // Fetches and parses /xml/device_description.xml from `ip`.
 bool read_device_info(const std::string &ip, DeviceInfo &info, std::string *error = nullptr);
+// Only the uuid, from the start of the same file: works with little RAM.
+bool read_speaker_uuid(const std::string &ip, std::string &uuid, std::string *error = nullptr);
 
 }  // namespace sonos_core

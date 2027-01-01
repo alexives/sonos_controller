@@ -236,7 +236,7 @@ void run(int players, int reply_ms, int event_ms) {
   const int64_t all_renewed = r.until([&](const State &) {
     for (const auto &c : r.net.take_calls())
       renewed += c == "RENEW";
-    return renewed >= r.ctl.subscription_count();
+    return renewed + 1 >= r.ctl.subscription_count();  // the pause above renewed one
   });
   r.report("renewal", all_renewed);
   CHECK(all_renewed >= 0);

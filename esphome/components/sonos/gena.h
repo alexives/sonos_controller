@@ -95,7 +95,8 @@ class GenaClient {
   // the next call, so that the caller can do other work in between; until all
   // are renewed, a call does not wait for messages.
   // A failed renewal drops the subscription and calls `on_lost`, so the caller
-  // can fall back to polling. No answer drops all subscriptions on that
+  // can fall back to polling. The others of that speaker are due at once: it
+  // can have lost them too. No answer drops all subscriptions on that
   // speaker and ends the call: each request can wait 4 s. The speakers in
   // `offline` get no request: what is due on them is dropped.
   // Returns true when no renewal is left and every speaker answered: there is
@@ -105,6 +106,19 @@ class GenaClient {
 
   // A renewal waits for the next poll().
   bool renewal_due() { return this->next_due_() != nullptr; }
+
+  // Whether the speaker at this address is still `uuid`. The ID of a
+  // subscription has the uuid in it, so an event from there in the last
+  // `max_age_ms` says yes. Else one of its subscriptions is renewed, and a
+  // speaker that does not know it refuses: then it is dropped here.
+  enum class Who : uint8_t { SAME, NO_ANSWER, NOT_SURE };
+  Who who_is_at(const std::string &ip, const std::string &uuid, int max_age_ms, std::string *error = nullptr);
+  // The events so far are no answer to that any more. Empty: for every address.
+  void doubt(const std::string &ip);
+#ifdef SONOS_TEST_HOOKS
+  // The sender of an event, by its SID: in a test all come from one address.
+  void set_sender_for_test(std::function<std::string(const std::string &sid)> fn) { this->sender_for_test_ = std::move(fn); }
+#endif
 
   size_t count() const { return this->subs_.size(); }
   std::vector<std::pair<std::string, Service>> subscriptions() const {
@@ -122,6 +136,7 @@ class GenaClient {
     std::string sid;
     int timeout_s;
     int64_t renew_at_ms;
+    int64_t heard_at_ms = 0;  // its last event from `ip`; 0: none that counts
     bool has_seq = false;
     uint32_t seq = 0;     // of its newest event
     uint8_t old_ones = 0;  // since that one
@@ -139,7 +154,8 @@ class GenaClient {
   static constexpr int RENEW_MS = 200;   // no new one after this time
 
   Sub *next_due_();  // nullptr: none
-  bool renew_(Sub &sub, bool &answered);
+  bool renew_(Sub &sub, HttpOutcome &outcome, std::string *error = nullptr);
+  void renew_all_of_(const std::string &ip);  // as soon as possible
   bool renew_some_(const Lost &on_lost, const std::set<std::string> &offline);
 
   HttpServer server_;
@@ -147,6 +163,9 @@ class GenaClient {
   std::function<BodyFilter()> room_list_filter_;
   std::deque<Sub> subs_;  // 200 of them in one block are too large for a chip with no PSRAM
   uint32_t next_path_ = 1;
+#ifdef SONOS_TEST_HOOKS
+  std::function<std::string(const std::string &sid)> sender_for_test_;
+#endif
 };
 
 }  // namespace sonos_core

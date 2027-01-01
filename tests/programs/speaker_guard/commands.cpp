@@ -77,7 +77,8 @@ struct Rig {
     int n = 0;
     for (const auto &u : {K, B, D, O})
       for (const auto &c : net.get(u).calls)
-        n += c.rfind("Get", 0) != 0 && c.rfind("List", 0) != 0 && c != "Browse" && c != "SUBSCRIBE" && c != "UNSUBSCRIBE";
+        n += c.rfind("Get", 0) != 0 && c.rfind("List", 0) != 0 && c != "Browse" && c != "SUBSCRIBE" && c != "RENEW" &&
+             c != "UNSUBSCRIBE";
     return n;
   }
   int count(const std::string &uuid, const std::string &action) { return net.get(uuid).count(action); }

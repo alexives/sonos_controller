@@ -116,6 +116,10 @@ struct ControllerTest {
   static bool marks(Controller &c) { return c.parts_left_(); }
   static bool searching(Controller &c) { return c.search_.running(); }
   static size_t households(Controller &c) { return c.household_ip_.size(); }
+  // Each event comes from the address that its speaker has at that moment.
+  static void senders(Controller &c, fake::Network &net) {
+    c.gena_.set_sender_for_test([&net](const std::string &sid) { return net.get(sid.substr(5, sid.find("_sub") - 5)).ip; });
+  }
   static bool has_events(Controller &c, const std::string &uuid) {
     return c.gena_.is_subscribed(c.ip_of_(uuid), Service::AV_TRANSPORT) &&
            c.gena_.is_subscribed(c.ip_of_(uuid), Service::GROUP_RENDERING_CONTROL);
@@ -272,6 +276,7 @@ struct Rig {
     });
     clock_for_test = test_clock;
     ctl.set_callback_host("127.0.0.1");
+    ControllerTest::senders(ctl, net);
     ctl.set_log([this](LogLevel, const char *m) { this->log.push_back(m); });
     ctl.set_discover_for_test([this] {
       std::vector<DiscoveredPlayer> out;
@@ -867,14 +872,232 @@ void test_refused_list_changes_nothing() {
 }
 
 // Two rooms have swapped their addresses, and no room list has said so yet.
+// Real speakers need some seconds for that.
 void test_command_after_swap() {
+  for (bool moved_first : {false, true}) {  // whether the speaker of the room lists is one of the two
+    Rig r;
+    r.boot();
+    const std::string other = moved_first ? B : L, old = r.net.get(D).ip;
+    if (moved_first)
+      CHECK(ControllerTest::list_speaker(r.ctl, H1) == r.net.get(B).ip);
+    const int volume = r.net.get(other).volume;
+    r.net.swap_ips(D, other);
+    r.advance(2000);
+    r.ctl.set_room_volume(D, 5);
+    r.settle();
+    CHECK(r.net.get(D).volume == 5 && r.failure(D).empty());
+    CHECK(r.net.get(other).volume == volume);
+    CHECK(r.room(D).ip != old && r.room(other).ip == old);
+    // The next one needs nothing more, and the screens follow both rooms.
+    r.ctl.set_room_volume(D, 6);
+    r.net.set_volume(other, 44);
+    r.settle();
+    CHECK(r.net.get(D).volume == 6 && r.room(D).volume == 6 && r.room(other).volume == 44);
+  }
+}
+
+// The same with a speaker of another household, which has no list with the room.
+void test_command_after_swap_households() {
   Rig r;
   r.boot();
-  r.net.swap_ips(D, B);
-  r.ctl.set_room_volume(D, 5);
+  CHECK(ControllerTest::list_speaker(r.ctl, H1) == r.net.get(B).ip);
+  r.net.swap_ips(B, O);
+  r.advance(2000);
+  r.ctl.set_room_volume(B, 5);
   r.settle();
-  CHECK(r.net.get(D).volume == 5 || !r.failure(D).empty());
-  CHECK(r.net.get(B).volume == 40);
+  CHECK(r.net.get(B).volume == 5 && r.net.get(O).volume == 20 && r.failure(B).empty());
+}
+
+// Nobody knows the new address: the command fails, and no other room obeys it.
+void test_command_no_new_address() {
+  Rig r;
+  r.boot();
+  r.net.swap_ips(D, L);
+  for (const auto &u : {K, B, D, L})
+    r.net.with(u, [](fake::Speaker &s) {
+      s.fault = fake::Fault::UPNP;
+      s.fault_action = "GetZoneGroupState";
+    });
+  r.advance(2000);
+  r.ctl.play(D);
+  r.one();
+  CHECK(r.failure(D) == "Play: another device has its address");
+  CHECK(r.count(D, "Play") == 0 && r.count(L, "Play") == 0);
+  for (const auto &u : {K, B, D, L})
+    r.net.with(u, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
+  // The address is looked for at once.
+  r.step();
+  CHECK(r.room(D).ip == r.net.get(D).ip && r.room(L).ip == r.net.get(L).ip);
+  r.ctl.play(D);
+  r.settle();
+  CHECK(r.count(D, "Play") == 1 && r.count(L, "Play") == 0);
+}
+
+// The addresses change again while the new one is looked for.
+void test_command_moved_twice() {
+  Rig r;
+  r.boot();
+  r.net.swap_ips(D, L);
+  r.advance(2000);
+  // The renewal, the speaker ID, the room list, the speaker ID at the new address.
+  int requests = 0;
+  r.on_request = [&] {
+    if (++requests == 4)
+      r.net.swap_ips(D, K);
+  };
+  r.ctl.play(D);
+  r.one();
+  r.on_request = nullptr;
+  CHECK(requests >= 4 && !r.failure(D).empty());
+  CHECK(r.count(D, "Play") == 0 && r.count(L, "Play") == 0 && r.count(K, "Play") == 0);
+}
+
+// What a command costs: one small request after 2 s with no event of its
+// speaker, else nothing.
+void test_command_requests() {
+  using Calls = std::vector<std::string>;
+  Rig r;
+  r.boot();
+  auto calls = [&](const std::string &uuid) {
+    r.net.take_calls();
+    r.ctl.next(uuid);
+    r.one();
+    Calls out = r.net.take_calls();
+    r.settle();
+    return out;
+  };
+  r.advance(2000);
+  CHECK(calls(K) == (Calls{"RENEW", "Next"}));
+  r.advance(1999);
+  CHECK(calls(K) == Calls{"Next"});  // it was asked, or its event came
+  r.advance(1999);
+  r.net.set_volume(K, 31);
+  r.settle();
+  r.advance(1999);
+  CHECK(calls(K) == Calls{"Next"});
+  r.advance(1999);
+  r.net.set_volume(D, 32);  // the event of another room says nothing about this one
+  r.settle();
+  r.advance(1);
+  CHECK(calls(K) == (Calls{"RENEW", "Next"}));
+  // No event: then the question counts.
+  r.net.with(D, [](fake::Speaker &s) { s.mute_events = true; });
+  r.advance(2000);
+  CHECK(calls(D) == (Calls{"RENEW", "Next"}));
+  r.advance(1999);
+  CHECK(calls(D) == Calls{"Next"});
+  r.net.with(D, [](fake::Speaker &s) { s.mute_events = false; });
+  // A drag: the events of its own changes are enough.
+  r.advance(2000);
+  r.net.take_calls();
+  for (int v = 10; v < 20; v++) {
+    r.ctl.set_room_volume(D, v);
+    r.settle();
+    r.advance(300);
+  }
+  Calls drag = r.net.take_calls();
+  CHECK(drag.size() == 11 && drag[0] == "RENEW" && std::count(drag.begin(), drag.end(), "SetVolume") == 10);
+}
+
+// What says that an address can be of another speaker now. The next command asks,
+// also within the 2 s.
+void test_command_doubt() {
+  using Calls = std::vector<std::string>;
+  Rig r;
+  r.boot();
+  auto asks = [&](const std::function<void()> &what) {
+    r.net.set_volume(D, r.net.get(D).volume + 1);
+    r.settle();
+    r.net.take_calls();
+    r.ctl.pause(D);
+    r.one();
+    CHECK(r.net.take_calls() == Calls{"Pause"});
+    what();
+    r.net.take_calls();
+    r.ctl.pause(D);
+    r.one();
+    const Calls calls = r.net.take_calls();
+    return calls.size() >= 2 && calls[0] == "RENEW" && calls[1] == "Pause";
+  };
+  CHECK(!asks([] {}));
+  SsdpNotify n;
+  n.alive = true;
+  n.uuid = D;
+  n.ip = r.net.get(D).ip;
+  CHECK(!asks([&] { ControllerTest::ssdp(r.ctl, n); }));
+  n.ip = "10.0.0.99";  // it says a new address
+  CHECK(asks([&] { ControllerTest::ssdp(r.ctl, n); }));
+  n.uuid = L;  // another one says this address
+  n.ip = r.net.get(D).ip;
+  CHECK(asks([&] { ControllerTest::ssdp(r.ctl, n); }));
+  CHECK(asks([&] { r.ctl.no_network(); }));
+  CHECK(asks([&] { ControllerTest::http(r.ctl, r.net.get(D).ip, HttpOutcome::NO_ANSWER); }));
+  CHECK(!asks([&] { ControllerTest::http(r.ctl, r.net.get(L).ip, HttpOutcome::NO_ANSWER); }));
+  // An event of Den from another address.
+  const std::string ip = r.net.get(D).ip;
+  CHECK(asks([&] {
+    r.net.set_ip(D, "10.0.0.98");
+    r.net.set_volume(D, 3);
+    r.settle();
+    r.net.set_ip(D, ip);
+  }));
+}
+
+// Without a subscription the speaker says its ID. One that forgot them gets new ones.
+void test_command_no_subscription() {
+  Rig r;
+  r.net.with(D, [](fake::Speaker &s) { s.refuse_subscribe = true; });
+  r.boot();
+  r.net.take_calls();
+  r.ctl.play(D);
+  r.one();
+  const auto calls = r.net.take_calls();
+  CHECK(calls.size() >= 2 && calls[0] == "description" && calls[1] == "Play");
+  // The same with a swap.
+  r.net.swap_ips(D, L);
+  r.ctl.pause(D);
+  r.settle();
+  CHECK(r.count(D, "Pause") == 1 && r.count(L, "Pause") == 0);
+
+  const size_t n = r.ctl.subscription_count();
+  // It lost only the one that the command asks for.
+  r.net.with(O, [](fake::Speaker &s) { s.refuse_renew = true; });
+  r.on_request = [&, asked = 0]() mutable {
+    if (++asked == 2)
+      r.net.with(O, [](fake::Speaker &s) { s.refuse_renew = false; });
+  };
+  r.advance(2000);
+  r.ctl.pause(O);
+  r.one();
+  r.on_request = nullptr;
+  for (int i = 0; i < 4; i++)
+    r.step();
+  CHECK(r.count(O, "Pause") == 1 && r.ctl.subscription_count() == n);
+  // All of them.
+  r.net.reboot(K);
+  r.advance(2000);
+  r.ctl.pause(K);
+  r.settle();
+  CHECK(r.count(K, "Pause") == 1 && r.failure(K).empty());
+  r.net.set_volume(K, 12);
+  r.net.play_track(K, 1);
+  CHECK(r.until([&](const State &s) { return r.ctl.subscription_count() == n && s.room(K)->volume == 12; }));
+}
+
+// No network here says nothing about the speaker: its subscription stays.
+void test_command_not_sent() {
+  Rig r;
+  r.boot();
+  const size_t n = r.ctl.subscription_count();
+  r.advance(2000);
+  r.not_sent = r.net.get(D).ip;
+  r.ctl.play(D);
+  r.one();
+  CHECK(!r.failure(D).empty() && r.ctl.subscription_count() == n && r.room(D).online);
+  r.not_sent.clear();
+  r.ctl.play(D);
+  r.one();
+  CHECK(r.count(D, "Play") == 1);
 }
 
 // ---- Lost events ----
@@ -1222,12 +1445,14 @@ void test_renewal_refused() {
   const std::string gone = r.uuids[40];
   r.net.with(gone, [](fake::Speaker &s) { s.refuse_renew = true; });
   r.renew(LARGE_SUBS);
-  CHECK(r.ctl.subscription_count() == LARGE_SUBS - 3 && r.net.subscriptions() == LARGE_SUBS - 3);
-  for (const auto &g : r.ctl.snapshot().groups)
-    CHECK(g.subscribed == (g.coordinator != gone));
-  r.advance(60000);
+  const auto lost = std::count_if(r.log.begin(), r.log.end(), [&](const std::string &l) {
+    return l.find("Lost the") == 0 && l.find(" on " + r.net.get(gone).ip + ";") != std::string::npos;
+  });
+  const auto all_lost = std::count_if(r.log.begin(), r.log.end(), [](const std::string &l) { return l.find("Lost the") == 0; });
+  CHECK(lost == 3 && all_lost == 3);
+  // New ones, with no wait.
   r.step();
-  CHECK(r.net.subscriptions() == LARGE_SUBS && r.group(gone).subscribed);
+  CHECK(r.ctl.subscription_count() == LARGE_SUBS && r.net.subscriptions() == LARGE_SUBS && r.group(gone).subscribed);
 }
 
 // Nothing goes out while the controller holds, and the rest is renewed after it.
@@ -4568,8 +4793,14 @@ const Test TESTS[] = {
     {"refused_list_changes_nothing", test_refused_list_changes_nothing},
     {"address_swap", test_address_swap},
     {"address_swap_households", test_address_swap_households},
-    {"command_after_swap", test_command_after_swap,
-     "a command goes to the address that the room had, so another room obeys it"},
+    {"command_after_swap", test_command_after_swap},
+    {"command_after_swap_households", test_command_after_swap_households},
+    {"command_no_new_address", test_command_no_new_address},
+    {"command_moved_twice", test_command_moved_twice},
+    {"command_requests", test_command_requests},
+    {"command_doubt", test_command_doubt},
+    {"command_no_subscription", test_command_no_subscription},
+    {"command_not_sent", test_command_not_sent},
     {"old_event_last", test_old_event_last},
     {"event_numbers", test_event_numbers},
     {"old_event_says_more", test_old_event_says_more},

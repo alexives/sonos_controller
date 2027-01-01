@@ -628,4 +628,23 @@ bool read_device_info(const std::string &ip, DeviceInfo &info, std::string *erro
   return true;
 }
 
+bool read_speaker_uuid(const std::string &ip, std::string &uuid, std::string *error) {
+  static const size_t START = 3000;  // the ID of a real speaker is in the first 1000 bytes
+  HttpResponse resp;
+  size_t left = START;
+  auto start = [&left](std::string &piece) {
+    piece.resize(std::min(piece.size(), left));
+    left -= piece.size();
+  };
+  if (!http_request(ip, 1400, "GET", "/xml/device_description.xml", {}, "", resp, 4000, error, start))
+    return false;
+  const std::string udn = resp.status == 200 ? xml_text(resp.body, "UDN") : "";
+  if (udn.compare(0, 5, "uuid:") != 0) {
+    set_error(error, "no speaker ID from " + ip);
+    return false;
+  }
+  uuid = udn.substr(5);
+  return true;
+}
+
 }  // namespace sonos_core

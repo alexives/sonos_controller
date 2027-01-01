@@ -237,6 +237,9 @@ class Controller : private HttpObserver {
   void note_(Change kind, const std::string &id, const std::string &text = "");  // lock held
   void enqueue_(Command cmd);
   void run_commands_();
+  // Before a command: whether its speaker is at the address that it goes to.
+  // Finds the new address when it is not. False: no command, `error` says why.
+  bool find_target_(const std::string &uuid, std::string &error);
 
   // The full read, the first subscriptions and the poll are done in parts, one
   // for each step, so that commands and events run in between. What is still to

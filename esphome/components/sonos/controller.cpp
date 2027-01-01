@@ -24,6 +24,7 @@ constexpr int LIST_RETRY_MS = 60000;  // for a list that was never read
 constexpr int LIST_RETRIES = 3;
 constexpr int NOT_HERE_MS = 30000;      // the next search, while the chosen room does not answer
 constexpr int UNSETTLED_READS = 3;      // full reads without the default room, then what is there counts
+constexpr int SURE_MS = 2000;           // two speakers cannot swap their addresses in this time
 constexpr int MAX_UNTOLD = 2;           // speakers that did not answer an UNSUBSCRIBE: the rest get none
 
 DidlItem first_didl(const std::string &didl) {
@@ -423,6 +424,7 @@ void Controller::step() {
     this->silence_from_ = now;
     this->confirm_at_.clear();
     this->silent_ips_.clear();
+    this->gena_.doubt("");  // a router that starts again can give new addresses
   }
   // Nobody took the answers in that time.
   if (cut_off && this->search_.running())
@@ -463,9 +465,9 @@ void Controller::step() {
             for (const auto &r : hk.second.rooms)
               if (r.ip == ip)
                 this->room_subscribed_.erase(r.uuid);
-        // One lost request takes all of them away, and some have no poll.
-        if (this->silent_ips_.count(ip))
-          this->last_resubscribe_ = now_ms() - 60000 + 5000;
+        // Some have no poll, so new ones come soon: after a moment for one that
+        // did not answer.
+        this->last_resubscribe_ = now_ms() - 60000 + (this->silent_ips_.count(ip) ? 5000 : 0);
       },
       this->offline_ips_());
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
@@ -546,7 +548,7 @@ void Controller::run_commands_() {
       this->pending_group_volume_.erase(cmd.target);
       this->pending_room_volume_.erase(cmd.target);
     } else {
-      ok = cmd.run(err);
+      ok = this->find_target_(cmd.target, err) && cmd.run(err);
     }
     if (ok) {
       this->log_(LogLevel::DEBUG, "%s on %s: OK", cmd.label.c_str(), cmd.target.c_str());
@@ -566,6 +568,43 @@ void Controller::run_commands_() {
       this->note_(Change::COMMAND_FAILED, cmd.target, cmd.label + ": " + err);
     }
   }
+}
+
+bool Controller::find_target_(const std::string &uuid, std::string &error) {
+  const std::string ip = this->ip_of_(uuid);
+  const size_t subscriptions = this->gena_.count();
+  const auto who = this->gena_.who_is_at(ip, uuid, SURE_MS, &error);
+  if (this->gena_.count() != subscriptions) {
+    this->update_subscribed_();
+    this->last_resubscribe_ = now_ms() - 60000;  // a new one, soon
+  }
+  if (who != GenaClient::Who::NOT_SURE)
+    return who == GenaClient::Who::SAME;
+  std::string there;
+  if (read_speaker_uuid(ip, there, &error) && there == uuid)
+    return true;
+  if (!this->answered_)
+    return false;
+  this->log_(LogLevel::WARN, "%s is not at %s any more", uuid.c_str(), ip.c_str());
+  this->gena_.doubt("");
+  // The speaker of the household can be another one too: then the first read only finds that.
+  const std::string household = this->household_of_(uuid);
+  for (int i = 0; i < 2; i++) {
+    auto speaker = this->household_ip_.find(household);
+    if (speaker == this->household_ip_.end())
+      break;
+    if (this->refresh_topology_(household, std::string(speaker->second)))
+      this->layout_changed_(household);
+    const std::string now = this->ip_of_(uuid);
+    if (now.empty() || now == ip)
+      continue;
+    if (read_speaker_uuid(now, there, &error) && there == uuid)
+      return true;
+    break;
+  }
+  this->read_soon_ = 0;
+  error = "another device has its address";
+  return false;
 }
 
 void Controller::start_read_() {
@@ -1991,6 +2030,11 @@ void Controller::handle_ssdp_(const SsdpNotify &n) {
   if (n.alive) {
     if (!n.ip.empty())
       this->seen_(n.ip);
+    const std::string known = this->ip_of_(n.uuid);
+    if (!n.ip.empty() && !known.empty() && known != n.ip) {
+      this->gena_.doubt(known);
+      this->gena_.doubt(n.ip);
+    }
     return;
   }
   this->set_offline_(n.uuid, "said byebye", true);
@@ -2036,6 +2080,7 @@ void Controller::on_http(const std::string &host, HttpOutcome outcome) {
   if (outcome != HttpOutcome::NO_ANSWER)
     return;
   this->silent_ips_.insert(host);
+  this->gena_.doubt(host);
   std::vector<std::string> uuids;
   for (const auto &hk : this->topology_)
     for (const auto &r : hk.second.rooms)

@@ -89,16 +89,53 @@ bool GenaClient::subscribe(const std::string &ip, Service service, std::string *
   return true;
 }
 
-bool GenaClient::renew_(Sub &sub, bool &answered) {
+bool GenaClient::renew_(Sub &sub, HttpOutcome &outcome, std::string *error) {
   HttpResponse resp;
   Headers h = {{"SID", sub.sid}, {"TIMEOUT", "Second-" + std::to_string(sub.timeout_s)}};
-  const bool ok = http_request(sub.ip, 1400, "SUBSCRIBE", service_info(sub.service).event, h, "", resp, 4000, nullptr);
-  answered = resp.outcome != HttpOutcome::NO_ANSWER;  // a fault on this side is no silence
+  const bool ok = http_request(sub.ip, 1400, "SUBSCRIBE", service_info(sub.service).event, h, "", resp, 4000, error);
+  outcome = resp.outcome;
   if (!ok || resp.status != 200)
     return false;
   sub.timeout_s = parse_timeout(resp.header("timeout"), sub.timeout_s);
   sub.renew_at_ms = renew_time(sub.timeout_s);
   return true;
+}
+
+GenaClient::Who GenaClient::who_is_at(const std::string &ip, const std::string &uuid, int max_age_ms, std::string *error) {
+  const std::string start = "uuid:" + uuid + "_";
+  Sub *ask = nullptr;
+  for (auto &s : this->subs_) {
+    if (s.ip != ip || s.sid.compare(0, start.size(), start) != 0)
+      continue;
+    if (s.heard_at_ms != 0 && now_ms() - s.heard_at_ms < max_age_ms)
+      return Who::SAME;
+    if (ask == nullptr || s.renew_at_ms < ask->renew_at_ms)
+      ask = &s;  // the renewal that comes first anyway
+  }
+  if (ask == nullptr)
+    return Who::NOT_SURE;
+  HttpOutcome outcome;
+  if (this->renew_(*ask, outcome, error)) {
+    ask->heard_at_ms = now_ms();
+    return Who::SAME;
+  }
+  if (outcome != HttpOutcome::ANSWER)
+    return Who::NO_ANSWER;
+  this->unsubscribe(ip, ask->service, false);
+  this->renew_all_of_(ip);
+  return Who::NOT_SURE;
+}
+
+void GenaClient::renew_all_of_(const std::string &ip) {
+  for (auto &s : this->subs_)
+    if (s.ip == ip)
+      s.renew_at_ms = 0;
+}
+
+void GenaClient::doubt(const std::string &ip) {
+  for (auto &s : this->subs_)
+    if (ip.empty() || s.ip == ip)
+      s.heard_at_ms = 0;
 }
 
 bool GenaClient::unsubscribe(const std::string &ip, Service service, bool tell) {
@@ -172,6 +209,16 @@ bool GenaClient::poll(int timeout_ms, const Callback &on_event, const Lost &on_l
     for (auto &s : this->subs_) {
       if (s.sid != sid)
         continue;
+      std::string sender = req.peer_ip;
+#ifdef SONOS_TEST_HOOKS
+      if (this->sender_for_test_)
+        sender = this->sender_for_test_(sid);
+#endif
+      // From another address: the speaker moved, and another one can have the old one.
+      if (sender == s.ip)
+        s.heard_at_ms = now_ms();
+      else
+        this->doubt(s.ip);
       GenaEvent ev;
       auto seq = req.headers.find("seq");
       if (seq != req.headers.end()) {
@@ -230,8 +277,10 @@ bool GenaClient::renew_some_(const Lost &on_lost, const std::set<std::string> &o
     bool answered = false;
     if (ask) {
       calls++;
-      if (this->renew_(*s, answered))
+      HttpOutcome outcome;
+      if (this->renew_(*s, outcome))
         continue;
+      answered = outcome != HttpOutcome::NO_ANSWER;  // a fault on this side is no silence
     }
     std::vector<Service> lost;
     for (auto it = this->subs_.begin(); it != this->subs_.end();) {
@@ -242,6 +291,8 @@ bool GenaClient::renew_some_(const Lost &on_lost, const std::set<std::string> &o
         ++it;
       }
     }
+    if (answered)
+      this->renew_all_of_(ip);
     if (on_lost)
       for (Service l : lost)
         on_lost(ip, l);
