@@ -349,6 +349,44 @@ void test_inputs_goodbye() {
   CHECK(titles(all, K) == (Labels{"Living & Dining"}));
 }
 
+// A speaker that is in no room list keeps its entry for 6 hours, also when it
+// says goodbye or that it is there.
+void test_inputs_not_listed() {
+  for (bool follow : {false, true})
+    for (bool alive : {false, true}) {
+      Rig r;
+      give_inputs(r.net);
+      if (follow)
+        r.ctl.follow_room(K);
+      boot_inputs(r);
+      const size_t all = r.ctl.snapshot().all_inputs().size();
+      if (alive)
+        byebye(r, D);  // silent from now on
+      r.net.with(D, [](fake::Speaker &s) { s.household = "Sonos_AWAY"; });
+      r.net.send_topology(H1);
+      r.settle();
+      if (alive) {
+        SsdpNotify n;
+        n.uuid = D;
+        n.ip = r.net.get(D).ip;
+        n.alive = true;
+        ControllerTest::ssdp(r.ctl, n);
+      } else {
+        byebye(r, D);
+      }
+      minutes(r, 2);
+      ask_all(r);
+      const State s = r.ctl.snapshot();
+      CHECK(s.room(D) == nullptr && s.all_inputs().size() == all);
+      // Back in the list, it is asked at once.
+      r.net.with(D, [](fake::Speaker &s) { s.household = H1; });
+      r.net.send_topology(H1);
+      r.settle();
+      ask_all(r);
+      CHECK(titles(r, K).size() == 2);
+    }
+}
+
 void test_inputs_bad_answer() {
   Rig r;
   give_inputs(r.net);
@@ -512,6 +550,27 @@ void test_inputs_events_refused() {
   ask_all(r);
   minutes(r, 2);
   CHECK(tries() >= 2 && tries() <= 3 && r.group(D).subscribed && r.logged("Den: subscribed and read again"));
+}
+
+// An event that comes after a newer one says nothing.
+void test_inputs_old_event() {
+  Rig r;
+  give_inputs(r.net);
+  boot_inputs(r);
+  auto event = [&](uint32_t seq, const std::string &name, const std::string &connected) {
+    send_event(r, D, "AudioIn", seq,
+               "<AudioInputName>" + name + "</AudioInputName><LineInConnected>" + connected + "</LineInConnected>");
+    r.step();
+  };
+  event(9, "New", "1");
+  CHECK(titles(r, K) == (Labels{"New", "Living & Dining"}));
+  event(8, "Old", "0");
+  CHECK(titles(r, K) == (Labels{"New", "Living & Dining"}));
+  event(10, "Newest", "0");
+  event(7, "Old", "1");
+  CHECK(titles(r, K) == (Labels{"Living & Dining"}));
+  event(11, "Last", "1");
+  CHECK(titles(r, K) == (Labels{"Last", "Living & Dining"}));
 }
 
 // "Not connected" goes with the events: nothing would say that the cable is back.

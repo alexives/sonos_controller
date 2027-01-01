@@ -2108,6 +2108,8 @@ bool Controller::handle_old_event_(const GenaEvent &ev) {
         this->layout_changed_(hh);
       return true;
     }
+    case Service::AUDIO_IN:
+      return true;  // a newer one said the name and the cable
     default:
       return false;  // it only says that there is something to read
   }

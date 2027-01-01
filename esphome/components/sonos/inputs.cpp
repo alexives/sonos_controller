@@ -279,13 +279,14 @@ void Controller::forget_input_(uint32_t uuid) {
   this->count_inputs_left_out_();
 }
 
-// It said that it is there: a silent one is asked at once.
+// It said that it is there: a silent one is asked at once. One that is in no
+// room list is not asked, and its `due` is the time to forget it.
 void Controller::input_speaker_answers_(const std::string &ip) {
   if (this->input_checks_.empty())
     return;
   const uint32_t number = ip_number(ip);
   for (InputCheck &c : this->input_checks_)
-    if (c.silent && c.ip == number)
+    if (c.listed && c.silent && c.ip == number)
       c.due = std::min(c.due, now_ms());
 }
 
@@ -296,7 +297,8 @@ void Controller::input_speaker_left_(const std::string &uuid) {
     return;
   c->silent = true;
   c->tries = 1;
-  c->due = now_ms() + RETRY_MS[0];
+  if (c->listed)
+    c->due = now_ms() + RETRY_MS[0];
   this->input_here_(*c);
 }
 

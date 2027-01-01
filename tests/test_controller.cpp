@@ -1172,7 +1172,8 @@ void test_old_event_last() {
 // Sends one event for a subscription of this speaker and steps until it is read.
 void send_event(Rig &r, const std::string &uuid, const std::string &service, uint32_t seq, const std::string &values) {
   std::string body = "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property>";
-  if (service == "ZoneGroupTopology" || service == "GroupRenderingControl" || service == "ContentDirectory")
+  if (service == "ZoneGroupTopology" || service == "GroupRenderingControl" || service == "ContentDirectory" ||
+      service == "AudioIn")
     body += values;
   else
     body += "<LastChange>" + xml_escape("<Event><InstanceID val=\"0\">" + values + "</InstanceID></Event>") + "</LastChange>";
@@ -5096,11 +5097,13 @@ const Test TESTS[] = {
     {"inputs_silent", test_inputs_silent},
     {"inputs_silent_gap", test_inputs_silent_gap},
     {"inputs_goodbye", test_inputs_goodbye},
+    {"inputs_not_listed", test_inputs_not_listed},
     {"inputs_bad_answer", test_inputs_bad_answer},
     {"inputs_room_lists", test_inputs_room_lists},
     {"inputs_other_system", test_inputs_other_system},
     {"inputs_events", test_inputs_events},
     {"inputs_events_refused", test_inputs_events_refused},
+    {"inputs_old_event", test_inputs_old_event},
     {"inputs_events_end", test_inputs_events_end},
     {"inputs_events_one_room", test_inputs_events_one_room},
     {"inputs_names", test_inputs_names},
