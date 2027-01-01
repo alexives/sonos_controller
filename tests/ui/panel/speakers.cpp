@@ -1,5 +1,9 @@
 #include "speakers.h"
 
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
 using namespace panel;
 
 void esphome::ui_test::add_speakers(fake::Network &net) {
@@ -21,13 +25,39 @@ void esphome::ui_test::add_speakers(fake::Network &net) {
     s.uri = "x-sonosapi-stream:s1";
     s.state = "PLAYING";
   });
-  // No pictures: see favorites_art_fails.
+  // No pictures: the tests that need them add their own.
   net.set_favorites(HOUSE, {{"FV:2/1", "Jazz radio", "x-sonosapi-stream:s1", "instantPlay", "", "Radio", ""},
                             {"FV:2/2", "Morning mix", "x-rincon-cpcontainer:mix", "instantPlay", "", "Playlist", ""},
                             {"FV:2/3", "News radio", "x-sonosapi-stream:s3", "instantPlay", "", "Radio", ""}});
+  // Each test runs in its own process. Those of inputs.cpp have speakers with
+  // a line-in or a TV, before the controller asks for them.
+  const char *env = getenv("UI_TEST");  // "src/panel/inputs.cpp:inputs_list", or only the name
+  std::string test = env != nullptr ? env : "";
+  test.erase(0, test.rfind(':') + 1);
+  if (test.rfind("inputs_", 0) != 0)
+    return;
+  net.with(K, [](fake::Speaker &s) { s.tv = true; });
+  net.with(D, [](fake::Speaker &s) {
+    s.line_in = true;
+    s.input_name = "Turntable";
+  });
+  for (const auto &uuid : {O, S})
+    net.with(uuid, [](fake::Speaker &s) { s.line_in = true; });
+  if (test != "inputs_large_home")
+    return;
+  for (int i = 10; i < 38; i++) {
+    const std::string n = std::to_string(i);
+    net.add("RINCON_X" + n, "10.0.2." + n, "Room " + n, HOUSE).line_in = true;
+  }
 }
 
 namespace panel {
+
+void settle() {
+  // real time: not looked at yet
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  t->on_main([] {});
+}
 
 bool see(const std::string &text) {
   return t->until([&] { return t->shown(text) >= 1; });

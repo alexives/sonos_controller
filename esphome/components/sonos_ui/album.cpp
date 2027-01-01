@@ -197,8 +197,9 @@ void AlbumFetcher::run_() {
       return;
     }
     serializeJson(r["zoneID"], zone_json);
-    access_token = r["anonymousPublicAccess"]["token"].as<std::string>();
-    partition = r["anonymousPublicAccess"]["databasePartition"].as<std::string>();
+    // Not as<std::string>(): that gives "null" for a field that is not there.
+    access_token = r["anonymousPublicAccess"]["token"] | "";
+    partition = r["anonymousPublicAccess"]["databasePartition"] | "";
   }
   if (partition.empty() || access_token.empty()) {
     error = "Album is not public";

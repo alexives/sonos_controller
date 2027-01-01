@@ -1,5 +1,5 @@
-"""Test version of wifi for the host platform, which has none. The UI only asks
-if the setup AP is on, and for its name and password."""
+"""Test version of wifi for the host platform, which has none. A test sets its
+state: see wifi_component.h."""
 
 import esphome.codegen as cg
 import esphome.config_validation as cv

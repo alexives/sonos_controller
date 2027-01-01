@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #include "esphome/components/network/util.h"
@@ -24,6 +25,8 @@ static const uint32_t RETURN_MS = 8000, QR_MS = 60000, NUMBER_MS = 1500, NOTE_MS
 // How long the volume that the ring asked for shows in place of the one that
 // the speaker reports: its events come up to a second late.
 static const uint32_t ASKED_MS = 2500;
+// How long the old song stays while the state of a new group is read.
+static const uint32_t READING_MS = 5000;
 // Favorites art loads only this long after the last input.
 static const uint32_t IN_USE_MS = 30000;
 static const int VOLUME_STEP = 2, SWIPE_PX = 20, SNOOZE_MINUTES = 9;
@@ -39,6 +42,7 @@ static const int VOLUME_STEP = 2, SWIPE_PX = 20, SNOOZE_MINUTES = 9;
 #define ICON_LINE_IN "\U000F0025"
 #define ICON_SPEAKER "\U000F04C3"
 #define ICON_CLOSE "\U000F0156"
+#define ICON_UPDATE "\U000F06B0"
 
 // ---------------------------------------------------------------- helpers
 
@@ -124,6 +128,18 @@ static uint32_t hsl(float h, float s, float l) {
   return (ch(r) << 16) | (ch(g) << 8) | ch(b);
 }
 
+// A name or password in a WiFi QR code: these signs end a field there unless
+// a backslash comes before them.
+static std::string qr_escape(const std::string &s) {
+  std::string out;
+  for (char c : s) {
+    if (strchr("\\;,:\"", c) != nullptr)
+      out += '\\';
+    out += c;
+  }
+  return out;
+}
+
 // "Upstairs Bedroom" + " + 2" -> "Upstairs… + 2": the end always shows.
 static std::string fit(const std::string &name, const std::string &end, const lv_font_t *f, int width) {
   auto wide = [&](const std::string &s) {
@@ -135,11 +151,13 @@ static std::string fit(const std::string &name, const std::string &end, const lv
     return name + end;
   std::string cut = name;
   do {
-    cut.pop_back();
-    while (!cut.empty() && (cut.back() == ' ' || ((uint8_t) cut.back() & 0xC0) == 0x80))
+    // One character: the bytes that follow its first one, then that one.
+    while (!cut.empty() && ((uint8_t) cut.back() & 0xC0) == 0x80)
       cut.pop_back();
-    if (!cut.empty() && (uint8_t) cut.back() >= 0xC0)
-      cut.pop_back();  // the first byte of a character that lost its rest
+    if (!cut.empty())
+      cut.pop_back();
+    while (!cut.empty() && cut.back() == ' ')
+      cut.pop_back();
   } while (!cut.empty() && wide(cut + "\u2026" + end));
   return cut + "\u2026" + end;
 }
@@ -342,26 +360,25 @@ std::string SonosDialUi::room_id_() const {
 }
 
 void SonosDialUi::read_state_() {
-  const core::State s = this->sonos_->snapshot();
+  const core::RoomView s = this->sonos_->controller().view(this->room_id_());
   View v;
-  const core::RoomState *room = s.room(this->room_id_());
-  const core::GroupState *g = room != nullptr ? s.group_of_room(room->uuid) : nullptr;
-  if (g != nullptr) {
+  v.not_found = !s.found && s.not_found;
+  if (s.found) {
+    const core::RoomState *room = &s.room;
+    const core::GroupInfo *g = &s.group;
     v.room = room->uuid;
     v.label = room->label;
     v.coordinator = g->coordinator;
-    v.room_volume = room->fixed_volume || !room->volume_available ? -1 : room->volume;
-    v.group_volume = g->group_volume_changeable ? g->group_volume : -1;
-    for (const auto &m : g->members) {
-      const core::RoomState *r = s.room(m);
-      v.members += r != nullptr && !r->hidden;
-    }
+    v.room_fixed = room->fixed_volume || !room->volume_available;
+    v.room_volume = v.room_fixed ? -1 : room->volume;
+    v.group_fixed = !g->group_volume_changeable;
+    v.group_volume = v.group_fixed ? -1 : g->group_volume;
+    v.members = s.members;
     v.playing = g->play_state == core::PlayState::PLAYING || g->play_state == core::PlayState::TRANSITIONING;
     v.can_pause = g->actions.pause;
     v.can_next = g->actions.next;
     v.can_previous = g->actions.previous;
-    const core::RoomState *lead = s.room(g->coordinator);
-    if (!room->online || (lead != nullptr && !lead->online)) {
+    if (!room->online || !s.coordinator_online) {
       v.kind = View::OFFLINE;
       v.playing = false;
     } else if (g->source == core::Source::NONE || (!v.playing && g->title.empty() && g->station.empty())) {
@@ -381,6 +398,24 @@ void SonosDialUi::read_state_() {
       v.title = g->title.empty() ? g->station : g->title;
       v.sub = !g->artist.empty() ? g->artist : g->station != v.title ? g->station : g->album;
       v.art_url = g->art_url;
+    }
+    // Only what is on the screen stays; every control waits for the new group.
+    // A room that plays what another one plays is in that group a moment later.
+    const View &old = this->view_;
+    const bool unread = g->play_state == core::PlayState::UNKNOWN || g->av_transport_uri.rfind("x-rincon:", 0) == 0;
+    if (unread && v.kind != View::OFFLINE && old.room == v.room && old.kind != View::OFFLINE) {
+      if (this->reading_since_ == 0)
+        this->reading_since_ = std::max<uint32_t>(millis(), 1);
+      if (millis() - this->reading_since_ < READING_MS) {
+        v.reading = true;
+        v.kind = old.kind;
+        v.title = old.title;
+        v.sub = old.sub;
+        v.art_url = old.art_url;
+        v.playing = old.playing;
+      }
+    } else {
+      this->reading_since_ = 0;
     }
     v.alarm = g->alarm_running && !g->snooze_running;
     if (v.alarm) {
@@ -418,24 +453,40 @@ void SonosDialUi::read_state_() {
   if (v.members < 2 || v.coordinator != this->view_.coordinator)
     this->other_target_ = false;
   this->view_ = std::move(v);
+  if (this->asked_volume_ >= 0 && this->asked_for_ != this->target_())
+    this->asked_volume_ = -1;
 
   this->fav_list_ = s.favorites;
+  this->favs_more_ = s.favorites_more;
+  this->favs_short_ = s.list_short;
   this->favs_.clear();
-  std::string household = room != nullptr ? room->household_id : "";
+  const std::string &household = s.room.household_id;
   std::vector<std::string> urls;
   uint32_t hash = 0;
   for (const auto &f : this->fav_list_) {
     if (f.household_id != household || this->settings_->favorite_hidden(f.uri))
       continue;
-    this->favs_.push_back(&f);
-    urls.push_back(f.album_art_uri);
-    hash = hash * 31 + fnv1a_hash(f.album_art_uri.c_str()) + 1;
+    this->favs_.push_back({&f, nullptr, false});
+  }
+  for (const auto &input : s.inputs)
+    if (!this->settings_->favorite_hidden(input.uri()))
+      this->favs_.push_back(input);
+  this->settings_->order_favorites(this->favs_);
+  for (const auto &row : this->favs_) {
+    if (row.favorite == nullptr)
+      continue;  // an icon
+    urls.push_back(row.favorite->album_art_uri);
+    hash = hash * 31 + fnv1a_hash(row.favorite->album_art_uri.c_str()) + 1;
+  }
+  if (this->favorite_art_off_) {
+    urls.clear();  // those in the flash still show
+    hash = 0;
   }
   if (hash != this->favs_hash_) {
     this->favs_hash_ = hash;
     this->art_->set_favorites(std::move(urls));
   }
-  this->index_ = std::min(this->index_, this->favorite_count_() - 1);
+  this->keep_selected_();
   this->art_->set_home(this->view_.art_url);
 }
 
@@ -448,6 +499,9 @@ Screen SonosDialUi::pick_screen_() const {
   if (this->demo_ == "noroom")
     return Screen::CHOOSE_ROOM;
 #endif
+  // Nothing else works during an install: the Sonos task waits for it.
+  if (this->update_percent_() >= 0)
+    return Screen::MESSAGE;
   const uint32_t now = millis();
   if (this->offline_since_ != 0) {
     auto *wifi = wifi::global_wifi_component;
@@ -471,6 +525,41 @@ Screen SonosDialUi::pick_screen_() const {
   return Screen::HOME;
 }
 
+// Two systems can use the same id for a favorite.
+static std::string row_key(const core::FavoriteRow &row) {
+  return (row.favorite != nullptr ? row.favorite->household_id : "") + " " + row.id();
+}
+
+void SonosDialUi::select_(int index) {
+  const int n = this->favorite_count_();
+  this->index_ = (index % n + n) % n;
+  this->selected_ = this->index_ == n - 1 ? "" : row_key(this->favs_[this->index_]);
+}
+
+// The list changed: the same favorite stays under the finger, at its new place.
+// If it is gone, the next one shows. While a part of the list is missing for
+// lack of RAM, the next one shows too, but the favorite comes back with its part.
+void SonosDialUi::keep_selected_() {
+  const int settings = this->favorite_count_() - 1;
+  this->index_ = std::min(this->index_, settings);
+  if (this->selected_.empty()) {
+    this->index_ = settings;
+    return;
+  }
+  for (int i = 0; i < settings; i++)
+    if (row_key(this->favs_[i]) == this->selected_) {
+      this->index_ = i;
+      return;
+    }
+  if (settings > 0 && !this->favs_short_)
+    this->select_(this->index_);
+}
+
+// Whose volume the ring sets.
+std::string SonosDialUi::target_() const {
+  return this->group_target_() ? this->view_.coordinator + " " + std::to_string(this->view_.members) : this->view_.room;
+}
+
 bool SonosDialUi::group_target_() const {
   return this->view_.members > 1 && this->settings_->ring_group() != this->other_target_;
 }
@@ -479,6 +568,29 @@ int SonosDialUi::volume_() const {
   if (this->asked_volume_ >= 0)
     return this->asked_volume_;
   return this->group_target_() ? this->view_.group_volume : this->view_.room_volume;
+}
+
+// What the controller gives up for lack of RAM, and takes back later. The
+// pictures are the first two steps.
+void SonosDialUi::check_memory_() {
+  auto &ctl = this->sonos_->controller();
+  ctl.set_picture_loads(this->art_->loading());
+  const core::GiveUp up = ctl.given_up();
+  const bool art = up >= core::GiveUp::ALBUM_ART, favorites = up >= core::GiveUp::FAVORITE_ART;
+  if (art != this->art_off_) {
+    this->art_off_ = art;
+    if (art) {
+      // The tile first: the picture goes away.
+      show(this->h_.image, false);
+      show(this->h_.tile, true);
+    }
+    this->art_->set_home_off(art);
+    this->redraw_ = true;
+  }
+  if (favorites != this->favorite_art_off_) {
+    this->favorite_art_off_ = favorites;
+    this->stale_ = true;
+  }
 }
 
 void SonosDialUi::loop() {
@@ -510,16 +622,26 @@ void SonosDialUi::loop() {
     this->asked_volume_ = -1;
     this->redraw_ = true;
   }
+  this->check_memory_();
   if (this->note_until_ != 0 && (int32_t) (now - this->note_until_) >= 0) {
     this->note_until_ = 0;
     this->redraw_ = true;
   }
   if (this->in_use_ && quiet >= IN_USE_MS) {
     this->in_use_ = false;
-    this->art_->set_in_use(false);
+  }
+  // A download holds the Sonos task: between two of them it gets only one step
+  // of a full read done.
+  const bool art_waits = this->in_use_ || this->sonos_->controller().busy();
+  if (art_waits != this->art_waits_) {
+    this->art_waits_ = art_waits;
+    this->art_->set_in_use(art_waits);
   }
 
-  // The state is a copy of 10 KB or more: not more than 5 times a second.
+  if (this->view_.reading && now - this->reading_since_ >= READING_MS)
+    this->stale_ = true;
+
+  // Not more than 5 times a second, also when every speaker reports something.
   if (this->stale_ && now - this->last_read_ >= 200) {
     this->stale_ = false;
     this->last_read_ = now;
@@ -572,7 +694,8 @@ void SonosDialUi::render_() {
   show(this->message_, s == Screen::MESSAGE);
   show(this->alarm_, s == Screen::ALARM);
   show(this->idle_, s == Screen::IDLE);
-  this->set_dim_(s == Screen::IDLE);
+  // An install at night does not light up the room.
+  this->set_dim_(s == Screen::IDLE || (this->dimmed_ && this->update_percent_() >= 0));
 }
 
 // A picture, or without one a colored tile with an icon. An empty
@@ -668,9 +791,10 @@ void SonosDialUi::render_favorites_() {
       this->set_tile_(t.box, t.image, t.icon, nullptr, ICON_COG, 0);
       return;
     }
-    const core::Favorite *f = this->favs_[i];
-    this->set_tile_(t.box, t.image, t.icon, this->art_->favorite(f->album_art_uri), ICON_MUSIC,
-                    fnv1a_hash(f->title.c_str()) | 1);
+    const core::FavoriteRow &f = this->favs_[i];
+    const bool input = f.favorite == nullptr;
+    this->set_tile_(t.box, t.image, t.icon, input ? nullptr : this->art_->favorite(f.favorite->album_art_uri),
+                    !input ? ICON_MUSIC : f.tv ? ICON_TV : ICON_LINE_IN, fnv1a_hash(f.title().c_str()) | 1);
   };
   put(this->f_now_, this->index_);
   put(this->f_prev_, this->index_ - 1);
@@ -681,8 +805,9 @@ void SonosDialUi::render_favorites_() {
       show(t->box, false);
       show(t->image, false);
     }
-  set_text(this->f_name_, this->index_ == n - 1 ? "Settings" : this->favs_[this->index_]->title);
-  set_text(this->f_count_, std::to_string(this->index_ + 1) + " of " + std::to_string(n));
+  set_text(this->f_name_, this->index_ == n - 1 ? "Settings" : this->favs_[this->index_].title());
+  set_text(this->f_count_, std::to_string(this->index_ + 1) + " of " + std::to_string(n) +
+                               (this->favs_more_ > 0 ? "+" : ""));
 }
 
 void SonosDialUi::render_qr_(Screen s) {
@@ -694,7 +819,8 @@ void SonosDialUi::render_qr_(Screen s) {
       return;
     const auto ap = wifi->get_ap();
     const std::string pass = ap.get_password().str();
-    code = std::string("WIFI:T:") + (pass.empty() ? "nopass" : "WPA") + ";S:" + ap.get_ssid().str() + ";P:" + pass + ";;";
+    code = std::string("WIFI:T:") + (pass.empty() ? "nopass" : "WPA") + ";S:" + qr_escape(ap.get_ssid().str()) +
+           ";P:" + qr_escape(pass) + ";;";
     set_text(this->q_text_, "Scan to set\nup the WiFi");
   } else {
     const std::string ip = ip_text();
@@ -717,7 +843,12 @@ void SonosDialUi::render_message_() {
   const char *icon = ICON_CLOSE;
   uint32_t color = CORAL;
   std::string title, sub = "Trying again";
-  if (this->offline_since_ != 0 && !this->was_online_) {
+  if (const int percent = this->update_percent_(); percent >= 0) {
+    icon = ICON_UPDATE;
+    color = YELLOW;
+    title = "Updating " + std::to_string(percent) + "%";
+    sub = "Keep it plugged in";
+  } else if (this->offline_since_ != 0 && !this->was_online_) {
     icon = ICON_SPEAKER;
     color = YELLOW;
     title = "Sonos Dial";
@@ -725,6 +856,10 @@ void SonosDialUi::render_message_() {
   } else if (this->offline_since_ != 0) {
     icon = ICON_WIFI_OFF;
     title = "No WiFi";
+  } else if (this->view_.kind == View::NO_ROOM && this->view_.not_found) {
+    icon = ICON_SPEAKER;
+    title = "Room not found";
+    sub = "Swipe up for settings";
   } else if (this->view_.kind == View::NO_ROOM) {
     icon = ICON_SPEAKER;
     color = YELLOW;
@@ -733,13 +868,18 @@ void SonosDialUi::render_message_() {
   } else {
     title = this->view_.label + " is offline";
   }
+  // The title takes two lines with a long room name.
+  lv_point_t p;
+  lv_text_get_size(&p, title.c_str(), this->f_("f20s"), 0, 0, 200, LV_TEXT_FLAG_NONE);
+  if (p.y > 2 * lv_font_get_line_height(this->f_("f20s"))) {
+    // Only a room name is this long. Cut off, it would hide what is wrong.
+    title = this->view_.label;
+    sub = "Offline, trying again";
+  }
   set_text(this->m_icon_, icon);
   set_fill(this->m_circle_, color, color);
   set_text(this->m_title_, title);
   set_text(this->m_text_, sub);
-  // Under the title, which takes two lines with a long room name.
-  lv_point_t p;
-  lv_text_get_size(&p, title.c_str(), this->f_("f20s"), 0, 0, 200, LV_TEXT_FLAG_NONE);
   const int y = p.y > 30 ? 180 : 156;
   if (lv_obj_get_style_y(this->m_text_, LV_PART_MAIN) != y)
     lv_obj_set_y(this->m_text_, y);
@@ -781,8 +921,9 @@ void SonosDialUi::set_dim_(bool dim) {
 void SonosDialUi::input_() {
   this->last_input_ = millis();
   this->redraw_ = true;
-  if (!this->in_use_) {
-    this->in_use_ = true;
+  this->in_use_ = true;
+  if (!this->art_waits_) {
+    this->art_waits_ = true;
     this->art_->set_in_use(true);
   }
 }
@@ -810,22 +951,24 @@ bool SonosDialUi::may_send_(const char *what) {
 }
 
 void SonosDialUi::turn(int steps) {
+  if (this->update_percent_() >= 0)
+    return;
   const Screen s = this->pick_screen_();
   this->input_();
   if (s == Screen::FAVORITES) {
-    const int n = this->favorite_count_();
-    this->index_ = ((this->index_ + steps) % n + n) % n;
+    this->select_(this->index_ + steps);
     return;
   }
   if (s != Screen::HOME && s != Screen::IDLE)
     return;
   const int from = this->volume_();
+  const bool group = this->group_target_();
   if (from < 0) {
-    this->note_("The volume is fixed");
-    return;
+    if (group ? this->view_.group_fixed : this->view_.room_fixed)
+      this->note_("The volume is fixed");
+    return;  // or the speaker did not say it yet
   }
   const uint32_t now = millis();
-  const bool group = this->group_target_();
   // A volume that is above the maximum already (set in the Sonos app) stays
   // until the ring turns it down.
   const int top = std::max<int>(from, this->settings_->max_volume());
@@ -834,6 +977,7 @@ void SonosDialUi::turn(int steps) {
     this->note_("Maximum volume");
   const bool first = this->asked_volume_ < 0;
   this->asked_volume_ = to;
+  this->asked_for_ = this->target_();
   this->turned_at_ = now;
   this->number_ = true;
   if (to == from || !this->may_send_(group ? "group volume" : "room volume"))
@@ -850,6 +994,8 @@ void SonosDialUi::turn(int steps) {
 }
 
 void SonosDialUi::press() {
+  if (this->update_percent_() >= 0)
+    return;
   const Screen s = this->pick_screen_();
   ESP_LOGD(TAG, "Press on screen %d, %s", (int) s, this->view_.playing ? "playing" : "not playing");
   this->input_();
@@ -877,6 +1023,8 @@ void SonosDialUi::press() {
 }
 
 void SonosDialUi::swipe(Swipe dir) {
+  if (this->update_percent_() >= 0)
+    return;
   const Screen s = this->pick_screen_();
   this->input_();
   if (s == Screen::FAVORITES || s == Screen::QR) {
@@ -886,13 +1034,15 @@ void SonosDialUi::swipe(Swipe dir) {
   }
   if (dir == Swipe::UP && (s == Screen::HOME || s == Screen::IDLE || (s == Screen::MESSAGE && this->offline_since_ == 0))) {
     // From a message too: Settings is in this list.
-    this->index_ = 0;
+    this->select_(0);
     this->go_(Screen::FAVORITES);
     return;
   }
   if (s != Screen::HOME || (dir != Swipe::LEFT && dir != Swipe::RIGHT))
     return;
   this->number_ = false;
+  if (this->view_.reading)
+    return;
   const bool next = dir == Swipe::LEFT;
   if (next ? !this->view_.can_next : !this->view_.can_previous) {
     this->note_("Cannot skip here");
@@ -905,6 +1055,8 @@ void SonosDialUi::swipe(Swipe dir) {
 }
 
 void SonosDialUi::tap(int x, int y) {
+  if (this->update_percent_() >= 0)
+    return;
   const Screen s = this->pick_screen_();
   this->input_();
   auto in = [x, y](int left, int top, int w, int h) { return x >= left && x < left + w && y >= top && y < top + h; };
@@ -945,8 +1097,10 @@ void SonosDialUi::touch_event(lv_event_code_t code) {
 
 void SonosDialUi::toggle_play_() {
   const View &v = this->view_;
+  if (v.reading)
+    return;
   if (v.kind == View::NOTHING) {
-    this->index_ = 0;
+    this->select_(0);
     this->go_(Screen::FAVORITES);
     return;
   }
@@ -960,13 +1114,13 @@ void SonosDialUi::toggle_play_() {
 }
 
 void SonosDialUi::play_favorite_() {
-  const core::Favorite *f = this->favs_[this->index_];
+  const core::FavoriteRow f = this->favs_[this->index_];
   this->go_(Screen::HOME);
   if (this->view_.kind == View::NO_ROOM || this->view_.kind == View::OFFLINE)
     return;
-  this->note_("Starting " + f->title);
+  this->note_("Starting " + f.title());
   if (this->may_send_("play favorite"))
-    this->sonos_->controller().play_favorite(this->view_.coordinator, f->id);
+    this->sonos_->controller().play_favorite(this->view_.coordinator, f.id());
 }
 
 void SonosDialUi::snooze_() {
@@ -1042,23 +1196,36 @@ void SonosDialUi::run_debug_() {
       this->stale_ = true;
     } else if (k == "room") {
       this->debug_room_.clear();
-      const core::State s = this->sonos_->snapshot();
-      for (const auto &r : s.rooms)
-        if (r.label == v)
-          this->debug_room_ = r.uuid;
+      this->debug_label_ = v;
+      this->sonos_->controller().follow_room(this->settings_->default_room());
       this->stale_ = true;
     } else if (k == "max") {
-      this->settings_->set_max_volume(atoi(v.c_str()));  // saved
+      // Saved. It takes a byte: more than that must not wrap to a lower number.
+      this->settings_->set_max_volume(std::min(strtoul(v.c_str(), nullptr, 10), 255UL));
     } else if (k == "turn") {
       this->turn(atoi(v.c_str()));
     } else if (k == "press") {
       this->press();
     } else if (k == "swipe") {
-      this->swipe(v == "up" ? Swipe::UP : v == "down" ? Swipe::DOWN : v == "left" ? Swipe::LEFT : Swipe::RIGHT);
+      if (v == "up" || v == "down" || v == "left" || v == "right")
+        this->swipe(v == "up" ? Swipe::UP : v == "down" ? Swipe::DOWN : v == "left" ? Swipe::LEFT : Swipe::RIGHT);
     } else if (k == "tap" && sscanf(v.c_str(), "%d,%d", &x, &y) == 2) {
       this->tap(x, y);
     }
   }
+  if (!this->debug_label_.empty()) {
+    // The Dial knows the other rooms only while it is asked for them.
+    const auto choices = this->sonos_->controller().room_choices();
+    if (choices.known) {
+      for (const auto &r : choices.rooms)
+        if (r.label == this->debug_label_)
+          this->debug_room_ = r.uuid;
+      this->debug_label_.clear();
+      this->stale_ = true;
+    }
+  }
+  if (!this->debug_room_.empty())
+    this->sonos_->controller().follow_room(this->debug_room_);  // the settings page can have changed it
   if (this->shot_y_ >= 0 && this->shot_rows_ == 0) {
     const int top = this->shot_y_;
     lv_area_t area{0, top, 239, top + SHOT_ROWS - 1};

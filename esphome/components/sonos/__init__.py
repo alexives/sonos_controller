@@ -16,6 +16,7 @@ DEPENDENCIES = ["network"]
 
 CONF_DISCOVERY_INTERVAL = "discovery_interval"
 CONF_EVENT_PORT = "event_port"
+CONF_MAX_ROOMS = "max_rooms"
 CONF_POLL_INTERVAL = "poll_interval"
 CONF_TASK_STACK_SIZE = "task_stack_size"
 CONF_OFFLINE_AFTER = "offline_after"
@@ -49,6 +50,9 @@ CONFIG_SCHEMA = cv.Schema(
         ): cv.positive_time_period_milliseconds,
         # Port of the NOTIFY server that receives UPnP events.
         cv.Optional(CONF_EVENT_PORT, default=1401): cv.port,
+        # The rooms of all Sonos systems that are on. With more, the second
+        # system starts as off. One system never has more than 32.
+        cv.Optional(CONF_MAX_ROOMS, default=32): cv.int_range(min=1, max=64),
         # State poll for groups whose event subscription failed.
         cv.Optional(
             CONF_POLL_INTERVAL, default="10s"
@@ -78,6 +82,7 @@ async def to_code(config):
     await cg.register_component(var, config)
     cg.add(var.set_discovery_interval(config[CONF_DISCOVERY_INTERVAL]))
     cg.add(var.set_event_port(config[CONF_EVENT_PORT]))
+    cg.add(var.set_max_rooms(config[CONF_MAX_ROOMS]))
     cg.add(var.set_poll_interval(config[CONF_POLL_INTERVAL]))
     cg.add(var.set_offline_after(config[CONF_OFFLINE_AFTER]))
     cg.add(var.set_task_stack_size(config[CONF_TASK_STACK_SIZE]))

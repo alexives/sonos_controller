@@ -172,8 +172,9 @@ std::string xml_unescape(std::string_view s) {
       out += c;
       continue;
     }
-    size_t semi = s.find(';', i);
-    if (semi == std::string_view::npos || semi - i > 10) {
+    // The ; of an entity is at most 10 places after the &.
+    size_t semi = s.substr(0, i + 11).find(';', i);
+    if (semi == std::string_view::npos) {
       out += c;
       continue;
     }
@@ -276,13 +277,12 @@ std::string xml_text(std::string_view doc, std::string_view name) {
   return xml_first(doc, name, e) ? e.text() : std::string();
 }
 
-std::vector<XmlElement> xml_children(std::string_view doc) {
-  std::vector<XmlElement> out;
-  size_t i = 0;
+bool xml_next_child(std::string_view doc, XmlElement &out, size_t &pos) {
+  size_t i = pos;
   while (true) {
     size_t lt = doc.find('<', i);
     if (lt == std::string_view::npos)
-      break;
+      return false;
     if (size_t s = skip_special(doc, lt)) {
       i = s;
       continue;
@@ -293,22 +293,29 @@ std::vector<XmlElement> xml_children(std::string_view doc) {
     }
     Tag t;
     if (!parse_start_tag(doc, lt, t))
-      break;
-    XmlElement e;
-    e.name = std::string(local_name(t.qname));
-    parse_attrs(doc.substr(t.attrs_begin, t.attrs_end - t.attrs_begin), e.attrs);
+      return false;
+    out = XmlElement{};
+    out.name = std::string(local_name(t.qname));
+    parse_attrs(doc.substr(t.attrs_begin, t.attrs_end - t.attrs_begin), out.attrs);
     if (t.self_closing) {
-      i = t.end;
+      pos = t.end;
     } else {
       size_t close_end = 0;
       size_t close = find_close(doc, t.end, t.qname, close_end);
       if (close == std::string_view::npos)
-        break;
-      e.inner = doc.substr(t.end, close - t.end);
-      i = close_end;
+        return false;
+      out.inner = doc.substr(t.end, close - t.end);
+      pos = close_end;
     }
-    out.push_back(std::move(e));
+    return true;
   }
+}
+
+std::vector<XmlElement> xml_children(std::string_view doc) {
+  std::vector<XmlElement> out;
+  XmlElement e;
+  for (size_t pos = 0; xml_next_child(doc, e, pos);)
+    out.push_back(std::move(e));
   return out;
 }
 

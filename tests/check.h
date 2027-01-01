@@ -33,6 +33,7 @@ struct Test {
 };
 
 // Runs every test, or those with `only` in the name.
+// real time: how long each test takes, for the one who reads it
 template<class Tests> int run_tests(const Tests &tests, const char *only) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   for (const Test &t : tests) {

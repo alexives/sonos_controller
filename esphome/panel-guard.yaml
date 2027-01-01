@@ -1,0 +1,35 @@
+# A TEST build for the Panel and real speakers: sonos-panel.yaml that sends
+# commands only to the speakers on a list. It reads the state of all of them.
+#
+#   esphome -s guard_speakers <ID>@<address>,<ID>@<address> \
+#     -s guard_keep_queue <ID> run panel-guard.yaml
+#
+# The ID is RINCON_ and more, from http://<address>:1400/status/zp.
+# guard_keep_queue has the IDs of the speakers whose queue and source must stay,
+# or "none". With no list, or a fault in one, it sends no command at all; the log
+# says why. Never write a list in this file: the repository is public.
+#
+# It refuses, for every speaker: Group all, volume above 1, mute off, group
+# volume, and an action that it does not know. A refused command shows on the
+# screen as one that failed, and the log has "refused by the speaker guard".
+#
+# It keeps the settings of the Panel. Put the normal build back after the test.
+substitutions:
+  guard_speakers: ""
+  guard_keep_queue: ""
+
+packages:
+  panel: !include sonos-panel.yaml
+
+esphome:
+  build_path: build/panel-guard
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [speaker_guard]
+
+speaker_guard:
+  speakers: "${guard_speakers}"
+  keep_queue: "${guard_keep_queue}"

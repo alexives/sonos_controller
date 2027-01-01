@@ -3,9 +3,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <string>
 #include <vector>
+
+#include "http.h"
 
 namespace sonos_core {
 
@@ -54,9 +57,46 @@ struct SsdpPlayer {
 // that are not a ZonePlayer.
 void parse_ssdp_reply(const std::string &msg, const std::string &from, std::list<SsdpPlayer> &found);
 
+// The players in the replies, merged by IP.
+std::vector<DiscoveredPlayer> ssdp_players(const std::list<SsdpPlayer> &found);
+
 // Sends SSDP M-SEARCH for urn:schemas-upnp-org:device:ZonePlayer:1 (twice)
 // and collects replies for `timeout_ms`.
 std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error = nullptr);
+
+// One search in parts, so that the caller can do other work in between.
+class PlayerSearch {
+ public:
+  enum class How : uint8_t { MDNS, SSDP };
+
+  PlayerSearch() = default;
+  PlayerSearch(const PlayerSearch &) = delete;
+  PlayerSearch &operator=(const PlayerSearch &) = delete;
+  ~PlayerSearch() { this->stop(); }
+
+  // Sends the question; the second time after a part of `timeout_ms`. A search
+  // that runs already ends. Returns false if no socket opens.
+  bool start(How how, int timeout_ms, std::string *error = nullptr);
+  bool running() const { return this->fd_ >= 0; }
+  How how() const { return this->how_; }
+  // Collects answers for `wait_ms` at most. Returns true when the search is
+  // over. Only the time in here counts for its `timeout_ms`: while the caller
+  // does other work, the system keeps only a few answers.
+  bool receive(int wait_ms);
+  // The players so far, merged by IP. Ends the search and frees its memory.
+  std::vector<DiscoveredPlayer> take();
+  void stop();
+
+ private:
+  void ask_();
+
+  How how_ = How::MDNS;
+  int fd_ = -1;
+  int64_t left_ms_ = 0;       // of `timeout_ms`
+  int64_t ask_at_left_ = -1;  // asks again when only this much is left; -1: it did
+  std::list<MdnsInstance> mdns_;
+  std::list<SsdpPlayer> ssdp_;
+};
 
 // mDNS, then SSDP if mDNS found nothing. Merged by IP.
 std::vector<DiscoveredPlayer> discover(int timeout_ms, std::string *error = nullptr);
@@ -79,11 +119,14 @@ class SsdpListener {
   bool start(std::string *error = nullptr);
   void stop();
   bool running() const { return this->fd_ >= 0; }
-  // Reads the waiting messages (no wait) and calls `on_notify` for each.
+  // Reads the waiting messages (no wait), MAX_MESSAGES at most, and calls
+  // `on_notify` for each. The rest waits for the next call: messages can arrive
+  // as fast as they are read. A chip queues far fewer than this.
+  static constexpr int MAX_MESSAGES = 32;
   template<typename F> void poll(F on_notify) {
     std::string msg;
     SsdpNotify n;
-    while (this->read_(msg))
+    for (int i = 0; i < MAX_MESSAGES && this->read_(msg); i++)
       if (parse_ssdp_notify(msg, n))
         on_notify(n);
   }
@@ -92,6 +135,22 @@ class SsdpListener {
   bool read_(std::string &msg);
   int fd_ = -1;
 };
+
+#ifdef SONOS_TEST_HOOKS
+// Tests send each search to a socket on this computer. The function changes
+// the address and the port that a search goes to, or the group and the port of
+// the listener, which then joins the group on the loopback interface only. An
+// empty function takes it away.
+using UdpRoute = std::function<void(std::string &host, uint16_t &port)>;
+void set_udp_route_for_test(UdpRoute route);
+#ifndef ESP_PLATFORM
+// Takes the place of each wait for an answer to a search: whether one is there
+// within the time. With clock_for_test, a test moves the time by hand. An empty
+// function takes it away. Not in the firmware.
+using UdpWait = std::function<bool(int fd, int64_t ms)>;
+void set_udp_wait_for_test(UdpWait wait);
+#endif
+#endif
 
 struct DeviceInfo {
   std::string ip;
@@ -108,5 +167,7 @@ struct DeviceInfo {
 bool parse_device_description(const std::string &xml, DeviceInfo &info);
 // Fetches and parses /xml/device_description.xml from `ip`.
 bool read_device_info(const std::string &ip, DeviceInfo &info, std::string *error = nullptr);
+// Only the uuid, from the start of the same file: works with little RAM.
+bool read_speaker_uuid(const std::string &ip, std::string &uuid, std::string *error = nullptr);
 
 }  // namespace sonos_core

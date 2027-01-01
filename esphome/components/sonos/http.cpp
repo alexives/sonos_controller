@@ -13,15 +13,18 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#ifdef ESP_PLATFORM
-#include <esp_heap_caps.h>
-#endif
+#include "memory.h"
 
 namespace sonos_core {
 
 namespace {
 
 constexpr size_t MAX_HEADERS = 64;
+// Connections that wait for poll(). On the chip each one can hold 5.7 KB of
+// data, and lwIP resets a connection when more than 6 wait
+// (CONFIG_LWIP_TCP_ACCEPTMBOX_SIZE). It ignores one over this number, and the
+// sender tries again.
+constexpr int EVENT_QUEUE = 4;
 
 std::string lower(std::string s) {
   for (auto &c : s)
@@ -98,10 +101,66 @@ bool connect_timeout(int fd, const sockaddr_in &addr, int timeout_ms) {
   return true;
 }
 
-// The real time: not now_ms(), which a test can stop.
+#ifndef ESP_PLATFORM
+HttpTime *g_time = nullptr;
+#endif
+
+// The real time: not now_ms(), which stands still in many tests while data
+// arrives in real time. Tests of this file set an HttpTime.
 int64_t steady_ms() {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->now_ms();
+#endif
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// recv() that waits `wait_ms` at most. `set_ms`: the limit that the socket has.
+ssize_t receive(int fd, char *buf, size_t size, int wait_ms, int &set_ms) {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->receive(fd, buf, size, wait_ms);
+#endif
+  if (wait_ms != set_ms) {
+    timeval tv{};
+    tv.tv_sec = wait_ms / 1000;
+    tv.tv_usec = (wait_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    set_ms = wait_ms;
+  }
+  return ::recv(fd, buf, size, 0);
+}
+
+bool wait_readable(int fd, int wait_ms) {
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(fd, &rfds);
+  timeval tv{wait_ms / 1000, (wait_ms % 1000) * 1000};
+  return select(fd + 1, &rfds, nullptr, nullptr, &tv) > 0;
+}
+
+// Whether a connection to the listening socket `fd` comes within `wait_ms`.
+bool wait_for_connection(int fd, int wait_ms) {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->connection(fd, wait_ms);
+  // Looks each millisecond whether the wait still makes sense.
+  if (auto can_come = event_can_come_for_test.load()) {
+    for (; wait_ms > 1 && !wait_readable(fd, 1); wait_ms--)
+      if (!can_come())
+        return false;
+  }
+#endif
+  return wait_readable(fd, wait_ms);
+}
+
+void sleep_ms(int ms) {
+#ifndef ESP_PLATFORM
+  if (g_time != nullptr)
+    return g_time->sleep(ms);
+#endif
+  usleep(ms * 1000);
 }
 
 // Reads one message with two limits: the wait for the next bytes, and the
@@ -119,19 +178,18 @@ class Receiver {
       return -1;
     }
     const int wait_ms = static_cast<int>(std::min<int64_t>(left, this->idle_ms_));
-    if (wait_ms != this->set_ms_) {
-      timeval tv{};
-      tv.tv_sec = wait_ms / 1000;
-      tv.tv_usec = (wait_ms % 1000) * 1000;
-      setsockopt(this->fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-      this->set_ms_ = wait_ms;
-    }
-    const ssize_t n = ::recv(this->fd_, buf, size, 0);
+    const int64_t begin = steady_ms();
+    const ssize_t n = receive(this->fd_, buf, size, wait_ms, this->set_ms_);
+    this->waited_ms_ += steady_ms() - begin;
     // The system can end the wait a moment early, so do not ask the clock.
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_ms < this->idle_ms_)
       this->late_ = true;
     return n;
   }
+  // A new limit for the whole message, from now on.
+  void allow(int total_ms) { this->end_ = steady_ms() + total_ms; }
+  // How long the sender let this side wait. Without the waits for memory.
+  int64_t waited_ms() const { return this->waited_ms_; }
   bool late() const { return this->late_; }
   bool expired() const { return steady_ms() >= this->end_; }
   const char *why(const char *other) const { return this->late_ ? "message took too long" : other; }
@@ -142,6 +200,7 @@ class Receiver {
   int set_ms_ = -1;
   int64_t end_;
   bool late_ = false;
+  int64_t waited_ms_ = 0;
 };
 
 // Whether a body of `size` fits in RAM with the decoded copies its parser
@@ -150,25 +209,16 @@ class Receiver {
 // allocation restarts the chip, so ask first. `held`: what the body already
 // uses of that. `size` is at most HTTP_MAX_BODY, so the sums cannot overflow.
 bool wait_for_memory(size_t size, int &tries, const Receiver &in, size_t held = 0) {
-#ifdef ESP_PLATFORM
   if (size < 4096)
     return true;
   while (true) {
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) > size + 1024 &&
-        heap_caps_get_free_size(MALLOC_CAP_8BIT) + held > 3 * size + 8192)
+    if (memory_free(size, 3 * size - std::min(held, size)))
       return true;
     if (tries <= 0 || in.expired())
       return false;
     tries--;
-    usleep(50000);
+    sleep_ms(50);
   }
-#else
-  (void) size;
-  (void) tries;
-  (void) in;
-  (void) held;
-  return true;
-#endif
 }
 
 // Makes room in `body` for `more` bytes, or returns false: the body is over
@@ -185,7 +235,7 @@ bool make_room(std::string &body, size_t more, size_t max_body, int &tries, cons
   const size_t size = (need + 4095) / 4096 * 4096;
   // A small body needs no check: `need`, because `size` is never under 4 KB.
   if (need >= 4096 && !wait_for_memory(size, tries, in, body.capacity())) {
-    set_error(error, "no memory for a body of " + std::to_string(need) + " bytes");
+    set_error(error, HTTP_NO_MEMORY + std::to_string(need) + " bytes");
     return false;
   }
   std::string bigger;
@@ -215,7 +265,7 @@ class BodyWriter {
     if (this->filter_ || size > this->max_body_)
       return this->expect(size);
     if (!wait_for_memory(size, this->tries_, this->in_)) {
-      set_error(this->error_, "no memory for a body of " + std::to_string(size) + " bytes");
+      set_error(this->error_, HTTP_NO_MEMORY + std::to_string(size) + " bytes");
       return false;
     }
     // Growth by doubling needs up to three times the size.
@@ -323,7 +373,13 @@ bool read_message(Receiver &in, std::string &start_line, std::map<std::string, s
         if (!receive())
           return false;
       }
-      size_t left = strtoul(raw.substr(0, line_end).c_str(), nullptr, 16);
+      const std::string size = raw.substr(0, line_end);
+      char *size_end = nullptr;
+      size_t left = strtoul(size.c_str(), &size_end, 16);
+      if (size_end == size.c_str()) {  // no number: not the end of the body
+        set_error(error, "bad chunk size");
+        return false;
+      }
       raw.erase(0, line_end + 2);
       if (left == 0)
         break;
@@ -387,12 +443,21 @@ HttpRoute &route_for_test() {
   static HttpRoute route;
   return route;
 }
+HttpGuard &guard_for_test() {
+  static HttpGuard guard;
+  return guard;
+}
 #endif
 
 }  // namespace
 
 #ifdef SONOS_TEST_HOOKS
 void set_http_route_for_test(HttpRoute route) { route_for_test() = std::move(route); }
+void set_http_guard_for_test(HttpGuard guard) { guard_for_test() = std::move(guard); }
+#endif
+
+#ifndef ESP_PLATFORM
+void set_http_time_for_test(HttpTime *time) { g_time = time; }
 #endif
 
 void set_http_observer(HttpObserver *observer) { t_observer = observer; }
@@ -419,6 +484,13 @@ bool send_request(const std::string &host, uint16_t port, const std::string &met
   std::string to_host = host;
   uint16_t to_port = port;
 #ifdef SONOS_TEST_HOOKS
+  if (guard_for_test()) {
+    const std::string why = guard_for_test()(host, port, method, path, headers, body);
+    if (!why.empty()) {
+      set_error(error, why);
+      return false;  // NOT_SENT: the speaker is not offline
+    }
+  }
   if (route_for_test() && !route_for_test()(to_host, to_port)) {
     outcome = HttpOutcome::NO_ANSWER;
     set_error(error, "connect to " + host + ":" + std::to_string(port) + " failed");
@@ -556,7 +628,7 @@ bool HttpServer::start(uint16_t port) {
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(port);
-  if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(fd, 4) != 0) {
+  if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || ::listen(fd, EVENT_QUEUE) != 0) {
     ::close(fd);
     return false;
   }
@@ -574,36 +646,71 @@ void HttpServer::stop() {
   this->port_ = 0;
 }
 
-int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose) {
-  if (this->fd_ < 0)
+bool HttpServer::is_slow_(const std::string &sender) {
+  const int64_t now = steady_ms();
+  this->slow_.erase(std::remove_if(this->slow_.begin(), this->slow_.end(),
+                                   [now](const std::pair<std::string, int64_t> &s) { return now >= s.second; }),
+                    this->slow_.end());
+  return std::any_of(this->slow_.begin(), this->slow_.end(),
+                     [&sender](const std::pair<std::string, int64_t> &s) { return s.first == sender; });
+}
+
+int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter &choose, const IsKnown &is_known) {
+  if (this->fd_ < 0) {  // the caller has no other wait
+#ifndef ESP_PLATFORM
+    if (event_can_come_for_test != nullptr)  // a test does not wait for what cannot come
+      timeout_ms = std::min(timeout_ms, 1);
+#endif
+    sleep_ms(timeout_ms);
     return 0;
+  }
   int handled = 0;
+  int briefs = 0;
   int wait_ms = timeout_ms;
-  int64_t last_accept = 0;  // set with the first connection
+  int64_t other_ms = this->limits_.other_ms;  // what is left of it
+  int64_t last_accept = 0, end = 0;           // set with the first connection
   while (last_accept == 0 || steady_ms() < last_accept) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(this->fd_, &rfds);
-    timeval tv{wait_ms / 1000, (wait_ms % 1000) * 1000};
-    int rc = select(this->fd_ + 1, &rfds, nullptr, nullptr, &tv);
-    if (rc <= 0)
+    if (!wait_for_connection(this->fd_, wait_ms))
       return handled;
     sockaddr_in peer{};
     socklen_t len = sizeof(peer);
     int cfd = ::accept(this->fd_, reinterpret_cast<sockaddr *>(&peer), &len);
     if (cfd < 0)
       return handled;
-    if (last_accept == 0)
-      last_accept = steady_ms() + this->limits_.poll_ms;
-    set_timeouts(cfd, this->limits_.idle_ms);
+    const int64_t begin = steady_ms();
+    if (last_accept == 0) {
+      last_accept = begin + this->limits_.poll_ms;
+      end = begin + this->limits_.event_ms;
+    }
+    wait_ms = 0;  // drain other waiting connections, then return
     HttpRequest req;
     char ip[INET_ADDRSTRLEN];
     if (inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)) != nullptr)
       req.peer_ip = ip;
+    bool known = !is_known || is_known(req.peer_ip, req.headers);
+    std::string sender = req.peer_ip;  // or the SID, when only that is known: a router gives all the same address
+    bool full_time = known && !(is_known && this->is_slow_(sender));
+    const bool brief = !full_time && other_ms <= 0;
+    set_timeouts(cfd, this->limits_.idle_ms);
     std::string start_line;
-    Receiver in(cfd, this->limits_.idle_ms, this->limits_.event_ms);
-    if (read_message(in, start_line, req.headers, req.body, HTTP_MAX_EVENT, false, nullptr, choose,
-                     &req.received)) {
+    const int64_t others = brief ? this->limits_.brief_ms : other_ms;
+    Receiver in(cfd, this->limits_.idle_ms, static_cast<int>(full_time ? end - begin : std::min(others, end - begin)));
+    auto with_headers = [&](const std::map<std::string, std::string> &headers) -> BodyFilter {
+      if (!known && is_known(req.peer_ip, headers)) {
+        known = true;
+        auto sid = headers.find("sid");
+        if (sid != headers.end())
+          sender = sid->second;
+        full_time = !this->is_slow_(sender);
+        if (full_time)
+          in.allow(static_cast<int>(end - steady_ms()));
+      }
+      return choose ? choose(headers) : nullptr;
+    };
+    const bool ok = read_message(in, start_line, req.headers, req.body, HTTP_MAX_EVENT, false, nullptr, with_headers,
+                                 &req.received);
+    const int64_t took = steady_ms() - begin;  // without the handler: it can wait for a speaker
+    if (ok) {
       size_t a = start_line.find(' ');
       size_t b = start_line.find(' ', a + 1);
       if (a != std::string::npos) {
@@ -615,11 +722,17 @@ int HttpServer::poll(int timeout_ms, const Handler &handler, const ChooseFilter 
                           "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
       send_all(cfd, reply);
       handled++;
-    } else {
+    } else if (known) {
       this->failed_++;
+      // Also when it closed in the end: the next one would take as long.
+      if (is_known && full_time && in.waited_ms() > this->limits_.other_ms)
+        this->slow_.emplace_back(sender, steady_ms() + this->limits_.slow_ms);
     }
     ::close(cfd);
-    wait_ms = 0;  // drain other waiting connections, then return
+    if (!full_time)
+      other_ms -= std::max<int64_t>(1, took);  // many short ones count too
+    if (brief && !full_time && ++briefs >= EVENT_QUEUE)
+      break;  // no known sender waited behind them
   }
   return handled;  // the rest waits for the next call
 }

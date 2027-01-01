@@ -1,4 +1,4 @@
-"""Test builds only (dial-fake.yaml): every speaker is a fake one on a computer
+"""Test builds only (dial-fake.yaml, panel-fake.yaml): every speaker is a fake one on a computer
 that runs tests/fake_speakers.cpp. No real speaker is found or contacted."""
 
 import esphome.codegen as cg

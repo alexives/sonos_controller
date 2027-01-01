@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
 
 #include <esp_heap_caps.h>
 #ifdef USE_SONOS_UI_DEBUG
@@ -38,6 +39,17 @@ static const Grad WARM{0xFFD36B, 0xFF9F6B, 0x2A1400}, MINT{0x6FE3B5, 0x5FE0E0, 0
 static const Grad TILE_GRADS[] = {WARM, BLUEV, MINT, CORAL};
 static const uint32_t DOTS[] = {0x7FB2FF, 0x6FE3B5, 0x5FE0E0, 0xFFB36B, 0xD6F07A, 0xFF8FA3, 0xC4A1FF, 0x9DB4FF};
 static const int SNOOZE_MINUTES = 9;
+static const uint32_t FAV_ART_RETRY_MS = 60 * 60 * 1000;
+static const uint32_t MEMORY_RETRY_MS = 60 * 1000;  // a picture that had no RAM
+static const uint32_t TASK_RETRY_MS = 5 * 1000;
+static const uint32_t PHOTO_EVERY_MS = 60 * 1000;
+// The addresses of the photos end 15 minutes after iCloud gave them.
+static const uint32_t LIST_EVERY_MS = 12 * 60 * 1000;      // while photos load
+static const uint32_t LIST_GOOD_MS = 14 * 60 * 1000;       // no address is used after that
+static const uint32_t LIST_AGAIN_MS = 5 * 60 * 1000;       // the same as LIST_EVERY_MS, if they ended before their time
+static const uint32_t ALBUM_EVERY_MS = 2 * 60 * 60 * 1000;  // while no photos load
+static const uint32_t PICTURE_MS = 120 * 1000, FAV_ART_MS = 30 * 1000;  // the most that one may take
+static const size_t FAV_ART_SLOTS = 70;
 
 enum Kind : int {
   K_SETTINGS,
@@ -169,6 +181,9 @@ static lv_obj_t *text(lv_obj_t *parent, const lv_font_t *f, uint32_t color, cons
   return l;
 }
 
+// The widest text of a message: the screen, less the edge of its box and 16 on each side.
+static constexpr int TOAST_WIDTH = 404;
+
 // One line with a fixed width that ends in "…" when too long.
 static lv_obj_t *text_w(lv_obj_t *parent, const lv_font_t *f, uint32_t color, int width, const char *s = "") {
   lv_obj_t *l = text(parent, f, color, s);
@@ -240,7 +255,7 @@ static lv_obj_t *slider(lv_obj_t *parent, int w, int track_h, int knob, lv_color
   lv_obj_set_style_border_width(s, 2, LV_PART_KNOB);
   int k = (knob - track_h) / 2;
   lv_obj_set_style_pad_all(s, k, LV_PART_KNOB);
-  lv_obj_set_ext_click_area(s, 16);
+  lv_obj_set_ext_click_area(s, 20);
   return s;
 }
 
@@ -278,6 +293,18 @@ static uint32_t hsl(float h, float s, float l) {
   }
   auto ch = [m](float v) { return (uint32_t) lroundf((v + m) * 255); };
   return (ch(r) << 16) | (ch(g) << 8) | ch(b);
+}
+
+// A name or password in a WiFi QR code: these signs end a field there unless
+// a backslash comes before them.
+static std::string qr_escape(const std::string &s) {
+  std::string out;
+  for (char c : s) {
+    if (strchr("\\;,:\"", c) != nullptr)
+      out += '\\';
+    out += c;
+  }
+  return out;
 }
 
 // The written state of a group, as on the prototype.
@@ -443,66 +470,7 @@ void SonosUi::setup() {
       this->dirty_home_ = this->dirty_groups_ = this->dirty_favs_ = this->dirty_settings_ = true;
     });
 
-  if (this->art_ != nullptr) {
-    this->art_->add_on_finished_callback([this](bool) {
-      this->art_ok_ = true;
-      this->art_failed_ = false;
-      lv_image_set_src(this->h_.art_img, this->art_->get_lv_image_dsc());
-      this->dirty_home_ = true;
-    });
-    this->art_->add_on_error_callback([this]() {
-      ESP_LOGW(TAG, "Album art failed: %s", this->art_url_.c_str());
-      this->art_ok_ = false;
-      this->art_failed_ = true;
-      this->dirty_home_ = true;
-    });
-  }
-  if (this->photo_ != nullptr) {
-    this->photo_->add_on_finished_callback([this](bool) {
-      this->photo_errors_ = 0;
-      this->album_broken_ = false;
-      this->photo_shown_ = true;
-      lv_image_set_src(this->saver_img_, this->photo_->get_lv_image_dsc());
-      show(this->saver_img_, true);
-    });
-    this->photo_->add_on_error_callback([this]() {
-      // No URL in the log: photo links open the album's photos.
-      ESP_LOGW(TAG, "Photo download failed");
-      ++this->photo_errors_;
-      // Photo URLs expire after about 2 hours: an old list is read again
-      // after two failures in a row.
-      if (this->photo_errors_ >= 2 && millis() - this->last_album_ > 90 * 60 * 1000)
-        this->album_asked_ = false;
-      // An album whose photos do not load: no screensaver, the screen dims.
-      if (this->photo_errors_ >= 5 && !this->album_broken_) {
-        ESP_LOGW(TAG, "Photo album: 5 photos in a row did not load; no screensaver until the next listing");
-        this->album_broken_ = true;
-        this->close_saver_();
-      }
-      // A file the decoder refuses (a HEIC labelled image/jpeg): the next
-      // photo in 3 s, not in a minute.
-      this->last_photo_ = millis() - 60000 + 3000;
-    });
-  }
-  this->fav_art_url_.assign(this->fav_art_.size(), "");
-  this->fav_art_ok_.assign(this->fav_art_.size(), false);
-  for (size_t i = 0; i < this->fav_art_.size(); i++) {
-    this->fav_art_[i]->add_on_finished_callback([this, i](bool) {
-      this->fav_art_ok_[i] = true;
-      if (this->fav_art_busy_ == (int) i)
-        this->fav_art_busy_ = -1;
-      // Not a rebuild of the grid: that deletes the tile under a finger.
-      this->fav_art_new_ = true;
-      this->load_next_fav_art_();
-    });
-    this->fav_art_[i]->add_on_error_callback([this, i]() {
-      ESP_LOGW(TAG, "Favorite art failed: %s", this->fav_art_url_[i].c_str());
-      this->fav_art_ok_[i] = false;
-      if (this->fav_art_busy_ == (int) i)
-        this->fav_art_busy_ = -1;
-      this->load_next_fav_art_();
-    });
-  }
+  this->fav_art_.resize(FAV_ART_SLOTS);
   this->show_page_(HOME);
 }
 
@@ -835,7 +803,7 @@ void SonosUi::build_overlay_() {
 
   this->toast_box_ = box(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, WHITE, 24);
   pad(this->toast_box_, 12, 22, 12, 22);
-  this->toast_text_ = text(this->toast_box_, this->f_("f18s"), BG, "");
+  this->toast_text_ = text_w(this->toast_box_, this->f_("f18s"), BG, TOAST_WIDTH);
   lv_obj_align(this->toast_box_, LV_ALIGN_BOTTOM_MID, 0, -100);
   show(this->toast_box_, false);
 }
@@ -874,6 +842,10 @@ std::string SonosUi::group_name_(const State &s, const GroupState &g) const {
 }
 
 void SonosUi::toast_(const std::string &t) {
+  // As wide as the text, but never wider than the screen: the start always shows.
+  lv_point_t size;
+  lv_text_get_size(&size, t.c_str(), this->f_("f18s"), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  lv_obj_set_width(this->toast_text_, std::min<int>(size.x, TOAST_WIDTH));
   set_text(this->toast_text_, t);
   show(this->toast_box_, true);
   lv_obj_move_foreground(this->toast_box_);
@@ -886,28 +858,196 @@ void SonosUi::load_art_(const std::string &url) {
   this->art_url_ = url;
   this->art_ok_ = false;
   this->art_failed_ = false;
-  if (this->art_ == nullptr)
-    return;
-  if (url.empty()) {
-    this->art_->release();
-    return;
-  }
-  this->art_->set_url(url);
-  this->art_->update();
+  this->art_wanted_ = !url.empty();
+  this->art_at_ = 0;
+  // It goes before a photo or a favorite, which get another turn.
+  if (this->loader_.busy() && (this->job_ == PictureJob::HOME_ART || this->art_wanted_))
+    this->loader_.stop();
+  if (url.empty() && this->job_ != PictureJob::HOME_ART)
+    this->art_.release();
 }
 
-void SonosUi::load_next_fav_art_() {
-  if (this->fav_art_busy_ >= 0)
+// ---------------------------------------------------------------- pictures
+
+bool SonosUi::start_(PictureJob job, Picture &image, const std::string &url, uint32_t limit_ms) {
+  if (!this->loader_.start(&image, url, limit_ms)) {
+    this->no_task_at_ = millis() | 1;
+    return false;
+  }
+  this->job_ = job;
+  return true;
+}
+
+// Only loop() calls this. The end of a picture only notes the result.
+void SonosUi::start_picture_(uint32_t now) {
+  if (this->loader_.busy() || (this->no_task_at_ != 0 && now - this->no_task_at_ < TASK_RETRY_MS))
     return;
-  for (size_t i = 0; i < this->fav_art_.size(); i++) {
-    if (!this->fav_art_url_[i].empty() && !this->fav_art_ok_[i] && this->fav_art_url_[i] != "-") {
-      this->fav_art_busy_ = i;
-      this->fav_art_started_ = millis();
-      this->fav_art_[i]->set_url(this->fav_art_url_[i]);
-      this->fav_art_[i]->update();
-      return;
+  this->no_task_at_ = 0;
+  // It waited too long, for the WiFi or for memory.
+  if (!this->photo_wanted_.empty() && !this->list_good_()) {
+    this->photo_wanted_.clear();
+    this->last_photo_ = 0;  // another one as soon as there is a new list
+  }
+  if (this->art_wanted_ && (this->art_at_ == 0 || (int32_t) (now - this->art_at_) >= 0)) {
+    if (this->start_(PictureJob::HOME_ART, this->art_, this->art_url_, PICTURE_MS))
+      this->art_wanted_ = false;
+    return;
+  }
+  if (!this->photo_wanted_.empty() && !this->album_busy_) {
+    this->start_(PictureJob::PHOTO, this->photo_, this->photo_wanted_, PICTURE_MS);
+    return;
+  }
+  const int slot = this->next_fav_art_();
+  if (slot >= 0 && this->start_(PictureJob::FAVORITE, this->fav_picture_,
+                                 std::string(this->fav_art_[slot].url.c_str()), FAV_ART_MS))
+    this->job_slot_ = slot;
+}
+
+// The pictures on the screen first, then in the order of the page.
+int SonosUi::next_fav_art_() const {
+  int next = -1;
+  for (size_t t = 0; t < this->fav_tile_slot_.size(); t++) {
+    const int slot = this->fav_tile_slot_[t];
+    if (slot < 0 || this->fav_art_[slot].ok)
+      continue;
+    const FavArt &art = this->fav_art_[slot];
+    // A second try only while somebody looks at the page.
+    if (art.failed && (this->page_now_ != FAVORITES || millis() - art.failed_at < art.wait))
+      continue;
+    // Two TLS connections run out of internal DMA memory.
+    if (this->album_busy_ && art.url.rfind("https:", 0) == 0)
+      continue;
+    if (this->page_now_ == FAVORITES && lv_obj_is_visible(this->fav_tile_art_[t]))
+      return slot;
+    if (next < 0)
+      next = slot;
+  }
+  return next;
+}
+
+void SonosUi::picture_done_(PictureResult result) {
+  const PictureJob job = this->job_;
+  this->job_ = PictureJob::NONE;
+  if (job == PictureJob::HOME_ART)
+    this->art_done_(result);
+  else if (job == PictureJob::PHOTO)
+    this->photo_done_(result);
+  else if (job == PictureJob::FAVORITE)
+    this->fav_art_done_(this->job_slot_, result);
+}
+
+void SonosUi::art_done_(PictureResult result) {
+  if (result == PictureResult::STOPPED) {
+    // The art changed in the meantime.
+    if (this->art_url_.empty())
+      this->art_.release();
+    return;
+  }
+  if (result == PictureResult::NO_MEMORY) {
+    ESP_LOGW(TAG, "Album art: no memory; again in 1 min");
+    this->art_wanted_ = true;
+    this->art_at_ = (millis() + MEMORY_RETRY_MS) | 1;
+    return;
+  }
+  this->art_ok_ = result == PictureResult::LOADED;
+  this->art_failed_ = !this->art_ok_;
+  if (this->art_ok_)
+    lv_image_set_src(this->h_.art_img, this->art_.get_lv_image_dsc());
+  else
+    ESP_LOGW(TAG, "Album art failed: %s (%s)", this->loader_.error().c_str(), picture_host(this->art_url_).c_str());
+  this->dirty_home_ = true;
+}
+
+void SonosUi::photo_done_(PictureResult result) {
+  // It starts again if only something else had to go first.
+  if (result == PictureResult::STOPPED)
+    return;
+  this->photo_wanted_.clear();
+  if (result == PictureResult::LOADED) {
+    this->photo_errors_ = 0;
+    this->photos_refused_ = 0;
+    this->photo_retry_ms_ = 60000;
+    this->list_gave_photo_ = true;
+    this->list_ended_ = false;
+    this->album_broken_ = false;
+    this->photo_shown_ = true;
+    lv_image_set_src(this->saver_img_, this->photo_.get_lv_image_dsc());
+    show(this->saver_img_, true);
+    return;
+  }
+  if (result == PictureResult::NO_MEMORY) {
+    ESP_LOGW(TAG, "Photo: no memory");  // the next one comes in its turn
+    return;
+  }
+  // No URL in the log: photo links open the album's photos.
+  ESP_LOGW(TAG, "Photo download failed: %s", this->loader_.error().c_str());
+  ++this->photo_errors_;
+  // iCloud says 410 for an address that is too old. After two in a row the
+  // list is read again, also before its time. Not for a new list that gave no
+  // photo yet: another one would not help.
+  const bool refused = this->loader_.error() == "HTTP 410" || this->loader_.error() == "HTTP 403";
+  this->photos_refused_ = refused ? this->photos_refused_ + 1 : 0;
+  if (this->photos_refused_ >= 2 && (this->list_gave_photo_ || millis() - this->list_at_ > LIST_AGAIN_MS))
+    this->list_ended_ = true;
+  // An album whose photos do not load: no screensaver, the screen dims. If
+  // only the list ended, the photo stays until the next list.
+  if (this->photo_errors_ >= 5 && !this->album_broken_ && !this->list_ended_) {
+    ESP_LOGW(TAG, "Photo album: 5 photos in a row did not load; no screensaver until the next listing");
+    this->album_broken_ = true;
+    this->close_saver_();
+    // The internet can be back soon: a new list then, not in 2 hours. Less
+    // often while no photo loads, and not if iCloud refused all of them.
+    if (this->photos_refused_ < this->photo_errors_) {
+      const uint32_t now = millis(), age = now - this->list_at_;
+      this->last_album_ = now;
+      this->album_wait_ms_ = std::max(this->photo_retry_ms_, age < LIST_AGAIN_MS ? LIST_AGAIN_MS - age : 0);
+      this->photo_retry_ms_ = std::min(this->photo_retry_ms_ * 2, ALBUM_EVERY_MS);
     }
   }
+  // A file the decoder refuses (a HEIC labelled image/jpeg): the next
+  // photo in 3 s, not in a minute.
+  this->last_photo_ = millis() - 60000 + 3000;
+}
+
+void SonosUi::fav_art_done_(int slot, PictureResult result) {
+  if (result == PictureResult::STOPPED)
+    return;  // it gets another turn, or the slot has a new address
+  FavArt &art = this->fav_art_[slot];
+  if (result == PictureResult::LOADED && this->keep_fav_art_(art)) {
+    // Not a rebuild of the grid: that deletes the tile under a finger.
+    this->fav_art_new_ = true;
+    return;
+  }
+  const bool memory = result != PictureResult::FAILED;
+  ESP_LOGW(TAG, "Favorite art failed: %s (%s)", memory ? "no memory" : this->loader_.error().c_str(),
+           picture_host(art.url.c_str()).c_str());
+  art.failed = true;
+  art.failed_at = millis();
+  art.wait = memory ? MEMORY_RETRY_MS : FAV_ART_RETRY_MS;
+}
+
+// Takes the picture that just loaded. False when there is no memory for it.
+bool SonosUi::keep_fav_art_(FavArt &art) {
+  const lv_image_dsc_t *from = this->fav_picture_.get_lv_image_dsc();
+  // The largest one, so that the next picture fits here too.
+  if (art.pixels == nullptr)
+    art.pixels = RAMAllocator<uint8_t>().allocate(this->fav_picture_.width * this->fav_picture_.height * 2);
+  if (art.pixels == nullptr)
+    return false;
+  memcpy(art.pixels, from->data, from->data_size);
+  art.image = *from;
+  art.image.data = art.pixels;
+  art.ok = true;
+  return true;
+}
+
+// The photo that loads now or next is not wanted any more, nor the one that shows.
+void SonosUi::drop_photo_() {
+  this->photo_wanted_.clear();
+  this->photo_shown_ = false;
+  show(this->saver_img_, false);
+  if (this->job_ == PictureJob::PHOTO)
+    this->loader_.stop();
 }
 
 // ---------------------------------------------------------------- loop
@@ -918,6 +1058,10 @@ void SonosUi::loop() {
     show(this->toast_box_, false);
     this->toast_until_ = 0;
   }
+  // In each pass: a PNG takes one short step here.
+  PictureResult result;
+  if (this->loader_.loop(result))
+    this->picture_done_(result);
   if (now - this->last_refresh_ < 100)
     return;
   this->last_refresh_ = now;
@@ -947,20 +1091,16 @@ void SonosUi::loop() {
     this->net_since_ = now | 1;
   else if (!net)
     this->net_since_ = 0;
-  // A picture with no answer in 30 s must not hold up the others (kitchen
-  // panel lesson).
-  if (this->fav_art_busy_ >= 0 && now - this->fav_art_started_ > 30000) {
-    ESP_LOGW(TAG, "Favorite art %d: no answer in 30 s", this->fav_art_busy_);
-    this->fav_art_url_[this->fav_art_busy_] = "-";
-    this->fav_art_busy_ = -1;
-    this->load_next_fav_art_();
-  }
-
   State s = this->sonos_->snapshot();
   this->check_album_(now);
   this->check_saver_(s, now);
   this->check_dim_();
   this->check_timeout_(s);
+  // After the check of the album: a list that waits goes before the next
+  // picture. And after those that can leave the page. With no WiFi every
+  // picture would fail, and then wait for its second try.
+  if (net)
+    this->start_picture_(now);
   if (this->dirty_alarm_) {
     this->dirty_alarm_ = false;
     this->refresh_alarm_(s);
@@ -1082,7 +1222,7 @@ void SonosUi::refresh_setup_() {
       shown += pass[i];
     }
     set_text(this->setup_pass_, shown);
-    std::string qr = "WIFI:T:" + std::string(pass.empty() ? "nopass" : "WPA") + ";S:" + ssid + ";P:" + pass + ";;";
+    std::string qr = "WIFI:T:" + std::string(pass.empty() ? "nopass" : "WPA") + ";S:" + qr_escape(ssid) + ";P:" + qr_escape(pass) + ";;";
     if (qr != this->qr_setup_text_) {
       this->qr_setup_text_ = qr;
       lv_qrcode_update(this->qr_setup_, qr.c_str(), qr.size());
@@ -1402,7 +1542,7 @@ void SonosUi::rebuild_groups_(const State &state) {
       this->on_(icon_button(top, 48, WHITE, this->f_("i18"), ICON_NEXT, INK), K_MINI_NEXT, row, this->ev_groups_);
     if (inf.kind != Info::OFFLINE && variable_members(s, *g) > 0 && g->group_volume >= 0) {
       lv_obj_t *vr = box(card, 384, 40);
-      flex(vr, LV_FLEX_FLOW_ROW, 12);
+      flex(vr, LV_FLEX_FLOW_ROW, 16);  // more than half a knob: at 0 and 100 it covers no text
       text(vr, this->f_("f16s"), WHITE, g->members.size() > 1 ? "Group volume" : "Volume");
       lv_obj_t *sl = slider(vr, 200, 10, 28, lv_color_hex(WHITE), LV_OPA_20, YELLOW);
       lv_obj_set_flex_grow(sl, 1);
@@ -1438,7 +1578,8 @@ void SonosUi::rebuild_groups_(const State &state) {
         }
         if (!r->fixed_volume && r->volume_available && r->online && r->volume >= 0) {
           lv_obj_t *vr = box(m, 390, 40);
-          flex(vr, LV_FLEX_FLOW_ROW, 12);
+          flex(vr, LV_FLEX_FLOW_ROW, 16);
+          lv_obj_set_style_pad_left(vr, 16, 0);  // the row cuts off what is outside: at 0, half the knob
           lv_obj_t *sl = slider(vr, 300, 10, 28, lv_color_hex(TRACK), LV_OPA_COVER, MINT.a);
           lv_obj_set_flex_grow(sl, 1);
           lv_slider_set_value(sl, r->volume, LV_ANIM_OFF);
@@ -1518,6 +1659,65 @@ void SonosUi::rebuild_groups_(const State &state) {
 
 // ---------------------------------------------------------------- favorites
 
+int SonosUi::find_fav_art_(const std::string &url) const {
+  for (size_t i = 0; i < this->fav_art_.size(); i++)
+    if (!url.empty() && this->fav_art_[i].url == url.c_str())
+      return i;
+  return -1;
+}
+
+// Gives the places for pictures to the first favorites of the page. Those after
+// them keep the note, or a picture that nobody else needed. Only for
+// rebuild_favorites_(): the old tiles are gone then, so no tile shows a picture
+// that changes here.
+void SonosUi::share_fav_art_(const std::vector<core::FavoriteRow> &rows) {
+  this->fav_builds_++;
+  std::vector<const std::string *> fresh;
+  size_t used = 0;
+  for (const core::FavoriteRow &row : rows) {
+    if (row.favorite == nullptr)
+      continue;  // an input has an icon
+    const std::string &url = row.favorite->album_art_uri;
+    if (used == this->fav_art_.size())
+      break;
+    const int slot = this->find_fav_art_(url);
+    if (url.empty() || (slot >= 0 && this->fav_art_[slot].used == this->fav_builds_) ||
+        std::any_of(fresh.begin(), fresh.end(), [&](const std::string *other) { return *other == url; }))
+      continue;
+    used++;
+    if (slot >= 0)
+      this->fav_art_[slot].used = this->fav_builds_;
+    else
+      fresh.push_back(&url);
+  }
+  for (const std::string *url : fresh) {
+    // A free one, or else the one that no page had for the longest time.
+    auto art = std::min_element(this->fav_art_.begin(), this->fav_art_.end(),
+                                [](const FavArt &a, const FavArt &b) { return a.used < b.used; });
+    if (this->job_ == PictureJob::FAVORITE && this->job_slot_ == art - this->fav_art_.begin())
+      this->loader_.stop();
+    art->url.assign(url->c_str(), url->size());
+    art->ok = art->failed = false;
+    art->used = this->fav_builds_;
+  }
+}
+
+// The favorites and the inputs that this group can play, as the user wants them.
+std::vector<core::FavoriteRow> SonosUi::favorite_rows_(const State &s, const GroupState &group) const {
+  std::vector<core::FavoriteRow> rows;
+  for (const core::Favorite *f : s.favorites_for(group.coordinator))
+    rows.push_back({f, nullptr, false});
+  for (auto &input : s.inputs_for(group.coordinator))
+    rows.push_back(std::move(input));
+  if (this->settings_ == nullptr)
+    return rows;
+  this->settings_->order_favorites(rows);
+  rows.erase(std::remove_if(rows.begin(), rows.end(),
+                            [this](const core::FavoriteRow &row) { return this->settings_->favorite_hidden(row.uri()); }),
+             rows.end());
+  return rows;
+}
+
 void SonosUi::rebuild_favorites_(const State &s) {
   lv_obj_t *grid = this->favs_grid_;
   int32_t scroll = lv_obj_get_scroll_y(grid);
@@ -1531,13 +1731,13 @@ void SonosUi::rebuild_favorites_(const State &s) {
   set_text(this->favs_title_sub_, sel != nullptr ? "Plays on " + this->group_name_(s, *sel) : "No speakers found");
   if (sel == nullptr)
     return;
+  const std::vector<core::FavoriteRow> rows = this->favorite_rows_(s, *sel);
+  this->share_fav_art_(rows);
   int n = 0;
-  for (const core::Favorite *f : s.favorites_for(sel->coordinator)) {
-    if (this->settings_ != nullptr && this->settings_->favorite_hidden(f->uri))
-      continue;
+  for (const core::FavoriteRow &f : rows) {
     int idx = this->fav_ids_.size();
-    this->fav_ids_.push_back(f->id);
-    bool playing = sel->playing_favorite == f->id;
+    this->fav_ids_.push_back(f.id());
+    bool playing = sel->playing_favorite == this->fav_ids_.back();
     Grad gr = playing ? Grad{WHITE, WHITE, BG} : TILE_GRADS[n % 4];
     n++;
     lv_obj_t *tile = button(grid, 214, 188, gr.a, 28);
@@ -1549,42 +1749,32 @@ void SonosUi::rebuild_favorites_(const State &s) {
     // Art: the image when it loaded, else a gradient square with a note.
     lv_obj_t *art = box(tile, 56, 56, CARD, 14);
     lv_obj_set_style_clip_corner(art, true, 0);
-    int slot = -1;
-    if (!f->album_art_uri.empty()) {
-      auto it = this->art_slot_of_.find(f->album_art_uri);
-      if (it != this->art_slot_of_.end()) {
-        slot = it->second;
-      } else if (this->art_slot_of_.size() < this->fav_art_.size()) {
-        slot = this->art_slot_of_.size();
-        this->art_slot_of_[f->album_art_uri] = slot;
-        this->fav_art_url_[slot] = f->album_art_uri;
-        this->fav_art_ok_[slot] = false;
-      }
-    }
+    int slot = f.favorite != nullptr ? this->find_fav_art_(f.favorite->album_art_uri) : -1;
+    const bool loaded = slot >= 0 && this->fav_art_[slot].ok;
     this->fav_tile_art_.push_back(art);
     this->fav_tile_slot_.push_back(slot);
-    this->fav_tile_img_.push_back(slot >= 0 && this->fav_art_ok_[slot]);
-    if (slot >= 0 && this->fav_art_ok_[slot]) {
+    this->fav_tile_img_.push_back(loaded);
+    if (loaded) {
       lv_obj_t *img = lv_image_create(art);
-      lv_image_set_src(img, this->fav_art_[slot]->get_lv_image_dsc());
+      lv_image_set_src(img, &this->fav_art_[slot].image);
       lv_obj_center(img);
     } else {
       uint32_t hue = (idx * 47 + 200) % 360;
       set_grad(art, hsl(hue, 0.70f, 0.62f), hsl((hue + 50) % 360, 0.65f, 0.38f));
-      lv_obj_center(text(art, this->f_("i26"), WHITE, ICON_MUSIC));
+      const char *icon = f.favorite != nullptr ? ICON_MUSIC : f.tv ? ICON_TV : ICON_LINE_IN;
+      lv_obj_center(text(art, this->f_("i26"), WHITE, icon));
     }
     lv_obj_t *tag = box(tile, 182, LV_SIZE_CONTENT);
     flex(tag, LV_FLEX_FLOW_ROW, 6);
     if (playing)
       text(tag, this->f_("i14"), gr.ink, ICON_PLAY);
-    text_w(tag, this->f_("f14b"), gr.ink, playing ? 160 : 182, playing ? "Playing" : f->description.c_str());
-    lv_obj_t *t = text(tile, this->f_("f19s"), gr.ink, f->title.c_str());
+    text_w(tag, this->f_("f14b"), gr.ink, playing ? 160 : 182, playing ? "Playing" : f.description().c_str());
+    lv_obj_t *t = text(tile, this->f_("f19s"), gr.ink, f.title().c_str());
     lv_obj_set_width(t, 182);
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_height(t, lv_font_get_line_height(this->f_("f19s")) * 3);
     lv_obj_set_flex_grow(t, 1);
   }
-  this->load_next_fav_art_();
   lv_obj_update_layout(grid);
   lv_obj_scroll_to_y(grid, scroll, LV_ANIM_OFF);
 }
@@ -1593,22 +1783,19 @@ void SonosUi::rebuild_favorites_(const State &s) {
 void SonosUi::place_fav_art_() {
   for (size_t t = 0; t < this->fav_tile_art_.size(); t++) {
     int slot = this->fav_tile_slot_[t];
-    if (this->fav_tile_img_[t] || slot < 0 || !this->fav_art_ok_[slot])
+    if (this->fav_tile_img_[t] || slot < 0 || !this->fav_art_[slot].ok)
       continue;
     lv_obj_t *art = this->fav_tile_art_[t];
     lv_obj_clean(art);
     lv_obj_set_style_bg_grad_dir(art, LV_GRAD_DIR_NONE, 0);
     lv_obj_t *img = lv_image_create(art);
-    lv_image_set_src(img, this->fav_art_[slot]->get_lv_image_dsc());
+    lv_image_set_src(img, &this->fav_art_[slot].image);
     lv_obj_center(img);
     this->fav_tile_img_[t] = true;
   }
 }
 
 // ---------------------------------------------------------------- screensaver
-
-static const uint32_t PHOTO_EVERY_MS = 60 * 1000;
-static const uint32_t ALBUM_EVERY_MS = 2 * 60 * 60 * 1000;  // photo URLs last about 2 h
 
 bool SonosUi::saver_ready_() const {
   // Only an album that gave a photo: an empty or broken album leaves the
@@ -1617,21 +1804,34 @@ bool SonosUi::saver_ready_() const {
          this->photo_shown_ && !this->album_broken_;
 }
 
-// Lists the album in its own task: at start, every 2 hours, after a new
-// link, and after photo downloads fail.
+// More photos load now or soon, so their addresses must be good. A single
+// photo stays as it is.
+bool SonosUi::photos_needed_() const {
+  return !this->album_broken_ && (this->saver_on_ || !this->photo_shown_) &&
+         this->photo_urls_.size() > (this->photo_shown_ ? 1u : 0u);
+}
+
+bool SonosUi::list_good_() const { return this->saver_test_ || millis() - this->list_at_ < LIST_GOOD_MS; }
+
+// Lists the album in its own task: at start, every 12 minutes while the photos
+// show, every 2 hours while they do not, after a new link, and after photo
+// downloads fail.
 void SonosUi::check_album_(uint32_t now) {
-  if (this->settings_ == nullptr || this->photo_ == nullptr || this->saver_test_)
+  if (this->settings_ == nullptr || this->saver_test_)
     return;
   std::string link = this->settings_->photos_after_s() != 0 ? this->settings_->album_link() : "";
   uint32_t h = link.empty() ? 0 : fnv1_hash(link);
   if (h != this->album_hash_) {
     this->album_hash_ = h;
     this->photo_urls_.clear();
-    this->photo_shown_ = false;
+    this->drop_photo_();
     this->album_broken_ = false;
     this->photo_errors_ = 0;
+    this->photos_refused_ = 0;
+    this->list_ended_ = false;
+    this->album_wait_ms_ = 0;
     this->album_retry_ms_ = 60000;
-    show(this->saver_img_, false);
+    this->photo_retry_ms_ = 60000;
     this->album_asked_ = false;
     if (this->saver_on_)
       this->close_saver_();
@@ -1640,55 +1840,86 @@ void SonosUi::check_album_(uint32_t now) {
   std::string error;
   if (this->album_.take(urls, error)) {
     this->album_busy_ = false;
-    if (!error.empty() || urls.empty()) {
+    if (this->album_fetch_hash_ != h) {
+      // The list of a link that changed in the meantime: not for the new one,
+      // which is due already.
+      urls.clear();
+    } else if (!error.empty() || urls.empty()) {
       ESP_LOGW(TAG, "Photo album: %s; again in %u min", error.empty() ? "no photos" : error.c_str(),
                (unsigned) (this->album_retry_ms_ / 60000));
-      // Again soon, not in 2 hours (a TLS handshake can fail for want of
-      // memory just after a boot), but less often while it keeps failing.
-      this->last_album_ = now - ALBUM_EVERY_MS + this->album_retry_ms_;
+      // Again soon (a TLS handshake can fail for want of memory just after a
+      // boot), but less often while it keeps failing.
+      this->last_album_ = now;
+      this->album_wait_ms_ = this->album_retry_ms_;
       this->album_retry_ms_ = std::min<uint32_t>(this->album_retry_ms_ * 2, ALBUM_EVERY_MS);
+      // The fifth in a row, 15 minutes after the first: the addresses ended,
+      // and the same photo must not stay for hours.
+      if (this->album_wait_ms_ >= 16 * 60 * 1000 && this->photo_urls_.size() > 1 && !this->album_broken_) {
+        ESP_LOGW(TAG, "Photo album: no new list; no screensaver until the next listing");
+        this->album_broken_ = true;
+        this->close_saver_();
+      }
     }
     if (!urls.empty() && h != 0) {
-      // Shuffled, so each photo shows once a round.
+      // Shuffled, so each photo shows once a round. A list is too short for a
+      // round of a large album: the next one goes on in the same order.
+      if (urls.size() != this->photo_urls_.size() || this->photo_index_ >= urls.size()) {
+        this->photo_seed_ = random_uint32();
+        this->photo_index_ = 0;
+      }
+      std::minstd_rand random(this->photo_seed_);
       for (size_t i = urls.size() - 1; i > 0; i--)
-        std::swap(urls[i], urls[random_uint32() % (i + 1)]);
+        std::swap(urls[i], urls[random() % (i + 1)]);
       this->photo_urls_.swap(urls);
-      this->photo_index_ = 0;
+      this->last_album_ = this->list_at_ = now;
       this->photo_errors_ = 0;
+      this->photos_refused_ = 0;
+      this->list_gave_photo_ = false;
+      this->list_ended_ = false;
+      this->album_wait_ms_ = 0;
       this->album_retry_ms_ = 60000;
       this->album_broken_ = false;
       ESP_LOGI(TAG, "Photo album: %u photos", (unsigned) this->photo_urls_.size());
     }
   }
-  bool due = !this->album_asked_ || now - this->last_album_ > ALBUM_EVERY_MS;
+  uint32_t wait = this->album_wait_ms_;
+  if (wait == 0)
+    wait = !this->photos_needed_() ? ALBUM_EVERY_MS : this->list_ended_ ? LIST_AGAIN_MS : LIST_EVERY_MS;
+  bool due = !this->album_asked_ || now - this->last_album_ > wait;
   // The album waits 20 s after WiFi comes up: the speakers come first, and
   // the TLS handshakes of a fetch slow the first screens (kitchen panel).
   // Signed: net_since_ is now | 1, which can be 1 ms ahead.
   bool settled = this->net_since_ != 0 && (int32_t) (now - this->net_since_) > 20000;
-  if (h != 0 && !this->album_busy_ && due && settled && !this->photo_->is_decoding()) {
+  if (h != 0 && !this->album_busy_ && !this->album_.busy() && due && settled && !this->loader_.busy()) {
     this->album_asked_ = true;
-    this->last_album_ = now;
     ESP_LOGI(TAG, "Photo album: listing (WiFi up %u s, internal DMA RAM free %u, largest %u)",
              (unsigned) ((int32_t) (now - this->net_since_) / 1000),
              (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
              (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    this->album_fetch_hash_ = h;
     if (this->album_.start(link))
       this->album_busy_ = true;
   }
 }
 
-void SonosUi::next_photo_() {
+// False if none can load now.
+bool SonosUi::next_photo_() {
+  if (!this->photo_wanted_.empty())
+    return true;
   // One TLS connection at a time: two run out of internal DMA memory.
-  if (this->photo_urls_.empty() || this->photo_ == nullptr || this->photo_->is_decoding() || this->album_busy_)
-    return;
+  if (this->photo_urls_.empty() || this->album_busy_)
+    return false;
+  // The photo that shows stays until there are new addresses.
+  if (!this->list_good_() || (this->list_ended_ && this->photo_errors_ >= 5))
+    return false;
   // One photo that already shows: no need to load it again each minute.
   if (this->photo_urls_.size() == 1 && this->photo_shown_)
-    return;
+    return false;
   if (this->photo_index_ >= this->photo_urls_.size())
     this->photo_index_ = 0;
   const PString &url = this->photo_urls_[this->photo_index_++];
-  this->photo_->set_url(std::string(url.c_str(), url.size()));
-  this->photo_->update();
+  this->photo_wanted_.assign(url.c_str(), url.size());
+  return true;
 }
 
 void SonosUi::open_saver_() {
@@ -1719,8 +1950,8 @@ void SonosUi::check_saver_(const State &s, uint32_t now) {
   // that gives none never shows a black screen.
   if (!this->saver_on_ && !this->photo_shown_ && !this->album_broken_ && !this->photo_urls_.empty() &&
       (this->last_photo_ == 0 || now - this->last_photo_ > PHOTO_EVERY_MS)) {
-    this->last_photo_ = now;
-    this->next_photo_();
+    if (this->next_photo_())
+      this->last_photo_ = now;
   }
   if (!this->saver_on_) {
     if (!this->saver_ready_() || !this->alarm_coord_.empty() || this->page_now_ == SETUP)
@@ -1731,8 +1962,8 @@ void SonosUi::check_saver_(const State &s, uint32_t now) {
     this->open_saver_();
   }
   if (this->last_photo_ == 0 || now - this->last_photo_ > PHOTO_EVERY_MS) {
-    this->last_photo_ = now;
-    this->next_photo_();
+    if (this->next_photo_())
+      this->last_photo_ = now;
   }
   // Clock and what plays in the selected room.
   if (this->time_ != nullptr && this->time_->now().is_valid()) {
@@ -1935,12 +2166,19 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
       break;
     case K_FAV:
       if (sel != nullptr && index < (int) this->fav_ids_.size()) {
-        const core::Favorite *f = s.favorite(this->fav_ids_[index]);
+        std::string t;
+        for (const core::FavoriteRow &row : this->favorite_rows_(s, *sel))
+          if (row.id() == this->fav_ids_[index])
+            t = row.title();
         if (this->may_send_("play_favorite", sel->coordinator))
           ctl.play_favorite(sel->coordinator, this->fav_ids_[index]);
-        std::string t = f != nullptr ? f->title : "";
-        if (t.size() > 26)
-          t = t.substr(0, 24) + "\xE2\x80\xA6";
+        if (t.size() > 26) {
+          // Cut before a character, not inside one (UTF-8).
+          size_t end = 24;
+          while (end > 0 && (t[end] & 0xC0) == 0x80)
+            end--;
+          t = t.substr(0, end) + "\xE2\x80\xA6";
+        }
         this->toast_("Playing " + t);
         this->dirty_home_ = true;
         this->show_page_(HOME);
@@ -2076,8 +2314,7 @@ void SonosUi::run_debug_() {
         // One test image in place of the album, to check the screen.
         this->saver_test_ = !v.empty();
         this->photo_urls_.clear();
-        this->photo_shown_ = false;
-        show(this->saver_img_, false);
+        this->drop_photo_();
         this->album_hash_ = v.empty() ? 0 : 1;
         if (!v.empty())
           this->photo_urls_.push_back(PString(v.c_str()));

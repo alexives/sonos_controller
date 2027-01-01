@@ -1,0 +1,11 @@
+# The Panel as in a development build, with GET /ui. The tests of /ui are in
+# panel_debug/, with the speakers and the steps of panel/.
+esphome:
+  name: panel-debug-test
+  includes: [panel/speakers.h, panel/speakers.cpp, panel_debug]
+
+packages:
+  panel: !include panel.yaml
+
+sonos_ui:
+  debug_web: true

@@ -1,5 +1,5 @@
-"""Test version of web_server_base. sonos_dial_ui names its class for GET /ui,
-which this build does not have."""
+"""Test version of web_server_base: it listens on no port, and a test gives it
+requests (web_server_base.h)."""
 
 import esphome.codegen as cg
 import esphome.config_validation as cv

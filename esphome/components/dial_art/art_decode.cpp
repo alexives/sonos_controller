@@ -6,6 +6,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <vector>
 
 #include <JPEGDEC.h>
@@ -55,12 +56,170 @@ struct Crop {
 
 // ---------------------------------------------------------------- JPEG
 
+// The file as JPEGDEC gets it: only the segments that the picture needs, each
+// with a length that fits its kind. Metadata (EXIF, comments) is left out. From
+// the first scan on, the data goes through as it is.
+class JpegHeader {
+ public:
+  // Tables, the restart interval and the scan are far shorter.
+  static const int MAX_SEGMENT = 1000;
+  static const int FILL = 256;
+  bool bad = false;
+
+  explicit JpegHeader(const ReadFn &read) : read_(read) {}
+
+  int read(uint8_t *buf, int len) {
+    if (this->bad)
+      return 0;
+    if (this->at_ == this->have_ && this->fill_ > 0) {
+      const int n = std::min(len, this->fill_);
+      memset(buf, 0, n);
+      this->fill_ -= n;
+      return n;
+    }
+    if (this->at_ == this->have_ && this->pass_ == 0 && !this->scan_) {
+      const int n = this->next_();
+      if (n <= 0)
+        return n;
+    }
+    if (this->at_ < this->have_) {
+      const int n = std::min(len, this->have_ - this->at_);
+      memcpy(buf, this->start_ + this->at_, n);
+      this->at_ += n;
+      return n;
+    }
+    const int n = this->read_(buf, this->scan_ ? len : std::min(len, this->pass_));
+    if (n > 0 && !this->scan_)
+      this->pass_ -= n;
+    return n;
+  }
+
+ private:
+  // 1 for a byte, 0 at the end, < 0 when the read failed.
+  int byte_(uint8_t &b) { return read_full(this->read_, &b, 1); }
+
+  // Goes to the next segment that is passed on, and keeps its first 4 bytes
+  // (all of a frame). The first time, that is the 2 bytes of the file and the
+  // start of a comment of zeros: JPEGDEC takes a file for bad when it gets
+  // less than 256 bytes at the start, which a small one can be without its
+  // metadata.
+  int next_() {
+    int n;
+    uint8_t b = 0;
+    if (!this->began_) {
+      this->began_ = true;
+      if ((n = read_full(this->read_, this->start_, 2)) <= 0)
+        return n;
+      if (n < 2)
+        return 0;
+      const uint8_t comment[] = {0xFF, 0xFE, (FILL + 2) >> 8, (FILL + 2) & 0xFF};
+      memcpy(this->start_ + 2, comment, sizeof comment);
+      this->fill_ = FILL;
+      this->at_ = 0;
+      return this->have_ = 2 + sizeof comment;
+    }
+    while (true) {
+      // As JPEGDEC does, skip what is between the segments.
+      do {
+        if ((n = this->byte_(b)) <= 0)
+          return n;
+      } while (b != 0xFF);
+      while (b == 0xFF)
+        if ((n = this->byte_(b)) <= 0)
+          return n;
+      const uint8_t marker = b;
+      if (marker < 0xC0 || (marker >= 0xD0 && marker <= 0xD9))
+        continue;
+      uint8_t size[2];
+      if ((n = read_full(this->read_, size, 2)) < 2)
+        return std::min(n, 0);
+      int left = (size[0] << 8 | size[1]) - 2;
+      // SOF0 to SOF3, DHT, SOS, DQT and DRI.
+      const bool wanted = marker <= 0xC4 || marker == 0xDA || marker == 0xDB || marker == 0xDD;
+      if (left < 0 || (wanted && left > MAX_SEGMENT)) {
+        this->bad = true;
+        return 0;
+      }
+      if (!wanted) {
+        uint8_t skip[128];
+        for (; left > 0; left -= n)
+          if ((n = this->read_(skip, std::min<int>(sizeof skip, left))) <= 0)
+            return n;
+        continue;
+      }
+      this->start_[0] = 0xFF;
+      this->start_[1] = marker;
+      memcpy(this->start_ + 2, size, 2);
+      this->at_ = 0;
+      // A frame has 6 bytes and 3 for each of 1 to 4 components. It is read in
+      // full and checked.
+      if (marker <= 0xC3) {
+        uint8_t *frame = this->start_ + 4;
+        if (left < 9 || left > MAX_FRAME) {
+          this->bad = true;
+          return 0;
+        }
+        if ((n = read_full(this->read_, frame, left)) < left)
+          return std::min(n, 0);
+        if (left != 6 + 3 * frame[5]) {
+          this->bad = true;
+          return 0;
+        }
+        return this->have_ = 4 + left;
+      }
+      this->pass_ = left;
+      this->scan_ = marker == 0xDA;
+      return this->have_ = 4;
+    }
+  }
+
+  static const int MAX_FRAME = 6 + 3 * 4;
+  const ReadFn &read_;
+  uint8_t start_[4 + MAX_FRAME];
+  int at_ = 0, have_ = 0, pass_ = 0, fill_ = 0;
+  bool began_ = false, scan_ = false;
+};
+
+// What JPEGDEC knows about its place in the file. It has no function for that,
+// and its only member is this.
+const JPEGIMAGE &state(const JPEGDEC &jpeg) {
+  static_assert(std::is_standard_layout_v<JPEGDEC> && sizeof(JPEGDEC) == sizeof(JPEGIMAGE));
+  return reinterpret_cast<const JPEGIMAGE &>(jpeg);
+}
+
 struct JpegJob {
   const ReadFn *read;
+  const JPEGIMAGE *jpeg;
   Target t;
   bool failed = false;
+  bool ended = false;  // all of the file was read
   bool average = false;
+  bool progressive = false;
+  int scale = 1, w = 0, h = 0;  // the size as the decoder gives it
+  int rows = 0;                 // from the top, that were drawn over the full width
   std::vector<int16_t> sx, sy;  // output column, row -> source column, row
+
+  // The decoder does not say that a file ends before its picture does: it goes
+  // on with what is in its buffer, or draws gray. The file is read ahead of
+  // that, so its end alone says nothing.
+  bool from_file(const JPEGDRAW &d) const {
+    const JPEGIMAGE &s = *this->jpeg;
+    if (!this->progressive)
+      return !this->ended || s.iVLCOff + static_cast<int>(s.bb.ulBitOff + 7) / 8 <= s.iVLCSize;
+    // Drawn after the last scan. The first scans have the mean color of each
+    // block, for all the rows; the ones after them only make it sharper. So a
+    // row is there when its mean colors are.
+    if (s.ucQuantScanned != (1 << s.ucNumComponents) - 1)
+      return false;  // a color without a scan
+    if (s.iScanStart != 0 || s.cApproxBitsHigh != 0 || s.iScanY >= s.iScanCY)
+      return true;
+    const int own = s.ucComponentsInScan > 1 ? 1 : std::max<int>(1, s.JPCI[s.ucScanComp].v_samp_factor);
+    const int blocks = s.JPCI[0].v_samp_factor / own;  // of the picture, in a row of the scan
+    return d.y + d.iHeight <= s.iScanY * blocks * 8 / this->scale;
+  }
+
+  // Four of five rows are enough to know an album by.
+  bool enough() const { return this->rows * 5 >= this->h * 4; }
 };
 
 int32_t jpeg_read(JPEGFILE *f, uint8_t *buf, int32_t len) {
@@ -71,8 +230,10 @@ int32_t jpeg_read(JPEGFILE *f, uint8_t *buf, int32_t len) {
     n = 0;
   }
   f->iPos += n;
-  if (n < len)
+  if (n < len) {
     f->iSize = f->iPos;  // the size was not known: this is the end
+    job->ended = true;
+  }
   return n;
 }
 
@@ -90,6 +251,10 @@ void jpeg_close(void *) {}
 
 int jpeg_draw(JPEGDRAW *d) {
   auto *job = static_cast<JpegJob *>(d->pUser);
+  if (!job->from_file(*d))
+    return 0;  // ends the decode
+  if (d->x + d->iWidthUsed >= job->w)
+    job->rows = d->y + d->iHeight;
   const int size = job->t.size;
   for (int y = 0; y < size; y++) {
     const int sy = job->sy[y] - d->y;
@@ -131,22 +296,38 @@ bool decode_jpeg(const ReadFn &read, Target &t, std::string &error) {
   });
   if (!t.open(error))
     return false;
+  JpegHeader header(read);
+  const ReadFn filtered = [&header](uint8_t *buf, int len) { return header.read(buf, len); };
   JpegJob job{};
-  job.read = &read;
+  job.read = &filtered;
+  job.jpeg = &state(*jpeg);
   job.t = t;
   if (!jpeg->open(&job, INT32_MAX, jpeg_close, jpeg_read, jpeg_seek, jpeg_draw)) {
-    error = "bad JPEG header, error " + std::to_string(jpeg->getLastError());
+    error = header.bad ? std::string("bad JPEG header")
+                       : "bad JPEG header, error " + std::to_string(jpeg->getLastError());
     return false;
   }
   jpeg->setUserPointer(&job);
   jpeg->setPixelType(RGB565_LITTLE_ENDIAN);
   const int w = jpeg->getWidth(), h = jpeg->getHeight();
+  if (w <= 0 || h <= 0) {
+    error = "JPEG: no size";
+    return false;
+  }
+  if (w > INT16_MAX || h > INT16_MAX) {  // sx and sy
+    error = "JPEG: too large";
+    return false;
+  }
   // The decoder can give 1/2, 1/4 or 1/8 of the size for much less work.
   int scale = 1, option = 0;
   while (scale < 8 && std::min(w, h) / (scale * 2) >= t.size)
     scale *= 2;
   option = scale == 1 ? 0 : scale;  // JPEG_SCALE_HALF = 2, _QUARTER = 4, _EIGHTH = 8
-  const Crop c((w + scale - 1) / scale, (h + scale - 1) / scale);
+  job.scale = scale;
+  job.w = (w + scale - 1) / scale;
+  job.h = (h + scale - 1) / scale;
+  job.progressive = jpeg->getJPEGType() == JPEG_MODE_PROGRESSIVE;
+  const Crop c(job.w, job.h);
   job.average = c.side * 2 >= t.size * 3;
   for (int i = 0; i < t.size; i++) {
     int s = (2 * i + 1) * c.side / (2 * t.size);
@@ -157,16 +338,20 @@ bool decode_jpeg(const ReadFn &read, Target &t, std::string &error) {
   }
   const int ok = jpeg->decode(0, 0, option);
   const int err = jpeg->getLastError();
-  const bool progressive = jpeg->getJPEGType() == JPEG_MODE_PROGRESSIVE;
   jpeg->close();
   if (job.failed) {
     error = "the download stopped";
     return false;
   }
-  if (!ok) {
+  // What stands in for the rest of a cut file can be an error too.
+  if (!ok && !(job.ended && job.enough())) {
     error = err == JPEG_ERROR_MEMORY ? "no memory for a " + std::to_string(w) + " x " + std::to_string(h) +
-                                           (progressive ? " progressive JPEG" : " JPEG")
+                                           (job.progressive ? " progressive JPEG" : " JPEG")
                                      : "JPEG error " + std::to_string(err);
+    return false;
+  }
+  if (!job.enough()) {
+    error = "JPEG: the file ends early";
     return false;
   }
   return true;

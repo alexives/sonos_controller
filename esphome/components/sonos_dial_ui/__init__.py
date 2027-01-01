@@ -19,6 +19,7 @@ sonos_dial_ui_ns = cg.esphome_ns.namespace("sonos_dial_ui")
 SonosDialUi = sonos_dial_ui_ns.class_("SonosDialUi", cg.Component)
 SonosComponent = cg.esphome_ns.namespace("sonos").class_("SonosComponent", cg.Component)
 PanelSettings = cg.esphome_ns.namespace("panel_settings").class_("PanelSettings", cg.Component)
+DialUpdate = cg.esphome_ns.namespace("dial_update").class_("DialUpdate", cg.Component)
 DialArt = cg.esphome_ns.namespace("dial_art").class_("DialArt", cg.Component)
 
 # m/s/b = Fredoka 500/600/700; n = digits only; i = icons.
@@ -36,6 +37,7 @@ CONF_PRESS = "press"
 CONF_BACKLIGHT = "backlight"
 CONF_FONTS = "fonts"
 CONF_DEBUG_WEB = "debug_web"
+CONF_UPDATE_ID = "update_id"
 
 
 def _use_lvgl_parts(config):
@@ -60,6 +62,8 @@ CONFIG_SCHEMA = cv.All(
             cv.Required(CONF_PRESS): cv.use_id(binary_sensor.BinarySensor),
             cv.Required(CONF_BACKLIGHT): cv.use_id(light.LightState),
             cv.Required(CONF_FONTS): cv.Schema({cv.Required(k): lv_font for k in FONTS}),
+            # Release builds: the screen shows an install.
+            cv.Optional(CONF_UPDATE_ID): cv.use_id(DialUpdate),
             # Development builds only: GET /ui works the UI and reads the
             # screen without a hand on the Dial (tools/dialshot.py).
             cv.Optional(CONF_DEBUG_WEB, default=False): cv.boolean,
@@ -88,6 +92,9 @@ async def to_code(config):
         cg.add(setter(await cg.get_variable(config[key])))
     for key in FONTS:
         cg.add(var.add_font(key, await cg.get_variable(config[CONF_FONTS][key])))
+    if CONF_UPDATE_ID in config:
+        update = await cg.get_variable(config[CONF_UPDATE_ID])
+        cg.add(var.set_updating(cg.RawExpression(f"[]() {{ return {update}->installing(); }}")))
     if config[CONF_DEBUG_WEB]:
         cg.add_define("USE_SONOS_DIAL_UI_DEBUG")
         base = await cg.get_variable(config[web_server_base.CONF_WEB_SERVER_BASE_ID])

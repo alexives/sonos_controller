@@ -1,5 +1,5 @@
-"""Test version of dial_art: it never has a picture, so the UI draws its
-colored tiles."""
+"""Test version of dial_art: it has no picture, so the UI draws its colored
+tiles, until a test gives it one. ../../parts has the tests of the real one."""
 
 import esphome.codegen as cg
 import esphome.config_validation as cv

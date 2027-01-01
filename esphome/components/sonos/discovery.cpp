@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <iterator>
+#include <utility>
 
 #include "clock.h"
 #include "http.h"
@@ -27,6 +28,26 @@ void set_error(std::string *error, const std::string &msg) {
     *error = msg;
 }
 
+#ifndef ESP_PLATFORM
+UdpWait &udp_wait_for_test() {
+  static UdpWait wait;
+  return wait;
+}
+#endif
+
+// Whether a datagram is there within `ms`.
+bool wait_for_data(int fd, int64_t ms) {
+#ifndef ESP_PLATFORM
+  if (udp_wait_for_test())
+    return udp_wait_for_test()(fd, ms);
+#endif
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(fd, &rfds);
+  timeval tv{static_cast<long>(ms / 1000), static_cast<int>((ms % 1000) * 1000)};
+  return select(fd + 1, &rfds, nullptr, nullptr, &tv) > 0;
+}
+
 // Receives datagrams on `fd` until `deadline`, calling `on_packet` for each.
 template<typename F> void receive_until(int fd, int64_t deadline, F on_packet) {
   uint8_t buf[2048];
@@ -34,11 +55,7 @@ template<typename F> void receive_until(int fd, int64_t deadline, F on_packet) {
     int64_t left = deadline - now_ms();
     if (left <= 0)
       return;
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(fd, &rfds);
-    timeval tv{static_cast<long>(left / 1000), static_cast<int>((left % 1000) * 1000)};
-    if (select(fd + 1, &rfds, nullptr, nullptr, &tv) <= 0)
+    if (!wait_for_data(fd, left))
       return;
     sockaddr_in from{};
     socklen_t len = sizeof(from);
@@ -253,7 +270,20 @@ int open_udp(std::string *error) {
   return fd;
 }
 
+#ifdef SONOS_TEST_HOOKS
+UdpRoute &udp_route_for_test() {
+  static UdpRoute route;
+  return route;
+}
+#endif
+
 void send_to(int fd, const char *group, uint16_t port, const std::string &data) {
+#ifdef SONOS_TEST_HOOKS
+  std::string to = group;
+  if (udp_route_for_test())
+    udp_route_for_test()(to, port);
+  group = to.c_str();
+#endif
   sockaddr_in dst{};
   dst.sin_family = AF_INET;
   dst.sin_port = htons(port);
@@ -276,6 +306,13 @@ void merge(std::vector<DiscoveredPlayer> &into, const DiscoveredPlayer &p) {
 
 }  // namespace
 
+#ifdef SONOS_TEST_HOOKS
+void set_udp_route_for_test(UdpRoute route) { udp_route_for_test() = std::move(route); }
+#ifndef ESP_PLATFORM
+void set_udp_wait_for_test(UdpWait wait) { udp_wait_for_test() = std::move(wait); }
+#endif
+#endif
+
 std::vector<DiscoveredPlayer> mdns_players(const std::list<MdnsInstance> &found) {
   std::vector<DiscoveredPlayer> out;
   for (const auto &inst : found) {
@@ -291,38 +328,6 @@ std::vector<DiscoveredPlayer> mdns_players(const std::list<MdnsInstance> &found)
     merge(out, p);
   }
   return out;
-}
-
-std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) {
-  std::vector<DiscoveredPlayer> out;
-  int fd = open_udp(error);
-  if (fd < 0)
-    return out;
-  // A query from a port other than 5353 is a "legacy unicast" query: the
-  // responders answer to our port directly (RFC 6762 section 6.7).
-  std::string q;
-  q.append("\0\0\0\0\0\1\0\0\0\0\0\0", 12);  // id 0, flags 0, 1 question
-  put_name(q, "_sonos._tcp.local");
-  q.append("\0\x0c\0\x01", 4);  // PTR, IN
-  send_to(fd, "224.0.0.251", 5353, q);
-
-  std::list<MdnsInstance> found;
-  int64_t deadline = now_ms() + timeout_ms;
-  int64_t resend = now_ms() + timeout_ms / 3;
-  bool resent = false;
-  while (now_ms() < deadline) {
-    int64_t until = resent ? deadline : std::min(deadline, resend);
-    receive_until(fd, until, [&](const uint8_t *pkt, size_t len, const std::string &from) {
-      parse_mdns(pkt, len, from, found);
-    });
-    if (!resent) {
-      send_to(fd, "224.0.0.251", 5353, q);
-      resent = true;
-    }
-  }
-  ::close(fd);
-
-  return mdns_players(found);
 }
 
 void parse_ssdp_reply(const std::string &s, const std::string &from, std::list<SsdpPlayer> &found) {
@@ -375,30 +380,98 @@ void parse_ssdp_reply(const std::string &s, const std::string &from, std::list<S
     found.push_back({p, from});
 }
 
-std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) {
+std::vector<DiscoveredPlayer> ssdp_players(const std::list<SsdpPlayer> &found) {
   std::vector<DiscoveredPlayer> out;
-  std::list<SsdpPlayer> found;
-  int fd = open_udp(error);
-  if (fd < 0)
-    return out;
-  const std::string msg =
-      "M-SEARCH * HTTP/1.1\r\n"
-      "HOST: 239.255.255.250:1900\r\n"
-      "MAN: \"ssdp:discover\"\r\n"
-      "MX: 1\r\n"
-      "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n";
-  send_to(fd, "239.255.255.250", 1900, msg);
-  auto handle = [&](const uint8_t *pkt, size_t len, const std::string &from) {
-    parse_ssdp_reply(std::string(reinterpret_cast<const char *>(pkt), len), from, found);
-  };
-  int64_t half = now_ms() + timeout_ms / 2;
-  receive_until(fd, half, handle);
-  send_to(fd, "239.255.255.250", 1900, msg);
-  receive_until(fd, now_ms() + timeout_ms / 2, handle);
-  ::close(fd);
   for (const auto &f : found)
     merge(out, f.player);
   return out;
+}
+
+bool PlayerSearch::start(How how, int timeout_ms, std::string *error) {
+  this->stop();
+  this->fd_ = open_udp(error);
+  if (this->fd_ < 0)
+    return false;
+  this->how_ = how;
+  this->left_ms_ = timeout_ms;
+  this->ask_at_left_ = timeout_ms - timeout_ms / (how == How::MDNS ? 3 : 2);
+  this->ask_();
+  return true;
+}
+
+void PlayerSearch::ask_() {
+  if (this->how_ == How::SSDP) {
+    send_to(this->fd_, "239.255.255.250", 1900,
+            "M-SEARCH * HTTP/1.1\r\n"
+            "HOST: 239.255.255.250:1900\r\n"
+            "MAN: \"ssdp:discover\"\r\n"
+            "MX: 1\r\n"
+            "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n");
+    return;
+  }
+  // A query from a port other than 5353 is a "legacy unicast" query: the
+  // responders answer to our port directly (RFC 6762 section 6.7).
+  std::string q;
+  q.append("\0\0\0\0\0\1\0\0\0\0\0\0", 12);  // id 0, flags 0, 1 question
+  put_name(q, "_sonos._tcp.local");
+  q.append("\0\x0c\0\x01", 4);  // PTR, IN
+  send_to(this->fd_, "224.0.0.251", 5353, q);
+}
+
+bool PlayerSearch::receive(int wait_ms) {
+  if (this->fd_ < 0)
+    return true;
+  const int64_t begin = now_ms();
+  int64_t wait = std::min<int64_t>(wait_ms, this->left_ms_);
+  if (this->ask_at_left_ >= 0)
+    wait = std::min(wait, this->left_ms_ - this->ask_at_left_);
+  receive_until(this->fd_, begin + wait, [this](const uint8_t *pkt, size_t len, const std::string &from) {
+    if (this->how_ == How::MDNS)
+      parse_mdns(pkt, len, from, this->mdns_);
+    else
+      parse_ssdp_reply(std::string(reinterpret_cast<const char *>(pkt), len), from, this->ssdp_);
+  });
+  this->left_ms_ -= now_ms() - begin;
+  if (this->ask_at_left_ >= 0 && this->left_ms_ <= this->ask_at_left_) {
+    this->ask_();
+    this->ask_at_left_ = -1;
+  }
+  return this->left_ms_ <= 0;
+}
+
+std::vector<DiscoveredPlayer> PlayerSearch::take() {
+  auto out = this->how_ == How::MDNS ? mdns_players(this->mdns_) : ssdp_players(this->ssdp_);
+  this->stop();
+  return out;
+}
+
+void PlayerSearch::stop() {
+  if (this->fd_ >= 0)
+    ::close(this->fd_);
+  this->fd_ = -1;
+  this->mdns_.clear();
+  this->ssdp_.clear();
+}
+
+namespace {
+
+std::vector<DiscoveredPlayer> search(PlayerSearch::How how, int timeout_ms, std::string *error) {
+  PlayerSearch s;
+  if (!s.start(how, timeout_ms, error))
+    return {};
+  while (!s.receive(timeout_ms)) {
+  }
+  return s.take();
+}
+
+}  // namespace
+
+std::vector<DiscoveredPlayer> mdns_discover(int timeout_ms, std::string *error) {
+  return search(PlayerSearch::How::MDNS, timeout_ms, error);
+}
+
+std::vector<DiscoveredPlayer> ssdp_discover(int timeout_ms, std::string *error) {
+  return search(PlayerSearch::How::SSDP, timeout_ms, error);
 }
 
 bool parse_ssdp_notify(const std::string &msg, SsdpNotify &out) {
@@ -447,6 +520,15 @@ bool parse_ssdp_notify(const std::string &msg, SsdpNotify &out) {
 
 bool SsdpListener::start(std::string *error) {
   this->stop();
+  std::string group = "239.255.255.250";
+  uint16_t port = 1900;
+  in_addr_t iface = htonl(INADDR_ANY);
+#ifdef SONOS_TEST_HOOKS
+  if (udp_route_for_test()) {
+    udp_route_for_test()(group, port);
+    iface = htonl(INADDR_LOOPBACK);
+  }
+#endif
   int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (fd < 0) {
     set_error(error, "SSDP listener: socket failed");
@@ -459,7 +541,7 @@ bool SsdpListener::start(std::string *error) {
 #endif
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_port = htons(1900);
+  addr.sin_port = htons(port);
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
     set_error(error, "SSDP listener: bind to port 1900 failed");
@@ -467,8 +549,8 @@ bool SsdpListener::start(std::string *error) {
     return false;
   }
   ip_mreq mreq{};
-  inet_pton(AF_INET, "239.255.255.250", &mreq.imr_multiaddr);
-  mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+  inet_pton(AF_INET, group.c_str(), &mreq.imr_multiaddr);
+  mreq.imr_interface.s_addr = iface;
   if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
     set_error(error, "SSDP listener: multicast join failed");
     ::close(fd);
@@ -543,6 +625,25 @@ bool read_device_info(const std::string &ip, DeviceInfo &info, std::string *erro
     set_error(error, "bad device description");
     return false;
   }
+  return true;
+}
+
+bool read_speaker_uuid(const std::string &ip, std::string &uuid, std::string *error) {
+  static const size_t START = 3000;  // the ID of a real speaker is in the first 1000 bytes
+  HttpResponse resp;
+  size_t left = START;
+  auto start = [&left](std::string &piece) {
+    piece.resize(std::min(piece.size(), left));
+    left -= piece.size();
+  };
+  if (!http_request(ip, 1400, "GET", "/xml/device_description.xml", {}, "", resp, 4000, error, start))
+    return false;
+  const std::string udn = resp.status == 200 ? xml_text(resp.body, "UDN") : "";
+  if (udn.compare(0, 5, "uuid:") != 0) {
+    set_error(error, "no speaker ID from " + ip);
+    return false;
+  }
+  uuid = udn.substr(5);
   return true;
 }
 

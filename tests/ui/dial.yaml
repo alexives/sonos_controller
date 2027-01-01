@@ -1,0 +1,38 @@
+# The real Dial UI (dial-ui.yaml, sonos_dial_ui) and the real Sonos controller
+# on the host platform, against fake speakers. For dial-ui-test.yaml and
+# dial-debug-test.yaml.
+packages:
+  common: !include common.yaml
+  ui: !include ../../esphome/dial-ui.yaml
+
+# An install of new firmware, which dial/speakers.h has a number for.
+esphome:
+  on_boot:
+    then:
+      - lambda: id(dial_ui).set_updating([]() { return dial::updating.load(); });
+
+dial_art:
+
+panel_settings:
+  default_room: RINCON_K
+
+display:
+  - platform: snapshot
+    id: main_display
+    dimensions: 240x240
+    update_interval: never
+    auto_clear_enabled: false
+
+sensor:
+  - platform: template
+    id: ring
+
+binary_sensor:
+  - platform: template
+    id: ring_press
+
+ui_test:
+  display: main_display
+  touch: main_touch
+  ring: ring
+  press: ring_press

@@ -15,11 +15,24 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <utility>
+
+// The tests of the core have it. A program with no core, and the UI tests, do not.
+#if __has_include("http.h")
+#include "http.h"
+#endif
 
 namespace fake {
 
 namespace {
+
+// The network that started last.
+std::atomic<Network *> g_network{nullptr};
+// A test connected, and the system can need a moment to hand that over: how many
+// times event_can_come() still says yes, whatever the network does.
+std::atomic<int> g_connecting{0};
 
 const std::pair<const char *, const char *> EVENT_PATHS[] = {
     {"/MediaRenderer/AVTransport/Event", "AVTransport"},
@@ -29,6 +42,7 @@ const std::pair<const char *, const char *> EVENT_PATHS[] = {
     {"/AlarmClock/Event", "AlarmClock"},
     {"/DeviceProperties/Event", "DeviceProperties"},
     {"/ZoneGroupTopology/Event", "ZoneGroupTopology"},
+    {"/AudioIn/Event", "AudioIn"},
 };
 
 std::string replace_all(std::string s, const std::string &from, const std::string &to) {
@@ -85,6 +99,7 @@ void set_timeout(int fd, int ms) {
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+// real time: the fake speakers send and try again in real time, as real ones
 int64_t steady_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -116,7 +131,11 @@ int listen_local(uint16_t &port) {
   return listen_on("127.0.0.1", port);
 }
 
-int connect_local(uint16_t port) { return connect_to("127.0.0.1", port); }
+int connect_local(uint16_t port) {
+  const int fd = connect_to("127.0.0.1", port);
+  g_connecting = 200;  // asked once each millisecond: as long as one step of the controller waits
+  return fd;
+}
 
 int connect_to(const std::string &host, uint16_t port, int timeout_ms) {
   int fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -171,6 +190,8 @@ int Speaker::count(const std::string &action) const {
 Network::Network() { signal(SIGPIPE, SIG_IGN); }
 
 Network::~Network() {
+  Network *self = this;
+  g_network.compare_exchange_strong(self, nullptr);
   {
     std::lock_guard<std::mutex> g(this->lock_);
     this->stop_ = true;
@@ -192,11 +213,31 @@ Speaker &Network::add(const std::string &uuid, const std::string &ip, const std:
   s.ip = ip;
   s.name = name;
   s.household = household;
-  this->houses_[household];
+  const bool second = this->houses_.size() == 1;
+  if (this->houses_.count(household) == 0)
+    this->houses_[household].type = second ? 1 : 2;
   return s;
 }
 
+bool Network::event_can_come() {
+  if (g_connecting > 0) {
+    g_connecting--;
+    return true;
+  }
+  Network *net = g_network;
+  return net == nullptr || !net->idle();
+}
+
+void Network::set_type(const std::string &household, int type) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->houses_[household].type = type;
+}
+
 void Network::start() {
+  g_network = this;
+#if __has_include("http.h")
+  sonos_core::event_can_come_for_test = event_can_come;
+#endif
   for (auto &kv : this->speakers_) {
     Server &srv = this->servers_[kv.first];
     srv.port = kv.second.port;
@@ -217,6 +258,7 @@ void Network::with(const std::string &uuid, const std::function<void(Speaker &)>
   {
     std::lock_guard<std::mutex> g(this->lock_);
     fn(this->speakers_.at(uuid));
+    this->houses_[this->speakers_.at(uuid).household];  // it can be in a new one, and still gets requests
   }
   this->wake_.notify_all();
 }
@@ -245,7 +287,22 @@ std::vector<std::pair<std::string, std::string>> Network::alive() {
 
 size_t Network::subscriptions() {
   std::lock_guard<std::mutex> g(this->lock_);
+  this->drop_ended_();
   return this->subs_.size();
+}
+
+std::vector<std::string> Network::take_calls() {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return std::exchange(this->calls_, {});
+}
+
+std::string Network::sid_of(const std::string &uuid, const std::string &service) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->drop_ended_();
+  for (const auto &s : this->subs_)
+    if (s.uuid == uuid && (service.empty() || s.service == service))
+      return s.sid;
+  return "";
 }
 
 bool Network::idle() {
@@ -287,6 +344,18 @@ void Network::start_alarm(const std::string &coordinator, const std::string &id)
   s.alarm_id = id;
   s.state = "PLAYING";
   this->notify_change_(s, "AVTransport", "<r:AlarmRunning val=\"1\"/>");
+  this->notify_transport_(s);
+}
+
+void Network::snooze(const std::string &coordinator) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(coordinator);
+  if (!s.alarm)
+    return;
+  s.snooze = true;
+  s.state = "STOPPED";
+  this->notify_change_(s, "AVTransport", "<r:SnoozeRunning val=\"1\"/>");
+  this->notify_transport_(s);
 }
 
 void Network::end_alarm(const std::string &coordinator) {
@@ -295,6 +364,7 @@ void Network::end_alarm(const std::string &coordinator) {
   s.alarm = s.snooze = false;
   s.state = "STOPPED";
   this->notify_change_(s, "AVTransport", "<r:AlarmRunning val=\"0\"/><r:SnoozeRunning val=\"0\"/>");
+  this->notify_transport_(s);
 }
 
 void Network::play_track(const std::string &coordinator, size_t index) {
@@ -319,17 +389,115 @@ void Network::rename(const std::string &uuid, const std::string &name) {
   this->notify_topology_(this->speakers_.at(uuid).household);
 }
 
+void Network::name_input(const std::string &uuid, const std::string &name, const std::string &connected) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(uuid);
+  s.input_name = name;
+  s.line_in_connected = connected;
+  this->notify_(s, "AudioIn", this->house_vars_(s, "AudioIn"));
+}
+
 void Network::leave(const std::string &uuid) {
   std::lock_guard<std::mutex> g(this->lock_);
   this->leave_(this->speakers_.at(uuid));
 }
 
-void Network::reboot(const std::string &uuid) {
+void Network::join(const std::string &uuid, const std::string &to) {
   std::lock_guard<std::mutex> g(this->lock_);
+  const std::string coordinator = this->speakers_.at(to).coordinator;
+  if (this->speakers_.at(uuid).coordinator != coordinator)
+    this->join_(this->speakers_.at(uuid), coordinator);
+}
+
+void Network::set_mute(const std::string &uuid, bool mute) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(uuid);
+  s.mute = mute;
+  this->notify_volume_(s);
+  this->notify_group_volume_(s.coordinator);
+}
+
+void Network::play_queue(const std::string &uuid, std::vector<Track> queue, size_t index) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->coord_(this->speakers_.at(uuid));
+  s.uri = "x-rincon-queue:" + s.uuid + "#0";
+  s.meta = s.enqueued_uri = s.enqueued_meta = "";
+  s.queue = std::move(queue);
+  s.track = index;
+  s.state = "PLAYING";
+  this->notify_transport_(s);
+}
+
+void Network::drop_ended_() {
+  std::vector<Sub> ended;
+  for (const auto &s : this->subs_)
+    if (this->ended_(s))
+      ended.push_back(s);
+  auto goes = [&](const Sub &s) {
+    return std::any_of(ended.begin(), ended.end(), [&](const Sub &e) {
+      return e.sid == s.sid ||
+             (this->options.end_takes_others && e.uuid == s.uuid && e.host == s.host && e.port == s.port);
+    });
+  };
+  this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(), goes), this->subs_.end());
+}
+void Network::forget_subscriptions_(const std::string &uuid) {
   this->subs_.erase(
       std::remove_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.uuid == uuid; }),
       this->subs_.end());
+}
+
+void Network::reboot(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->forget_subscriptions_(uuid);
   this->speakers_.at(uuid).boot_seq++;
+}
+
+void Network::power_off(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->forget_subscriptions_(uuid);
+  this->speakers_.at(uuid).dead = true;
+}
+
+void Network::power_on(const std::string &uuid) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(uuid);
+  s.dead = s.alarm = s.snooze = false;
+  s.state = "STOPPED";
+  s.boot_seq++;
+  this->wake_.notify_all();  // a request that came before the power went ends now
+}
+
+void Network::set_ip(const std::string &uuid, const std::string &ip) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->speakers_.at(uuid).ip = ip;
+}
+
+void Network::swap_ips(const std::string &a, const std::string &b) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  std::swap(this->speakers_.at(a).ip, this->speakers_.at(b).ip);
+}
+
+std::vector<Favorite> Network::favorites(const std::string &household) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->houses_.at(household).favorites;
+}
+
+std::vector<Alarm> Network::alarms(const std::string &household) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  return this->houses_.at(household).alarms;
+}
+
+bool Network::event_address(std::string &host, uint16_t &port) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  for (const auto &s : this->subs_) {
+    if (this->ended_(s))
+      continue;
+    host = s.host;
+    port = s.port;
+    return true;
+  }
+  return false;
 }
 
 void Network::send_topology(const std::string &household) {
@@ -378,6 +546,7 @@ int Network::group_volume_(const std::string &coordinator) {
 }
 
 void Network::leave_(Speaker &s) {
+  std::string rest = s.coordinator;  // the group that stays
   auto members = this->members_(s.coordinator);
   if (s.coordinator == s.uuid && members.size() > 1) {
     // The music stays with the others: one of them takes over.
@@ -393,13 +562,30 @@ void Network::leave_(Speaker &s) {
       if (m != &s)
         m->coordinator = heir->uuid;
     this->notify_transport_(*heir);
+    rest = heir->uuid;
   }
   s.coordinator = s.uuid;
   s.state = "STOPPED";
   s.uri = "x-rincon-queue:" + s.uuid + "#0";
+  s.meta = s.enqueued_uri = s.enqueued_meta = "";
   s.queue.clear();
   this->notify_topology_(s.household);
   this->notify_transport_(s);
+  this->notify_group_volume_(s.uuid);
+  if (rest != s.uuid)
+    this->notify_group_volume_(rest);
+}
+
+void Network::join_(Speaker &s, const std::string &coordinator) {
+  std::string to = coordinator;
+  if (this->members_(s.coordinator).size() > 1)
+    this->leave_(s);
+  s.coordinator = this->speakers_.at(to).coordinator;  // leave_() can give the group to another one
+  s.uri.clear();
+  s.meta = s.enqueued_uri = s.enqueued_meta = "";
+  s.queue.clear();
+  this->notify_topology_(s.household);
+  this->notify_group_volume_(s.coordinator);
 }
 
 std::string Network::topology_(const std::string &household) {
@@ -412,13 +598,20 @@ std::string Network::topology_(const std::string &household) {
             "WifiEnabled=\"1\" EthLink=\"0\" Orientation=\"0\" RoomCalibrationState=\"4\" SecureRegState=\"3\" "
             "VoiceConfigState=\"0\" MicEnabled=\"0\" HeadphoneSwapActive=\"0\" AirPlayEnabled=\"1\" "
             "LineInActiveMask=\"0\" MoreInfo=\"\" SSLPort=\"1443\" HHSSLPort=\"1843\"";
-  auto member = [&rest](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
+  const int type = this->houses_.at(household).type;
+  const std::string gen = type != 0 ? " SWGen=\"" + std::to_string(type) + "\"" : "";
+  auto member = [&rest, &gen](const Speaker &s, const char *tag, const std::string &more, const std::string &inner) {
     return std::string("<") + tag + " UUID=\"" + s.uuid + "\" Location=\"http://" + s.ip +
            ":1400/xml/device_description.xml\" ZoneName=\"" + esc(s.name) +
-           "\" Icon=\"\" Configuration=\"1\" SoftwareVersion=\"85.0-64200\" SWGen=\"2\"" + more +
+           "\" Icon=\"\" Configuration=\"1\" SoftwareVersion=\"85.0-64200\"" + gen + more +
            " BootSeq=\"" + std::to_string(s.boot_seq) + "\" WirelessMode=\"1\" IdleState=\"1\"" + rest +
            (inner.empty() ? "/>" : ">" + inner + "</" + tag + ">");
   };
+  // Hidden, and the list does not say which room it belongs to.
+  std::string alone;
+  for (const auto &o : this->speakers_)
+    if (o.second.household == household && !o.second.pair_of.empty() && !this->speakers_.count(o.second.pair_of))
+      alone += member(o.second, "ZoneGroupMember", " Invisible=\"1\"", "");
   std::string out = "<ZoneGroupState><ZoneGroups>";
   for (const auto &kv : this->speakers_) {
     const Speaker &c = kv.second;
@@ -440,6 +633,8 @@ std::string Network::topology_(const std::string &household) {
         if (o.second.pair_of == m->uuid)
           out += member(o.second, "ZoneGroupMember", " Invisible=\"1\"" + more, "");
     }
+    out += alone;
+    alone.clear();
     out += "</ZoneGroup>";
   }
   return out + "</ZoneGroups><VanishedDevices></VanishedDevices></ZoneGroupState>";
@@ -450,7 +645,9 @@ std::string Network::track_meta_(const Speaker &s) {
     const Track &t = s.queue[s.track];
     return didl("<item id=\"-1\" parentID=\"-1\" restricted=\"true\"><res protocolInfo=\"http:*:audio/mp4:*\">" +
                 esc(t.uri) + "</res><r:streamContent></r:streamContent>" +
-                (this->options.art ? "<upnp:albumArtURI>/getaa?s=1&amp;u=" + esc(t.uri) + "</upnp:albumArtURI>" : "") +
+                (!t.art.empty()        ? "<upnp:albumArtURI>" + esc(t.art) + "</upnp:albumArtURI>"
+                 : this->options.art ? "<upnp:albumArtURI>/getaa?s=1&amp;u=" + esc(t.uri) + "</upnp:albumArtURI>"
+                                       : "") +
                 "<dc:title>" + esc(t.title) +
                 "</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><dc:creator>" + esc(t.artist) +
                 "</dc:creator><upnp:album>" + esc(t.album) + "</upnp:album></item>");
@@ -516,19 +713,40 @@ Network::Vars Network::house_vars_(const Speaker &s, const std::string &service)
     return {{"AlarmListVersion", s.household + ":" + std::to_string(h.alarms_version)}};
   if (service == "ContentDirectory")
     return {{"FavoritesUpdateID", s.uuid + "," + std::to_string(h.favorites_version)}};
+  if (service == "AudioIn") {
+    Vars out = {{"AudioInputName", s.input_name}, {"Icon", "AudioComponent"}, {"LeftLineInLevel", "1"}, {"RightLineInLevel", "1"}};
+    if (!s.line_in_connected.empty())
+      out.emplace_back("LineInConnected", s.line_in_connected);
+    return out;
+  }
   return {};
 }
 
 void Network::notify_(const Speaker &s, const std::string &service, const Vars &vars) {
   if (s.mute_events)
     return;
+  this->drop_ended_();
   std::string body = "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">";
   for (const auto &v : vars)
     body += "<e:property><" + v.first + ">" + esc(v.second) + "</" + v.first + "></e:property>";
   body += "</e:propertyset>";
-  for (const auto &sub : this->subs_)
-    if (sub.uuid == s.uuid && sub.service == service && (this->only_sid_.empty() || this->only_sid_ == sub.sid))
-      this->out_.push_back({sub.sid, body, sub.uuid});
+  Speaker &from = this->speakers_.at(s.uuid);
+  for (auto &sub : this->subs_) {
+    if (sub.uuid != s.uuid || sub.service != service || this->ended_(sub) ||
+         (!this->only_sid_.empty() && this->only_sid_ != sub.sid))
+      continue;
+    Notify n{sub.sid, body, sub.uuid, sub.seq++};  // a lost event has a number too
+    const EventFault fault = from.faulty_events > 0 ? from.event_fault : EventFault::NONE;
+    from.faulty_events -= from.faulty_events > 0;
+    if (fault == EventFault::LOST)
+      continue;
+    if (fault == EventFault::LATE || fault == EventFault::OVERTAKEN)
+      // real time: the fake speakers send and try again in real time, as real ones
+      n.not_before = steady_ms() + this->options.event_late_ms;
+    n.overtaken = fault == EventFault::OVERTAKEN;
+    n.twice = fault == EventFault::TWICE;
+    this->out_.push_back(std::move(n));
+  }
   this->wake_.notify_all();
 }
 
@@ -549,13 +767,15 @@ void Network::notify_volume_(const Speaker &s) {
 }
 
 void Network::notify_group_volume_(const std::string &coordinator) {
-  bool mute = true;
-  for (const Speaker *m : this->members_(coordinator))
+  bool mute = true, fixed = true;
+  for (const Speaker *m : this->members_(coordinator)) {
     mute &= m->mute;
+    fixed &= m->fixed;
+  }
   this->notify_(this->speakers_.at(coordinator), "GroupRenderingControl",
                 {{"GroupVolume", std::to_string(this->group_volume_(coordinator))},
                  {"GroupMute", mute ? "1" : "0"},
-                 {"GroupVolumeChangeable", "1"}});
+                 {"GroupVolumeChangeable", fixed ? "0" : "1"}});
 }
 
 void Network::notify_house_(const std::string &household, const std::string &service) {
@@ -581,28 +801,50 @@ void Network::initial_event_(Speaker &s, const std::string &service, const std::
   this->only_sid_.clear();
 }
 
+std::deque<Network::Notify>::iterator Network::next_event_(const std::string &uuid, int64_t &due) {
+  // real time: the fake speakers send and try again in real time, as real ones
+  const int64_t now = steady_ms();
+  std::vector<std::string> wait;  // subscriptions with a late event before this one
+  for (auto it = this->out_.begin(); it != this->out_.end(); ++it) {
+    if (!uuid.empty() && it->uuid != uuid)
+      continue;
+    if (it->not_before > now) {
+      due = due == 0 ? it->not_before : std::min(due, it->not_before);
+      if (!it->overtaken)
+        wait.push_back(it->sid);
+    } else if (std::find(wait.begin(), wait.end(), it->sid) == wait.end()) {
+      return it;
+    }
+  }
+  return this->out_.end();
+}
+
 // Threads of their own send the events, so that a speaker's own replies never
 // wait for the controller to read an event.
+// real time: the fake speakers send and try again in real time, as real ones
 void Network::send_loop_(const std::string &uuid) {
   std::unique_lock<std::mutex> g(this->lock_);
   while (true) {
-    auto next = this->out_.end();
-    this->wake_.wait(g, [&] {
-      next = std::find_if(this->out_.begin(), this->out_.end(),
-                          [&](const Notify &n) { return uuid.empty() || n.uuid == uuid; });
-      return this->stop_ || next != this->out_.end();
-    });
+    int64_t due = 0;
     if (this->stop_)
       return;
+    auto next = this->next_event_(uuid, due);
+    if (next == this->out_.end()) {
+      if (due == 0)
+        this->wake_.wait(g);
+      else
+        this->wake_.wait_for(g, std::chrono::milliseconds(std::max<int64_t>(1, due - steady_ms())));
+      continue;
+    }
     Notify n = std::move(*next);
     this->out_.erase(next);
     auto sub = std::find_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.sid == n.sid; });
-    if (sub == this->subs_.end())
+    if (sub == this->subs_.end() || this->ended_(*sub))
       continue;
     this->sending_++;
     std::string msg = "NOTIFY " + sub->path + " HTTP/1.1\r\nHOST: " + sub->host + ":" + std::to_string(sub->port) +
                       "\r\nCONTENT-TYPE: text/xml\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: " + sub->sid +
-                      "\r\nSEQ: " + std::to_string(sub->seq++) + "\r\nCONTENT-LENGTH: " +
+                      "\r\nSEQ: " + std::to_string(n.seq) + "\r\nCONTENT-LENGTH: " +
                       std::to_string(n.body.size()) + "\r\nConnection: close\r\n\r\n" + n.body;
     const uint16_t port = sub->port;
     const std::string host = sub->host;
@@ -611,7 +853,7 @@ void Network::send_loop_(const std::string &uuid) {
     const int64_t t0 = steady_ms();
     size_t retried = 0, resent = 0;
     int64_t begin = t0;  // of this try
-    for (int64_t wait = 1000;; wait *= 2, retried++) {
+    for (int64_t wait = this->options.retry_ms;; wait *= 2, retried++) {
       const int64_t tried = steady_ms();
       int fd = connect_to(host, port, this->options.event_timeout_ms);
       if (fd >= 0) {
@@ -641,10 +883,15 @@ void Network::send_loop_(const std::string &uuid) {
         break;
       resent++;
       begin = steady_ms();
-      wait = 500;  // the loop doubles it
+      wait = this->options.retry_ms / 2;  // the loop doubles it
     }
     const int64_t took = steady_ms() - t0;
     g.lock();
+    if (n.twice) {
+      n.twice = false;
+      n.not_before = 0;
+      this->out_.push_front(n);
+    }
     this->sending_--;
     this->stats_.events++;
     this->stats_.largest_event = std::max(this->stats_.largest_event, n.body.size());
@@ -713,17 +960,26 @@ void Network::handle_client_(const std::string &uuid, int fd) {
   }
   rq.body = buf.substr(head + 4, want);
   if (this->options.reply_delay_ms > 0)
+    // real time: a slow speaker, on purpose
     std::this_thread::sleep_for(std::chrono::milliseconds(this->options.reply_delay_ms));
 
   Reply rp;
   {
     std::unique_lock<std::mutex> g(this->lock_);
     Speaker &s = this->speakers_.at(uuid);
+    if (s.dead) {  // a device in the real network connects anyway: no answer
+      this->wake_.wait(g, [&] { return this->stop_ || !s.dead; });
+      return;
+    }
     rp = this->handle_(s, rq);
     this->stats_.requests++;
     this->stats_.largest_reply = std::max(this->stats_.largest_reply, rp.body.size());
     if (rp.fault == Fault::HANG) {
-      this->wake_.wait(g, [&] { return this->stop_ || s.fault != Fault::HANG; });
+      auto over = [&] { return this->stop_ || s.fault != Fault::HANG; };
+      if (this->options.hang_ms > 0)
+        this->wake_.wait_for(g, std::chrono::milliseconds(this->options.hang_ms), over);
+      else
+        this->wake_.wait(g, over);
       return;
     }
   }
@@ -742,10 +998,27 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   Reply rp;
   if (rq.method == "GET") {
     if (rq.path == "/xml/device_description.xml") {
+      this->called_(s, "description");
+      if (s.fault == Fault::UPNP && s.fault_action == "description") {
+        rp.status = 500;
+        return rp;
+      }
+      const int type = this->houses_.at(s.household).type;
+      auto service = [](const std::string &name) {
+        return "<service><serviceType>urn:schemas-upnp-org:service:" + name + ":1</serviceType><controlURL>/" + name +
+               "/Control</controlURL></service>";
+      };
+      const std::string gen = type != 0 ? "<swGen>" + std::to_string(type) + "</swGen>" : "";
       rp.body = "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><modelNumber>S14"
-                "</modelNumber><modelName>Sonos Beam</modelName><softwareVersion>85.0-64200</softwareVersion>"
-                "<swGen>2</swGen><UDN>uuid:" + s.uuid + "</UDN><displayVersion>27.5</displayVersion><roomName>" +
-                esc(s.name) + "</roomName></device></root>";
+                "</modelNumber><modelName>" + s.model + "</modelName><softwareVersion>85.0-64200</softwareVersion>" +
+                gen + "<UDN>uuid:" + (s.described_as.empty() ? s.uuid : s.described_as) + "</UDN><displayVersion>27.5</displayVersion><roomName>" +
+                esc(s.name) + "</roomName><serviceList>" + (s.line_in ? service("AudioIn") : "") +
+                service("DeviceProperties") + (s.tv ? service("HTControl") : "") +
+                "</serviceList><deviceList><device><friendlyName>Media Server</friendlyName><UDN>uuid:" + s.uuid +
+                "_MS</UDN><roomName>Not this one</roomName><serviceList>" + service("ContentDirectory") +
+                "</serviceList></device></deviceList></device></root>";
+      if (s.fault_action == "description")
+        rp.fault = s.fault;
     } else if (rq.path == "/xml/AVTransport1.xml") {
       rp.body = "<?xml version=\"1.0\"?><scpd><actionList><action><name>Play</name></action><action><name>Pause"
                 "</name></action></actionList></scpd>";
@@ -756,7 +1029,7 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   }
   if (rq.method == "SUBSCRIBE" || rq.method == "UNSUBSCRIBE") {
     for (const auto &p : EVENT_PATHS)
-      if (rq.path == p.first)
+      if (rq.path == p.first && (p.second != std::string("AudioIn") || s.line_in))
         return this->subscribe_(s, p.second, rq);
     rp.status = 404;
     return rp;
@@ -771,7 +1044,7 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   }
   std::string service = sa.substr(svc + 9, hash - svc - 11);
   std::string action = sa.substr(hash + 1, sa.size() - hash - 2);
-  s.calls.push_back(action);
+  this->called_(s, action);
   bool faulty = s.fault != Fault::NONE && (s.fault_action.empty() || s.fault_action == action);
   if (faulty && s.fault == Fault::HANG) {
     rp.fault = Fault::HANG;
@@ -798,8 +1071,14 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   return rp;
 }
 
+void Network::called_(Speaker &s, const std::string &action) {
+  s.calls.push_back(action);
+  this->calls_.push_back(action);
+}
+
 Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const Request &rq) {
   Reply rp;
+  this->drop_ended_();  // they would stay in the list
   auto header = [&](const char *n) {
     auto it = rq.headers.find(n);
     return it == rq.headers.end() ? std::string() : it->second;
@@ -808,7 +1087,7 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
   auto sub = std::find_if(this->subs_.begin(), this->subs_.end(),
                           [&](const Sub &x) { return x.sid == sid && x.uuid == s.uuid; });
   if (rq.method == "UNSUBSCRIBE") {
-    s.calls.push_back("UNSUBSCRIBE");
+    this->called_(s, "UNSUBSCRIBE");
     if (s.fault == Fault::HANG && s.fault_action == "UNSUBSCRIBE") {
       rp.fault = Fault::HANG;
       return rp;
@@ -819,15 +1098,27 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
       this->subs_.erase(sub);
     return rp;
   }
-  if (!sid.empty()) {  // a renewal
+  // "Second-1200"
+  const std::string timeout = s.grant.empty() ? header("timeout") : s.grant;
+  const size_t dash = timeout.find('-');
+  const int64_t ends_ms = (this->options.clock ? this->options.clock() : 0) +
+                          (dash == std::string::npos ? 1200 : atoi(timeout.c_str() + dash + 1)) * int64_t{1000};
+  if (!sid.empty()) {
+    this->called_(s, "RENEW");
     if (sub == this->subs_.end() || s.refuse_renew) {
       if (sub != this->subs_.end())
         this->subs_.erase(sub);
       rp.status = 412;
       return rp;
     }
+    sub->ends_ms = ends_ms;
   } else {
-    s.calls.push_back("SUBSCRIBE");
+    this->called_(s, "SUBSCRIBE");
+    if (service == "AudioIn" && s.refuse_input_events) {
+      s.input_events_refused++;
+      rp.status = 503;
+      return rp;
+    }
     if (s.refuse_subscribe) {
       rp.status = 503;
       return rp;
@@ -841,13 +1132,14 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
     }
     sid = "uuid:" + s.uuid + "_sub" + std::to_string(this->next_sid_++);
     this->subs_.push_back({sid, s.uuid, service, cb.substr(8, colon - 8), cb.substr(slash, cb.size() - slash - 1),
-                           static_cast<uint16_t>(atoi(cb.c_str() + colon + 1)), 0});
+                           static_cast<uint16_t>(atoi(cb.c_str() + colon + 1)), 0, ends_ms});
+    // real time: the fake speakers send and try again in real time, as real ones
     this->stats_.last_subscribe_ms = steady_ms();
     if (this->stats_.first_subscribe_ms == 0)
       this->stats_.first_subscribe_ms = this->stats_.last_subscribe_ms;
     this->initial_event_(s, service, sid);
   }
-  rp.headers = {{"SID", sid}, {"TIMEOUT", header("timeout")}};
+  rp.headers = {{"SID", sid}, {"TIMEOUT", timeout}};
   return rp;
 }
 
@@ -872,6 +1164,9 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
   if (call == "ZoneGroupTopology.GetZoneGroupState")
     return ok({{"ZoneGroupState", this->topology_(s.household)}});
 
+  if (call == "AudioIn.GetAudioInputAttributes" && s.line_in)
+    return ok({{"CurrentName", s.input_name}, {"CurrentIcon", "AudioComponent"}});
+
   if (service == "RenderingControl") {
     if (action == "GetVolume")
       return ok({{"CurrentVolume", std::to_string(s.volume)}});
@@ -887,7 +1182,7 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
     }
     if (action == "SetVolume" || action == "SetMute") {
       if (action == "SetVolume")
-        s.volume = atoi(a("DesiredVolume").c_str());
+        s.volume = s.asked_volume = atoi(a("DesiredVolume").c_str());
       else
         s.mute = a("DesiredMute") == "1";
       this->notify_volume_(s);
@@ -915,6 +1210,8 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
     }
     if (action == "SetGroupVolume" || action == "SetGroupMute") {
       int want = atoi(a("DesiredVolume").c_str()), sum = 0;
+      if (action == "SetGroupVolume")
+        s.asked_group_volume = want;
       for (Speaker *m : members) {
         if (!this->volume_snapshot_.count(m->uuid))
           this->volume_snapshot_[m->uuid] = m->volume;
@@ -951,7 +1248,7 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
                "</dc:title><upnp:class>object.itemobject.item.sonos-favorite</upnp:class><r:ordinal>" +
                std::to_string(i) + "</r:ordinal>" +
                (f.uri.empty() ? "" : "<res protocolInfo=\"sonos.com-http:*:*:*\">" + esc(f.uri) + "</res>") +
-               (f.art.empty() || !this->options.art ? ""
+               (f.art.empty() || (!this->options.art && f.art[0] == '/') ? ""
                                                     : "<upnp:albumArtURI>" + esc(f.art) + "?f=" + f.id + "</upnp:albumArtURI>") +
                "<r:type>" + f.type +
                "</r:type><r:description>" + esc(f.description) + "</r:description><r:resMD>" + esc(f.res_md) +
@@ -1000,15 +1297,17 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
       auto to = this->speakers_.find(uri.substr(9));
       if (to == this->speakers_.end() || to->second.household != s.household)
         return fault(402);
-      if (this->members_(s.coordinator).size() > 1)
-        this->leave_(s);
-      s.coordinator = to->second.coordinator;
-      s.uri.clear();
-      s.queue.clear();
-      this->notify_topology_(s.household);
-      this->notify_group_volume_(s.coordinator);
+      this->join_(s, to->first);
       return ok({});
     }
+    if (starts(uri, "x-rincon-stream:")) {
+      auto from = this->speakers_.find(uri.substr(16));
+      if (from == this->speakers_.end() || from->second.household != s.household || !from->second.line_in ||
+          from->second.dead)
+        return fault(714);
+    }
+    if (starts(uri, "x-sonos-htastream:") && (!s.tv || uri != "x-sonos-htastream:" + s.uuid + ":spdif"))
+      return fault(714);
     s.uri = uri;
     s.meta = a("CurrentURIMetaData");
     if (!starts(uri, "x-rincon-queue:"))
@@ -1105,6 +1404,7 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
     s.snooze_duration = a("Duration");
     s.state = "STOPPED";
     this->notify_change_(s, "AVTransport", "<r:SnoozeRunning val=\"1\"/>");
+    this->notify_transport_(s);
     return rp;
   } else {
     return fault(401);

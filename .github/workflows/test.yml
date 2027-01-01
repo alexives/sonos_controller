@@ -20,16 +20,22 @@ concurrency:
 jobs:
   core:
     name: Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install clang and the coverage tools of the same version
-        run: sudo apt-get update -q && sudo apt-get install -yq clang llvm
-
+      # In a container, with a network of its own. On the runner itself, requests
+      # to the fake speakers hang for a minute at a time, and tests fail. Same
+      # path as outside: the coverage report looks for the files by their path.
       - name: Test
-        run: make -C tests check
+        run: >
+          docker run --rm -v "$PWD":"$PWD" -w "$PWD" --entrypoint sh
+          "ghcr.io/esphome/esphome:$(sed -n 's/^"pipx:esphome" = "\(.*\)"/\1/p' mise.toml)" -c '
+          apt-get update -q && apt-get install -yq clang llvm make nodejs git || exit 1;
+          git config --global --add safe.directory "*";
+          make -C tests check; code=$?;
+          chown -R '"$(id -u):$(id -g)"' tests/build; exit $code'
 
       - name: Dial and Panel UI tests
         run: make -C tests ui
@@ -42,7 +48,7 @@ jobs:
         if: always()
         with:
           name: ui
-          path: tests/build/ui-amd64/out/
+          path: tests/build/ui-arm64/out/
           if-no-files-found: ignore
           retention-days: 7
 

@@ -1,6 +1,7 @@
 // The real UI and the real Controller against fake speakers
 // (../../../fake_sonos.h). The route refuses every address that is not a fake
-// speaker, and run.py's container has no network for the rest (album art).
+// speaker, and run.py's container has no network. What the UI loads from the
+// web comes from the server of a test (chip/test_web.h), or fails.
 #include "ui_test.h"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include "esphome/components/sonos/http.h"
 
 #include "check.h"
+#include "chip.h"
 
 extern "C" void __gcov_dump();
 
@@ -60,6 +62,8 @@ void find_labels(lv_obj_t *o, const std::string &text, std::vector<Point> &out) 
 
 struct FileTest : Test {
   const char *file;
+  void (*before)();
+  std::string id() const { return std::string(this->file) + ":" + this->name; }
 };
 
 std::vector<FileTest> &all_tests() {
@@ -71,7 +75,9 @@ std::vector<FileTest> &all_tests() {
 
 UiTest *t;
 
-AddTest::AddTest(const char *file, const Test &test) { all_tests().push_back({test, file}); }
+AddTest::AddTest(const char *file, const Test &test, void (*before)()) {
+  all_tests().push_back({test, file, before});
+}
 
 void UiTest::setup() {
   t = this;
@@ -84,19 +90,24 @@ void UiTest::setup() {
   const char *one = getenv("UI_TEST");
   if (one == nullptr) {
     for (const auto &test : tests)
-      printf("test %s\n", test.name);
+      printf("test %s\n", test.id().c_str());
     fflush(nullptr);
     _exit(0);
   }
-  tests.erase(std::remove_if(tests.begin(), tests.end(), [&](const FileTest &f) { return strcmp(f.name, one) != 0; }),
+  tests.erase(std::remove_if(tests.begin(), tests.end(), [&](const FileTest &f) { return f.id() != one; }),
               tests.end());
   add_speakers(this->net);
+  for (const auto &test : tests)
+    if (test.before != nullptr)
+      test.before();
   this->net.start();
   sonos_core::set_http_route_for_test([this](std::string &host, uint16_t &port) {
     port = this->net.port_of(host);
     host = "127.0.0.1";
     return port != 0;
   });
+  // Any free port: run.py runs several tests at the same time.
+  this->sonos_->set_event_port(0);
   auto &ctl = this->sonos_->controller();
   ctl.set_callback_host("127.0.0.1");
   ctl.set_discover_for_test([this] {
@@ -106,6 +117,7 @@ void UiTest::setup() {
     return out;
   });
   std::thread([] {
+    t->on_main([] {});  // until every component is set up
     const int code = run_tests(all_tests(), getenv("TEST"));
     fflush(nullptr);
     __gcov_dump();  // _exit() does not write the line counts
@@ -114,6 +126,7 @@ void UiTest::setup() {
 }
 
 void UiTest::loop() {
+  this->passes_++;
   std::vector<std::packaged_task<void()>> queue;
   {
     std::lock_guard<std::mutex> guard(this->lock_);
@@ -145,6 +158,7 @@ int UiTest::shown_part(const std::string &text) {
   return n;
 }
 
+// real time: the long limit of a wait for an event
 bool UiTest::until(const std::function<bool()> &ok) {
   if (g_fail != 0)
     return ok();
@@ -161,6 +175,7 @@ bool UiTest::quiet() {
   size_t subscriptions = 0;
   int still = 0;
   return this->until([&] {
+    // real time: not looked at yet
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     const size_t now = this->net.subscriptions();
     still = now != 0 && now == subscriptions && this->net.idle() ? still + 1 : 0;
@@ -169,9 +184,10 @@ bool UiTest::quiet() {
   });
 }
 
-void UiTest::tap(int x, int y) {
+void UiTest::hold(int x, int y, int ms) {
   this->on_main([&] { this->touch_->finger(true, x, y); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  // real time: how long the finger stays down
+  std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   this->on_main([&] { this->touch_->finger(false, x, y); });
 }
 
@@ -189,6 +205,7 @@ bool UiTest::tap(const std::string &text) {
   auto at = this->find(text);
   const bool still = this->until([&] {
     const auto before = at;
+    // real time: looks again until the label stands still
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     at = this->find(text);
     return at.empty() || (!before.empty() && at[0].x == before[0].x && at[0].y == before[0].y);
@@ -203,6 +220,7 @@ void UiTest::drag(int x0, int y0, int x1, int y1) {
   const int steps = 10;
   for (int i = 0; i <= steps; i++) {
     this->on_main([&] { this->touch_->finger(true, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps); });
+    // real time: a finger that moves
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
   this->on_main([&] { this->touch_->finger(false, x1, y1); });
@@ -210,9 +228,20 @@ void UiTest::drag(int x0, int y0, int x1, int y1) {
 
 void UiTest::set_time(time_t now) { wall_time = now; }
 
+void UiTest::advance(uint32_t ms) { chip::pass(ms); }
+
 void UiTest::turn(int steps) {
   this->ring_at_ += steps;
   this->on_main([&] { this->ring_->publish_state(this->ring_at_); });
+}
+
+void UiTest::press() {
+  this->on_main([&] {
+    // As at boot: the first state of a sensor tells nobody.
+    this->press_->publish_state(false);
+    this->press_->publish_state(true);
+    this->press_->publish_state(false);
+  });
 }
 
 void UiTest::picture(const char *name) {

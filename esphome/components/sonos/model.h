@@ -121,11 +121,11 @@ struct AlarmInfo {
   std::string room_label;
 };
 
-struct GroupState {
+// All of a group but its members: the same size for a group of any size.
+struct GroupInfo {
   std::string coordinator;  // the key
   std::string id;
   std::string household_id;
-  std::vector<std::string> members;  // coordinator first, then by label
   std::string display_name;          // "Kitchen", "Kitchen + 2"
   bool hidden = false;               // every member is hidden: in no list
 
@@ -153,6 +153,11 @@ struct GroupState {
   AlarmInfo alarm;  // valid while alarm_running
 
   bool subscribed = false;  // false: polled every poll interval
+  int more = 0;  // rooms of the group that are in no list, for lack of RAM
+};
+
+struct GroupState : GroupInfo {
+  std::vector<std::string> members;  // coordinator first, then by label
 };
 
 struct Favorite {
@@ -167,6 +172,36 @@ struct Favorite {
   bool plays_direct = false;  // radio, line-in, audiobook: no queue
 };
 Favorite make_favorite(DidlItem &&item, const std::string &household_id);
+
+// A speaker with an input. Each room of its system can play its line-in; only
+// its own group can play its TV. One can have both.
+struct Input {
+  std::string uuid;        // of the speaker
+  std::string name;        // of the line-in; empty: nobody gave it one
+  std::string room;        // name of the room, for the UI font
+  uint32_t household = 0;  // system_hash()
+  bool line_in = false, tv = false;
+  bool here = true;        // false: the speaker is away, as far as this device can know
+  bool connected = true;   // false: the speaker said that nothing is connected to its line-in
+
+  std::string uri(bool of_tv) const;
+  bool operator==(const Input &o) const;
+};
+// A name for an Input, as it shows: with no emoji, and not too long. Empty for
+// the name that a line-in has from the factory.
+std::string input_name(const std::string &name);
+
+// A place in the list of favorites: a favorite, or an input.
+struct FavoriteRow {
+  const Favorite *favorite = nullptr;  // in a FavoriteList
+  std::shared_ptr<const Input> input;
+  bool tv = false;  // which input of the speaker
+
+  std::string id() const { return this->favorite != nullptr ? this->favorite->id : this->uri(); }
+  std::string uri() const { return this->favorite != nullptr ? this->favorite->uri : this->input->uri(this->tv); }
+  std::string title() const;
+  std::string description() const;  // the service, or what kind of input it is and where
+};
 
 // The favorites list, read-only and shared: a copy (each snapshot() makes
 // one) points at the same items. The list is 20 KB or more with its
@@ -198,19 +233,50 @@ struct Eligibility {
   std::string text;  // "Cannot group with Kitchen", "Offline"
 };
 
+// What a screen for one room shows. It has no list of rooms, so it takes the
+// same RAM in a home of any size.
+struct RoomView {
+  bool found = false;  // false: this room is in no list, and the rest is empty
+  RoomState room;
+  GroupInfo group;
+  int members = 0;                 // rooms in the group that are not hidden
+  bool coordinator_online = true;
+  FavoriteList favorites;          // every household
+  std::vector<FavoriteRow> inputs;  // that this room can play
+  int favorites_more = 0;          // favorites and inputs that did not fit in the RAM
+  // Not all favorites and inputs are in the lists, for lack of RAM: one that
+  // is missing can still be there.
+  bool list_short = false;
+  bool not_found = false;          // it is in no room list for some time
+};
+
 struct State {
   std::vector<RoomState> rooms;    // visible rooms, by label
   std::vector<GroupState> groups;  // by display name
   FavoriteList favorites;          // playable favorites, every household
+  std::vector<std::shared_ptr<const Input>> inputs;  // every household, by room
   std::string default_room;        // uuid, "" if not set
+  // Only with Controller::follow_room(): the room that was chosen, and the
+  // visible room that it belongs to.
+  std::string followed, shown_as;
+  bool room_not_found = false;
+  int favorites_more = 0, inputs_more = 0;
+  // Given up for lack of RAM, and not read again yet.
+  bool favorites_gone = false, inputs_gone = false;
   uint32_t version = 0;            // goes up on every change
 
   const RoomState *room(const std::string &uuid) const;
   const GroupState *group(const std::string &coordinator) const;
   const GroupState *group_of_room(const std::string &room_uuid) const;
+  RoomView view(const std::string &room_uuid) const;
   const Favorite *favorite(const std::string &id) const;
   // Favorites of the household of a group.
   std::vector<const Favorite *> favorites_for(const std::string &coordinator) const;
+  // The inputs that this group can play. One that is a favorite too is not in it.
+  std::vector<FavoriteRow> inputs_for(const std::string &coordinator) const;
+  // All of them, for the settings page.
+  std::vector<FavoriteRow> all_inputs() const;
+  bool input_online(const Input &input) const;
   // Whether `room_uuid` can join the group of `coordinator`.
   Eligibility eligibility(const std::string &room_uuid, const std::string &coordinator) const;
 };

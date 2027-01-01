@@ -1,8 +1,12 @@
 #include "services.h"
 
+#include <algorithm>
 #include <cstdlib>
 
+#include "clock.h"
 #include "http.h"
+#include "inputs.h"
+#include "model.h"
 #include "xml.h"
 
 namespace sonos_core {
@@ -40,7 +44,13 @@ bool get_household_id(const std::string &ip, std::string &out, std::string *erro
   SoapResult r;
   if (!call(ip, Service::DEVICE_PROPERTIES, "GetHouseholdID", {}, r, error))
     return false;
-  out = r.get("CurrentHouseholdID");
+  const std::string id = r.get("CurrentHouseholdID");
+  if (id.size() > HOUSEHOLD_MAX) {
+    if (error != nullptr)
+      *error = "GetHouseholdID: the ID is too long";
+    return false;
+  }
+  out = id;
   return true;
 }
 
@@ -51,12 +61,21 @@ bool get_zone_group_state(const std::string &ip, Topology &out, std::string *err
       *error = "GetZoneGroupState: " + r.error;
     return false;
   }
-  if (!parse_zone_group_state(r.get("ZoneGroupState"), out)) {
+  if (!parse_zone_group_state(r.out["ZoneGroupState"], out)) {
     if (error != nullptr)
       *error = "GetZoneGroupState: no ZoneGroups in reply";
     return false;
   }
   return true;
+}
+
+bool get_zone_group_state(const std::string &ip, const std::shared_ptr<RoomListReader> &reader, std::string *error) {
+  SoapResult r = soap_call(ip, Service::ZONE_GROUP_TOPOLOGY, "GetZoneGroupState", {}, 4000,
+                           RoomListReader::filter(reader));
+  const bool ok = r.http_status == 200 && reader->complete();
+  if (!ok && error != nullptr)
+    *error = "GetZoneGroupState: " + (r.http_status == 200 ? "no ZoneGroups in reply" : r.error);
+  return ok;
 }
 
 bool get_transport_info(const std::string &ip, TransportInfo &out, std::string *error) {
@@ -169,13 +188,37 @@ bool get_eq(const std::string &ip, const std::string &eq_type, int &value, std::
   return true;
 }
 
+bool get_line_in_name(const std::string &ip, std::string &name, std::string *error) {
+  SoapResult r = soap_call(ip, Service::AUDIO_IN, "GetAudioInputAttributes", {}, INPUT_TIMEOUT_MS);
+  if (!r.ok) {
+    if (error != nullptr)
+      *error = "GetAudioInputAttributes: " + r.error;
+    return false;
+  }
+  name = r.get("CurrentName");
+  return true;
+}
+
 bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string *error, int *total,
-                      std::string *update_id) {
-  static const int PAGE = 5, MAX_RESTARTS = 3;
-  int start = 0, restarts = 0;
+                      std::string *update_id, const FavoritesGoOn &goes_on) {
+  // No more than MAX_ITEMS favorites are asked for.
+  static const int PAGE = 5, MAX_RESTARTS = 3, MAX_ITEMS = 1000;
+  // Nothing else runs in this time, and a reply can say that it has only one
+  // favorite of very many. 1000 favorites are 200 full pages, and 150 ms for
+  // each: twenty times what a real speaker with 70 favorites needs.
+  static const int MAX_PAGES = 250, MAX_MS = 30000;
+  int start = 0, restarts = 0, all = 0;
   std::string first_id;
-  while (true) {
-    int returned, all;
+  const int64_t end = now_ms() + MAX_MS;
+  for (int pages = 0;; pages++) {
+    if (pages >= MAX_PAGES || now_ms() >= end) {
+      if (error != nullptr)
+        *error = FAVORITES_TOO_LONG;
+      if (total != nullptr)
+        *total = all;
+      return false;
+    }
+    int returned;
     std::string id;
     std::vector<DidlItem> items;
     {
@@ -197,11 +240,13 @@ bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string
       start = 0;
       continue;
     }
+    if (start == 0 && restarts == 0 && goes_on && !goes_on(all, id))
+      return true;
     int index = start;
     for (auto &i : items)
       item(index++, std::move(i));
-    start += returned;
-    if (returned == 0 || start >= all) {
+    start += std::clamp(returned, 0, MAX_ITEMS);
+    if (returned <= 0 || start >= all || start >= MAX_ITEMS) {
       if (total != nullptr)
         *total = all;
       if (update_id != nullptr)
@@ -248,10 +293,13 @@ bool parse_alarm_list(const std::string &xml, std::vector<Alarm> &out) {
   return true;
 }
 
-bool list_alarms(const std::string &ip, Alarms &out, std::string *error) {
-  SoapResult r;
-  if (!call(ip, Service::ALARM_CLOCK, "ListAlarms", {}, r, error))
+static bool read_alarm_list(const std::string &ip, Alarms &out, std::string *error, BodyFilter filter) {
+  SoapResult r = soap_call(ip, Service::ALARM_CLOCK, "ListAlarms", {}, 4000, std::move(filter));
+  if (!r.ok) {
+    if (error != nullptr)
+      *error = "ListAlarms: " + r.error;
     return false;
+  }
   out.version = r.get("CurrentAlarmListVersion");
   if (!parse_alarm_list(r.get("CurrentAlarmList"), out.items)) {
     if (error != nullptr)
@@ -259,6 +307,15 @@ bool list_alarms(const std::string &ip, Alarms &out, std::string *error) {
     return false;
   }
   return true;
+}
+
+bool list_alarms(const std::string &ip, Alarms &out, std::string *error) {
+  return read_alarm_list(ip, out, error, nullptr);
+}
+
+bool list_alarm_times(const std::string &ip, Alarms &out, std::string *error) {
+  static const char *const KEPT[] = {"ID", "StartTime", "RoomUUID", nullptr};
+  return read_alarm_list(ip, out, error, attr_filter(KEPT));
 }
 
 bool get_running_alarm(const std::string &ip, RunningAlarm &out, std::string *error) {
@@ -415,6 +472,22 @@ bool play_favorite(const std::string &ip, const std::string &coordinator_uuid, c
   if (!call(ip, Service::AV_TRANSPORT, "Seek", {{"InstanceID", "0"}, {"Unit", "TRACK_NR"}, {"Target", "1"}}, error))
     return false;
   return play(ip, error);
+}
+
+bool play_input(const std::string &ip, const std::string &uri, std::string *error) {
+  if (!call(ip, Service::AV_TRANSPORT, "SetAVTransportURI",
+            {{"InstanceID", "0"}, {"CurrentURI", uri}, {"CurrentURIMetaData", ""}}, error))
+    return false;
+  SoapResult r;
+  std::string why;
+  if (call(ip, Service::AV_TRANSPORT, "Play", {{"InstanceID", "0"}, {"Speed", "1"}}, r, &why))
+    return true;
+  // The sound of a TV starts by itself, so a speaker can refuse this while it is off.
+  if (r.upnp_error != 0 && classify_source(uri) == Source::TV)
+    return true;
+  if (error != nullptr)
+    *error = why;
+  return false;
 }
 
 bool snooze_alarm(const std::string &ip, const std::string &duration, std::string *error) {

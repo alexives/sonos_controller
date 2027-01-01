@@ -1,32 +1,10 @@
-# The real Panel UI (ui.yaml, sonos_ui) and the real Sonos controller on the
-# host platform, against fake speakers. The tests are in panel/, one file for
-# each screen.
-substitutions:
-  version: "test"
-
+# The Panel as in a release. The tests are in panel/, one file for each screen.
 esphome:
   name: panel-ui-test
   includes: [panel]
+  on_boot:
+    - lambda: |-
+        panel::backlight = id(backlight);
 
 packages:
-  common: !include common.yaml
-  ui: !include ../../esphome/ui.yaml
-
-# The chip's own setting, which the host platform refuses.
-http_request:
-  buffer_size_tx: !remove
-
-panel_settings:
-  default_room: RINCON_K
-
-display:
-  - platform: snapshot
-    id: main_display
-    dimensions: 480x800
-    update_interval: never
-    auto_clear_enabled: false
-
-ui_test:
-  display: main_display
-  touch: main_touch
-  psram: true
+  panel: !include panel.yaml

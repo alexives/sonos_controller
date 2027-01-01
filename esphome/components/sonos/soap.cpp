@@ -26,6 +26,7 @@ const ServiceInfo SERVICES[] = {
      "/DeviceProperties/Event", "/xml/DeviceProperties1.xml"},
     {"ZoneGroupTopology", "urn:schemas-upnp-org:service:ZoneGroupTopology:1", "/ZoneGroupTopology/Control",
      "/ZoneGroupTopology/Event", "/xml/ZoneGroupTopology1.xml"},
+    {"AudioIn", "urn:schemas-upnp-org:service:AudioIn:1", "/AudioIn/Control", "/AudioIn/Event", "/xml/AudioIn1.xml"},
 };
 
 }  // namespace

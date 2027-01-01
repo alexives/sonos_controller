@@ -20,7 +20,7 @@ namespace esphome::sonos {
 // task and hands its changes to the main loop (callbacks and triggers run
 // there, so LVGL calls are safe in them).
 //
-// The UI API is the controller: read with snapshot(), send commands with
+// The UI API is the controller: read with snapshot() or view(), send commands with
 // controller().play(...) etc.
 class SonosComponent : public Component {
  public:
@@ -31,6 +31,7 @@ class SonosComponent : public Component {
 
   void set_discovery_interval(uint32_t ms) { this->config_.discovery_interval_ms = ms; }
   void set_event_port(uint16_t port) { this->config_.event_port = port; }
+  void set_max_rooms(size_t rooms) { this->config_.max_rooms = rooms; }
   void set_poll_interval(uint32_t ms) { this->config_.poll_interval_ms = ms; }
   void set_offline_after(uint32_t ms) { this->config_.offline_after_ms = ms; }
   void set_task_stack_size(uint32_t size) { this->task_stack_size_ = size; }

@@ -20,7 +20,7 @@ using PStringList = std::vector<PString>;
 ///    → zoneID + anonymousPublicAccess {token, databasePartition}.
 /// 2. POST <partition>/.../shared/changes/zone?remapEnums=true&publicAccessAuthToken=<t> → CPLPost records.
 /// 3. POST <partition>/.../shared/records/query, recordType CPLAssetAndMasterInPost per post
-///    → CPLMaster/CPLAsset records with downloadURLs (valid about 2 h).
+///    → CPLMaster/CPLAsset records with downloadURLs (valid for 15 minutes, measured 2026-12-31).
 class AlbumFetcher {
  public:
   /// Starts a fetch in a new task. Returns false if one is still running.

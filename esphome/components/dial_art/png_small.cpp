@@ -19,6 +19,8 @@ template<typename T> Mem<T> alloc(size_t n = 1) { return Mem<T>(static_cast<T *>
 
 const int WINDOW = 32768, PIECE = 8192, PIECES = WINDOW / PIECE;
 const int MAX_WIDTH = 4096;
+// More than any album art has. Each pixel takes time.
+const uint32_t MAX_PIXELS = 4096 * 4096;
 
 uint32_t be32(const uint8_t *p) { return uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
@@ -85,6 +87,8 @@ class Reader {
       return this->fail_("bad header");
     if (w > MAX_WIDTH)
       return this->fail_("too wide");
+    if (w * h > MAX_PIXELS)
+      return this->fail_("too large");
     if (b[12] != 0)
       return this->fail_("interlaced");
     this->w_ = w;
@@ -184,6 +188,8 @@ class Reader {
   }
 
   // ---- Inflate (RFC 1951)
+  // Zeros after the end of the file were used, not only looked at.
+  bool cut_() const { return this->bits_ < 8 * this->past_end_; }
   void need_(int n) {
     while (this->bits_ < n) {
       const int b = this->data_();
@@ -282,9 +288,10 @@ class Reader {
         if ((n ^ check) != 0xFFFF)
           return this->fail_("bad data");
         for (int i = 0; i < n && this->y_ < this->h_; i++) {
-          if (this->past_end_ > 0)
+          const int b = this->take_(8);
+          if (this->cut_())
             return this->fail_("the file ends early");
-          if (!this->put_(this->take_(8)))
+          if (!this->put_(b))
             return false;
         }
         continue;
@@ -292,9 +299,9 @@ class Reader {
       if (!this->tables_(type))
         return this->fail_("bad data");
       while (this->y_ < this->h_) {
-        if (this->past_end_ > 4)
-          return this->fail_("the file ends early");
         int s = this->symbol_(*this->lit_);
+        if (this->cut_())
+          return this->fail_("the file ends early");
         if (s < 256) {
           if (s < 0)
             return this->fail_("bad data");
@@ -312,6 +319,8 @@ class Reader {
         if (d < 0 || d >= 30)
           return this->fail_("bad data");
         const int back = DIST[d] + this->take_(d < 2 ? 0 : d / 2 - 1);
+        if (this->cut_())
+          return this->fail_("the file ends early");
         while (n-- > 0 && this->y_ < this->h_) {
           const int from = (this->pos_ - back) & (WINDOW - 1);
           if (!this->put_(this->window_[from / PIECE].get()[from % PIECE]))

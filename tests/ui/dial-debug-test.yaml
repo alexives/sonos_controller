@@ -1,0 +1,11 @@
+# The Dial as in a development build, with GET /ui. The tests of /ui are in
+# dial_debug/, with the speakers of dial/.
+esphome:
+  name: dial-debug-test
+  includes: [dial/speakers.h, dial/speakers.cpp, dial_debug]
+
+packages:
+  dial: !include dial.yaml
+
+sonos_dial_ui:
+  debug_web: true

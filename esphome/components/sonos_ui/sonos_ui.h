@@ -8,7 +8,6 @@
 #include "esphome/components/font/font.h"
 #include "esphome/components/light/light_state.h"
 #include "esphome/components/lvgl/lvgl_esphome.h"
-#include "esphome/components/online_image/online_image.h"
 #include "esphome/components/time/real_time_clock.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
@@ -19,6 +18,7 @@
 
 #include "esphome/components/panel_settings/panel_settings.h"
 #include "album.h"
+#include "pictures.h"
 #include "esphome/components/sonos/sonos_component.h"
 
 namespace esphome::sonos_ui {
@@ -40,9 +40,6 @@ class SonosUi : public Component {
   void set_sonos(sonos::SonosComponent *s) { this->sonos_ = s; }
   void set_settings(panel_settings::PanelSettings *s) { this->settings_ = s; }
   void set_time(time::RealTimeClock *t) { this->time_ = t; }
-  void set_art(online_image::OnlineImage *img) { this->art_ = img; }
-  void set_photo(online_image::OnlineImage *img) { this->photo_ = img; }
-  void add_favorite_art(online_image::OnlineImage *img) { this->fav_art_.push_back(img); }
   void add_font(const std::string &key, font::Font *f) { this->fonts_[key] = f; }
   void add_page(lvgl::LvPageType *p) { this->pages_.push_back(p); }
   void set_version(const std::string &v) { this->version_ = v; }
@@ -73,6 +70,17 @@ class SonosUi : public Component {
   struct GroupRow {
     std::string coordinator;
   };
+  enum class PictureJob : uint8_t { NONE, HOME_ART, PHOTO, FAVORITE };
+  // The picture of a favorite. No decoder and no second buffer: those are in fav_picture_.
+  struct FavArt {
+    PString url;  // "" for a free one
+    uint8_t *pixels{nullptr};
+    lv_image_dsc_t image{};
+    bool ok{false};
+    bool failed{false};  // tried again after wait
+    uint32_t failed_at{0}, wait{0};  // millis(), ms
+    uint32_t used{0};    // the last build of the page that had this picture
+  };
 
   const lv_font_t *f_(const char *key);
   lv_obj_t *page_(Page p) { return this->pages_[p]->obj; }
@@ -85,6 +93,7 @@ class SonosUi : public Component {
   void build_overlay_();
   void refresh_home_(const sonos_core::State &s);
   void rebuild_groups_(const sonos_core::State &s);
+  std::vector<sonos_core::FavoriteRow> favorite_rows_(const sonos_core::State &s, const sonos_core::GroupState &group) const;
   void rebuild_favorites_(const sonos_core::State &s);
   void refresh_settings_(const sonos_core::State &s);
   void refresh_setup_();
@@ -100,9 +109,21 @@ class SonosUi : public Component {
   void check_saver_(const sonos_core::State &s, uint32_t now);
   void open_saver_();
   void close_saver_();
-  void next_photo_();
+  bool next_photo_();
+  bool photos_needed_() const;
+  bool list_good_() const;
   bool saver_ready_() const;
-  void load_next_fav_art_();
+  void start_picture_(uint32_t now);
+  int next_fav_art_() const;
+  bool start_(PictureJob job, Picture &image, const std::string &url, uint32_t limit_ms);
+  void picture_done_(PictureResult result);
+  void art_done_(PictureResult result);
+  void photo_done_(PictureResult result);
+  void fav_art_done_(int slot, PictureResult result);
+  void drop_photo_();
+  int find_fav_art_(const std::string &url) const;
+  void share_fav_art_(const std::vector<sonos_core::FavoriteRow> &rows);
+  bool keep_fav_art_(FavArt &art);
   // False in a dry run: the command is logged, not sent.
   bool may_send_(const char *what, const std::string &target);
   void note_(const std::string &line);
@@ -116,8 +137,15 @@ class SonosUi : public Component {
   sonos::SonosComponent *sonos_{nullptr};
   panel_settings::PanelSettings *settings_{nullptr};
   time::RealTimeClock *time_{nullptr};
-  online_image::OnlineImage *art_{nullptr};
-  std::vector<online_image::OnlineImage *> fav_art_;
+  // One picture loads at a time, in this order: home art, photo, favorites.
+  PictureLoader loader_;
+  PictureJob job_{PictureJob::NONE};  // what loads now
+  int job_slot_{-1};                  // the same, for a favorite
+  uint32_t no_task_at_{0};            // millis() when a picture could not start, 0 = it could
+  Picture art_{256, 256};
+  Picture fav_picture_{56, 56};  // each one goes from here to its place in fav_art_
+  std::vector<FavArt, RAMAllocator<FavArt>> fav_art_;
+  uint32_t fav_builds_{0};
   std::map<std::string, font::Font *> fonts_;
   std::vector<lvgl::LvPageType *> pages_;
   std::string version_;
@@ -125,16 +153,26 @@ class SonosUi : public Component {
   bool dimmed_{false};
 
   // Screensaver.
-  online_image::OnlineImage *photo_{nullptr};
+  // Fits into the screen: a landscape photo gets dark bands.
+  Picture photo_{480, 800};
+  std::string photo_wanted_;    // the address that loads now or next, or ""
   AlbumFetcher album_;
   PStringList photo_urls_;
   size_t photo_index_{0};
+  uint32_t photo_seed_{0};      // the order of the photos comes from it
   uint32_t album_hash_{0};      // hash of the album link in use, 0 = none
+  uint32_t album_fetch_hash_{0};  // the same for the list that is on its way
   bool album_busy_{false}, album_asked_{false};
-  uint32_t last_album_{0}, last_photo_{0};
-  uint32_t album_retry_ms_{60000};  // wait after a failed listing: 1 min, doubling to 2 h
+  uint32_t last_album_{0}, last_photo_{0};  // when the last listing ended, when the last photo was chosen
+  uint32_t list_at_{0};             // when photo_urls_ came
+  uint32_t album_wait_ms_{0};       // wait after a failed listing, 0 = the last one was good
+  uint32_t album_retry_ms_{60000};  // the next album_wait_ms_: 1 min, doubling to 2 h
+  uint32_t photo_retry_ms_{60000};  // wait for a new list after 5 failed photos: 1 min, doubling to 2 h
   int photo_errors_{0};        // failed photos in a row
-  bool album_broken_{false};   // 5 photos in a row failed: no screensaver until the next listing
+  int photos_refused_{0};      // the same, only those with an address that is too old
+  bool list_gave_photo_{false};  // a photo of this list did load
+  bool list_ended_{false};     // its addresses ended before their time
+  bool album_broken_{false};   // 5 photos or listings in a row failed: no screensaver until the next good listing
   bool photo_shown_{false};     // a photo is in the image
   bool saver_on_{false};
   bool saver_test_{false};      // development: /ui?photo=<url> in place of the album
@@ -166,6 +204,8 @@ class SonosUi : public Component {
   std::string art_url_;      // URL asked for
   bool art_ok_{false};       // the image for art_url_ loaded
   bool art_failed_{false};
+  bool art_wanted_{false};   // art_url_ must still load
+  uint32_t art_at_{0};       // not before this millis(), 0 = now
   std::deque<EventData> ev_static_, ev_groups_, ev_favs_;
 
   // Groups page.
@@ -178,15 +218,10 @@ class SonosUi : public Component {
   // Favorites page.
   lv_obj_t *favs_title_sub_{nullptr}, *favs_grid_{nullptr};
   std::vector<std::string> fav_ids_;       // tile index -> favorite id
-  std::vector<std::string> fav_art_url_;   // pool slot -> URL loaded
-  std::vector<bool> fav_art_ok_;
-  std::map<std::string, int> art_slot_of_;  // art URL -> pool slot
-  int fav_art_busy_{-1};
-  uint32_t fav_art_started_{0};
   uint32_t net_since_{0};  // millis() when WiFi came up, 0 = no WiFi
   bool fav_art_new_{false};                // an image loaded; put it in its tiles
   std::vector<lv_obj_t *> fav_tile_art_;   // tile index -> art box
-  std::vector<int> fav_tile_slot_;         // tile index -> pool slot, or -1
+  std::vector<int> fav_tile_slot_;         // tile index -> place in fav_art_, or -1
   std::vector<bool> fav_tile_img_;         // tile index -> shows the image
   void place_fav_art_();
 
