@@ -544,6 +544,16 @@ const tests = {
     }
   },
 
+  // An input has an icon, and everything else what it had before.
+  picture_of_a_row() {
+    const tile = new Page().get('tile');
+    const line = tile({input: 'line'}, 0), tv = tile({input: 'tv'}, 0), none = tile({art: ''}, 0);
+    assert.match(line, /^<span class="art".*<svg.*<circle.*<\/svg><\/span>$/);
+    assert.match(tv, /^<span class="art".*<svg.*<rect.*<\/svg><\/span>$/);
+    assert.doesNotMatch(none, /svg|undefined/);
+    assert.match(tile({art: 'http://a/"b'}, 0), /^<img class="art" loading="lazy" src="http:\/\/a\/&quot;b" alt="">$/);
+  },
+
   async other_settings_stay_a_form() {
     const page = await Page.open();
     page.get('set')('dim_after', '60');

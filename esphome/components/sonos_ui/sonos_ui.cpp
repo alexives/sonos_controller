@@ -1662,12 +1662,14 @@ int SonosUi::find_fav_art_(const std::string &url) const {
 // them keep the note, or a picture that nobody else needed. Only for
 // rebuild_favorites_(): the old tiles are gone then, so no tile shows a picture
 // that changes here.
-void SonosUi::share_fav_art_(const std::vector<const core::Favorite *> &favorites) {
+void SonosUi::share_fav_art_(const std::vector<core::FavoriteRow> &rows) {
   this->fav_builds_++;
   std::vector<const std::string *> fresh;
   size_t used = 0;
-  for (const core::Favorite *f : favorites) {
-    const std::string &url = f->album_art_uri;
+  for (const core::FavoriteRow &row : rows) {
+    if (row.favorite == nullptr)
+      continue;  // an input has an icon
+    const std::string &url = row.favorite->album_art_uri;
     if (used == this->fav_art_.size())
       break;
     const int slot = this->find_fav_art_(url);
@@ -1692,6 +1694,22 @@ void SonosUi::share_fav_art_(const std::vector<const core::Favorite *> &favorite
   }
 }
 
+// The favorites and the inputs that this group can play, as the user wants them.
+std::vector<core::FavoriteRow> SonosUi::favorite_rows_(const State &s, const GroupState &group) const {
+  std::vector<core::FavoriteRow> rows;
+  for (const core::Favorite *f : s.favorites_for(group.coordinator))
+    rows.push_back({f, nullptr, false});
+  for (auto &input : s.inputs_for(group.coordinator))
+    rows.push_back(std::move(input));
+  if (this->settings_ == nullptr)
+    return rows;
+  this->settings_->order_favorites(rows);
+  rows.erase(std::remove_if(rows.begin(), rows.end(),
+                            [this](const core::FavoriteRow &row) { return this->settings_->favorite_hidden(row.uri()); }),
+             rows.end());
+  return rows;
+}
+
 void SonosUi::rebuild_favorites_(const State &s) {
   lv_obj_t *grid = this->favs_grid_;
   int32_t scroll = lv_obj_get_scroll_y(grid);
@@ -1705,20 +1723,13 @@ void SonosUi::rebuild_favorites_(const State &s) {
   set_text(this->favs_title_sub_, sel != nullptr ? "Plays on " + this->group_name_(s, *sel) : "No speakers found");
   if (sel == nullptr)
     return;
-  std::vector<const core::Favorite *> favorites = s.favorites_for(sel->coordinator);
-  if (this->settings_ != nullptr)
-    this->settings_->order_favorites(favorites);
-  favorites.erase(std::remove_if(favorites.begin(), favorites.end(),
-                                 [this](const core::Favorite *f) {
-                                   return this->settings_ != nullptr && this->settings_->favorite_hidden(f->uri);
-                                 }),
-                  favorites.end());
-  this->share_fav_art_(favorites);
+  const std::vector<core::FavoriteRow> rows = this->favorite_rows_(s, *sel);
+  this->share_fav_art_(rows);
   int n = 0;
-  for (const core::Favorite *f : favorites) {
+  for (const core::FavoriteRow &f : rows) {
     int idx = this->fav_ids_.size();
-    this->fav_ids_.push_back(f->id);
-    bool playing = sel->playing_favorite == f->id;
+    this->fav_ids_.push_back(f.id());
+    bool playing = sel->playing_favorite == this->fav_ids_.back();
     Grad gr = playing ? Grad{WHITE, WHITE, BG} : TILE_GRADS[n % 4];
     n++;
     lv_obj_t *tile = button(grid, 214, 188, gr.a, 28);
@@ -1730,7 +1741,7 @@ void SonosUi::rebuild_favorites_(const State &s) {
     // Art: the image when it loaded, else a gradient square with a note.
     lv_obj_t *art = box(tile, 56, 56, CARD, 14);
     lv_obj_set_style_clip_corner(art, true, 0);
-    int slot = this->find_fav_art_(f->album_art_uri);
+    int slot = f.favorite != nullptr ? this->find_fav_art_(f.favorite->album_art_uri) : -1;
     const bool loaded = slot >= 0 && this->fav_art_[slot].ok;
     this->fav_tile_art_.push_back(art);
     this->fav_tile_slot_.push_back(slot);
@@ -1742,14 +1753,15 @@ void SonosUi::rebuild_favorites_(const State &s) {
     } else {
       uint32_t hue = (idx * 47 + 200) % 360;
       set_grad(art, hsl(hue, 0.70f, 0.62f), hsl((hue + 50) % 360, 0.65f, 0.38f));
-      lv_obj_center(text(art, this->f_("i26"), WHITE, ICON_MUSIC));
+      const char *icon = f.favorite != nullptr ? ICON_MUSIC : f.tv ? ICON_TV : ICON_LINE_IN;
+      lv_obj_center(text(art, this->f_("i26"), WHITE, icon));
     }
     lv_obj_t *tag = box(tile, 182, LV_SIZE_CONTENT);
     flex(tag, LV_FLEX_FLOW_ROW, 6);
     if (playing)
       text(tag, this->f_("i14"), gr.ink, ICON_PLAY);
-    text_w(tag, this->f_("f14b"), gr.ink, playing ? 160 : 182, playing ? "Playing" : f->description.c_str());
-    lv_obj_t *t = text(tile, this->f_("f19s"), gr.ink, f->title.c_str());
+    text_w(tag, this->f_("f14b"), gr.ink, playing ? 160 : 182, playing ? "Playing" : f.description().c_str());
+    lv_obj_t *t = text(tile, this->f_("f19s"), gr.ink, f.title().c_str());
     lv_obj_set_width(t, 182);
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
     lv_obj_set_height(t, lv_font_get_line_height(this->f_("f19s")) * 3);
@@ -2146,10 +2158,12 @@ void SonosUi::handle_(int kind, int index, lv_event_t *e) {
       break;
     case K_FAV:
       if (sel != nullptr && index < (int) this->fav_ids_.size()) {
-        const core::Favorite *f = s.favorite(this->fav_ids_[index]);
+        std::string t;
+        for (const core::FavoriteRow &row : this->favorite_rows_(s, *sel))
+          if (row.id() == this->fav_ids_[index])
+            t = row.title();
         if (this->may_send_("play_favorite", sel->coordinator))
           ctl.play_favorite(sel->coordinator, this->fav_ids_[index]);
-        std::string t = f != nullptr ? f->title : "";
         if (t.size() > 26) {
           // Cut before a character, not inside one (UTF-8).
           size_t end = 24;

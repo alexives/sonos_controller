@@ -154,6 +154,8 @@ async function post(url,data){const text=typeof data=='string';
  if(r.status==401){location.reload();throw new Error('signed out')}return r}
 async function set(k,v){try{const r=await post('/api/set',{k,v});toast(r.ok?'Saved':'Not saved')}catch(e){toast('Not saved')}}
 function hue(i){const h=(i*47+200)%360;return 'linear-gradient(135deg,hsl('+h+' 70% 62%),hsl('+((h+50)%360)+' 65% 38%))'}
+const INPUTS={line:'<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/>',tv:'<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 20h8"/>'};
+function tile(f,i){return f.art?'<img class="art" loading="lazy" src="'+esc(f.art)+'" alt="">':'<span class="art" style="display:grid;place-items:center;background:'+hue(i)+'">'+(f.input?'<svg width="24" height="24" fill="none" stroke="#fff" stroke-width="2">'+INPUTS[f.input]+'</svg>':'')+'</span>'}
 let busy=false,shown=null;
 let drag=null,order='',sending=false,turn=0,keyT,far=false;
 const held=()=>busy||drag||order||sending,favRows=()=>[...$('favs').children];
@@ -214,7 +216,7 @@ function render(s){shown=s;const on=document.activeElement,k=on&&on.className=='
  systems(s);
  $('info').textContent='Sonos '+(s.dial?'Dial':'panel')+' \u00b7 '+s.ip+' \u00b7 version '+s.version;
  $('rooms').innerHTML=s.rooms.map(r=>'<label class="row"><span class="t"><span class="n">'+esc(r.name)+'</span><span class="s">'+esc([r.system,r.note].filter(Boolean).join(' \u00b7 '))+'</span></span><input type="checkbox" data-room="'+esc(r.uuid)+'"'+(r.shown?' checked':'')+'></label>').join('')||'<div class="note">Looking for speakers\u2026</div>';
- $('favs').innerHTML=s.favs.map((f,i)=>'<div class="row" data-k="'+f.key+'"><button type="button" class="h"></button><label>'+(f.art?'<img class="art" loading="lazy" src="'+esc(f.art)+'" alt="">':'<span class="art" style="background:'+hue(i)+'"></span>')+'<span class="t"><span class="n">'+esc(f.t)+'</span><span class="s">'+esc(f.svc)+'</span></span><input type="checkbox" data-fav="'+f.key+'"'+(f.shown?' checked':'')+'></label></div>').join('');
+ $('favs').innerHTML=s.favs.map((f,i)=>'<div class="row" data-k="'+f.key+'"><button type="button" class="h"></button><label>'+tile(f,i)+'<span class="t"><span class="n">'+esc(f.t)+'</span><span class="s">'+esc(f.svc)+'</span></span><input type="checkbox" data-fav="'+f.key+'"'+(f.shown?' checked':'')+'></label></div>').join('');
  names();favRows().forEach(r=>{const h=r.querySelector('.h');handle(h);if(r.dataset.k==k)h.focus({preventScroll:true})});
  $('fav_sonos').style.display=s.fav_order?'':'none';
  document.querySelectorAll('[data-room]').forEach(e=>e.onchange=()=>set('room:'+e.dataset.room,e.checked?'0':'1'));

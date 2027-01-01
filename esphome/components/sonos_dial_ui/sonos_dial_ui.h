@@ -137,7 +137,7 @@ class SonosDialUi : public Component {
   View view_;
   // The list keeps the items alive; favs_ points into it.
   ::sonos_core::FavoriteList fav_list_;
-  std::vector<const ::sonos_core::Favorite *> favs_;
+  std::vector<::sonos_core::FavoriteRow> favs_;  // and the inputs
   uint32_t favs_hash_{0};
   int favs_more_{0};  // these did not fit in the RAM
 

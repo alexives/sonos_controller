@@ -493,8 +493,8 @@ void PanelSettings::set_favorite_hidden(uint32_t h, bool hidden) {
   this->save_();
 }
 
-void PanelSettings::order_favorites(std::vector<const ::sonos_core::Favorite *> &list) const {
-  this->favorite_order_.sort(list, [](const ::sonos_core::Favorite *f) { return uri_hash(f->uri); });
+void PanelSettings::order_favorites(std::vector<::sonos_core::FavoriteRow> &list) const {
+  this->favorite_order_.sort(list, [](const ::sonos_core::FavoriteRow &f) { return uri_hash(f.uri()); });
 }
 
 bool PanelSettings::set_favorite_order(const std::vector<uint32_t> &keys) {
@@ -507,9 +507,13 @@ bool PanelSettings::set_favorite_order(const std::vector<uint32_t> &keys) {
     std::vector<uint32_t> known;
     if (this->sonos_ != nullptr)
       this->sonos_->controller().read([&known](const ::sonos_core::State &s) {
-        known.reserve(s.favorites.size());
+        known.reserve(s.favorites.size() + 2 * s.inputs.size());
         for (const auto &f : s.favorites)
           known.push_back(uri_hash(f.uri));
+        for (const auto &i : s.inputs)  // also those that are not offered now
+          for (bool tv : {false, true})
+            if (tv ? i->tv : i->line_in)
+              known.push_back(uri_hash(i->uri(tv)));
       });
     if (!this->favorite_order_.set(keys, known))
       return true;
@@ -772,6 +776,8 @@ std::string PanelSettings::state_json_() {
         size += 80 + r.uuid.size() + r.label.size();
       for (const auto &f : s.favorites)
         size += 80 + f.title.size() + f.description.size() + f.album_art_uri.size();
+      for (const auto &i : s.inputs)
+        size += 260 + i->name.size() + 2 * i->room.size();  // a line-in and a TV
     });
   // The web server sends a copy.
   if (!::sonos_core::memory_free(size, 2 * size)) {
@@ -787,6 +793,8 @@ std::string PanelSettings::state_json_() {
   int favorites_more = 0;
   if (this->sonos_ != nullptr) {
     ::sonos_core::FavoriteList favorites;
+    std::vector<::sonos_core::FavoriteRow> inputs;
+    std::vector<bool> online;
     bool first = true;
     const auto types = this->system_types_();
     for (const auto &r : choices.rooms) {
@@ -800,7 +808,10 @@ std::string PanelSettings::state_json_() {
     }
     this->sonos_->controller().read([&](const ::sonos_core::State &s) {
       favorites = s.favorites;
-      favorites_more = s.favorites_more;
+      favorites_more = s.favorites_more + s.inputs_more;
+      inputs = s.all_inputs();
+      for (const auto &i : inputs)
+        online.push_back(s.input_online(*i.input));
       if (this->dial_)
         return;
       for (const auto &r : s.rooms) {  // by label
@@ -823,15 +834,21 @@ std::string PanelSettings::state_json_() {
     });
     j += "],\"favs\":[";
     first = true;
-    std::vector<const ::sonos_core::Favorite *> list;
-    list.reserve(favorites.size());
+    std::vector<::sonos_core::FavoriteRow> list;
+    list.reserve(favorites.size() + inputs.size());
     for (const auto &f : favorites)
-      list.push_back(&f);
+      list.push_back({&f, nullptr, false});
+    std::set<std::string> offline;
+    for (size_t i = 0; i < inputs.size(); i++) {
+      if (!online[i])
+        offline.insert(inputs[i].uri());
+      list.push_back(std::move(inputs[i]));
+    }
     this->order_favorites(list);
     std::set<uint32_t> seen;
-    for (const auto *item : list) {
-      const auto &f = *item;
-      uint32_t h = uri_hash(f.uri);
+    for (const auto &f : list) {
+      const std::string uri = f.uri();
+      uint32_t h = uri_hash(uri);
       if (!seen.insert(h).second)
         continue;  // the same favorite in a second household
       char key[12];
@@ -841,11 +858,15 @@ std::string PanelSettings::state_json_() {
       j += "\"key\":\"";
       j += key;
       j += "\",\"t\":";
-      json_str(j, f.title);
+      json_str(j, f.title());
       j += ",\"svc\":";
-      json_str(j, f.description);
-      j += ",\"art\":";
-      json_str(j, ::sonos_core::absolute_art_url(f.album_art_uri, ""));
+      json_str(j, f.description() + (offline.count(uri) ? " \xC2\xB7 Offline" : ""));
+      if (f.favorite == nullptr) {
+        j += f.tv ? ",\"input\":\"tv\"" : ",\"input\":\"line\"";
+      } else {
+        j += ",\"art\":";
+        json_str(j, ::sonos_core::absolute_art_url(f.favorite->album_art_uri, ""));
+      }
       j += ",\"shown\":";
       j += this->hidden_favorites_.count(h) ? "false}" : "true}";
     }

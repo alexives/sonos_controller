@@ -34,7 +34,7 @@ namespace esphome::sonos {
 class SonosComponent;
 }
 namespace sonos_core {
-struct Favorite;
+struct FavoriteRow;
 }
 
 namespace esphome::panel_settings {
@@ -125,8 +125,9 @@ class PanelSettings : public Component, public AsyncWebHandler {
   void set_favorite_hidden(uint32_t hash, bool hidden);
   static uint32_t uri_hash(const std::string &uri);
   // Puts a list in the order that the user gave the favorites, by the same
-  // hash. With no such order, it stays as in Sonos.
-  void order_favorites(std::vector<const ::sonos_core::Favorite *> &list) const;
+  // hash. With no such order, it stays as in Sonos. The inputs of the speakers
+  // are in it too, and come after the favorites until the user moves them.
+  void order_favorites(std::vector<::sonos_core::FavoriteRow> &list) const;
   // Each key once; none = the order of Sonos again. False when the flash did
   // not take it: then the old order stays.
   bool set_favorite_order(const std::vector<uint32_t> &keys);

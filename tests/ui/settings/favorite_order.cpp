@@ -68,12 +68,14 @@ std::vector<std::string> on_screen(const Device &d) {
   std::vector<std::string> out;
   t->on_main([&] {
     const auto s = t->sonos()->snapshot();
-    std::vector<const sonos_core::Favorite *> list;
+    std::vector<sonos_core::FavoriteRow> list;
     for (const auto &f : s.favorites)
-      list.push_back(&f);
+      list.push_back({&f, nullptr, false});
+    for (auto &input : s.all_inputs())
+      list.push_back(std::move(input));
     d.settings.order_favorites(list);
-    for (const auto *f : list)
-      out.push_back(f->uri);
+    for (const auto &f : list)
+      out.push_back(f.uri());
   });
   return out;
 }

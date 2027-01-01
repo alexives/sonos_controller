@@ -11,6 +11,8 @@ It runs on two things right now:
 
 Both have a settings page you can open from your phone. That's where you hide the favorites you don't want, or drag them into the order you like. It's just for that one device, so nothing changes in Sonos.
 
+Anything plugged into a speaker shows up after your favorites, so you can put a record on in the living room and play it in the kitchen. A TV is in there too, but only for the room with the soundbar. Not every speaker says whether something's plugged in, so if there's one you don't use, hide it or move it like any other favorite.
+
 ## Installing it
 
 Plug it into your computer and go to the [install page](https://alexives.github.io/sonos_controller/). It's the same page for both, and it figures out which one you plugged in. You'll need Chrome, Edge or a recent Firefox, since Safari can't talk to USB.

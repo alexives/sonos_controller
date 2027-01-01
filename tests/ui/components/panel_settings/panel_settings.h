@@ -75,13 +75,13 @@ class PanelSettings : public Component {
   std::string token() const { return this->values_.token; }
   std::string password() const { return this->values_.password; }
   bool favorite_hidden(const std::string &uri) const { return this->values_.hidden_favorites.count(uri) != 0; }
-  void order_favorites(std::vector<const ::sonos_core::Favorite *> &list) const {
+  void order_favorites(std::vector<::sonos_core::FavoriteRow> &list) const {
     std::vector<uint32_t> keys;
     for (const auto &uri : this->values_.favorite_order)
       keys.push_back(fnv1_hash(uri));
     ::sonos_core::FavoriteOrder order;
     order.set(keys, keys);
-    order.sort(list, [](const ::sonos_core::Favorite *f) { return fnv1_hash(f->uri); });
+    order.sort(list, [](const ::sonos_core::FavoriteRow &f) { return fnv1_hash(f.uri()); });
   }
   void add_on_change_callback(std::function<void()> cb) { this->callbacks_.push_back(std::move(cb)); }
 

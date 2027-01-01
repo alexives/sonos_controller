@@ -465,12 +465,17 @@ void SonosDialUi::read_state_() {
   for (const auto &f : this->fav_list_) {
     if (f.household_id != household || this->settings_->favorite_hidden(f.uri))
       continue;
-    this->favs_.push_back(&f);
+    this->favs_.push_back({&f, nullptr, false});
   }
+  for (const auto &input : s.inputs)
+    if (!this->settings_->favorite_hidden(input.uri()))
+      this->favs_.push_back(input);
   this->settings_->order_favorites(this->favs_);
-  for (const auto *f : this->favs_) {
-    urls.push_back(f->album_art_uri);
-    hash = hash * 31 + fnv1a_hash(f->album_art_uri.c_str()) + 1;
+  for (const auto &row : this->favs_) {
+    if (row.favorite == nullptr)
+      continue;  // an icon
+    urls.push_back(row.favorite->album_art_uri);
+    hash = hash * 31 + fnv1a_hash(row.favorite->album_art_uri.c_str()) + 1;
   }
   if (this->favorite_art_off_) {
     urls.clear();  // those in the flash still show
@@ -519,11 +524,15 @@ Screen SonosDialUi::pick_screen_() const {
   return Screen::HOME;
 }
 
+// Two systems can use the same id for a favorite.
+static std::string row_key(const core::FavoriteRow &row) {
+  return (row.favorite != nullptr ? row.favorite->household_id : "") + " " + row.id();
+}
+
 void SonosDialUi::select_(int index) {
   const int n = this->favorite_count_();
   this->index_ = (index % n + n) % n;
-  this->selected_ =
-      this->index_ == n - 1 ? "" : this->favs_[this->index_]->household_id + " " + this->favs_[this->index_]->id;
+  this->selected_ = this->index_ == n - 1 ? "" : row_key(this->favs_[this->index_]);
 }
 
 // The list changed: the same favorite stays under the finger, at its new place.
@@ -537,7 +546,7 @@ void SonosDialUi::keep_selected_() {
     return;
   }
   for (int i = 0; i < settings; i++)
-    if (this->favs_[i]->household_id + " " + this->favs_[i]->id == this->selected_) {
+    if (row_key(this->favs_[i]) == this->selected_) {
       this->index_ = i;
       return;
     }
@@ -781,9 +790,10 @@ void SonosDialUi::render_favorites_() {
       this->set_tile_(t.box, t.image, t.icon, nullptr, ICON_COG, 0);
       return;
     }
-    const core::Favorite *f = this->favs_[i];
-    this->set_tile_(t.box, t.image, t.icon, this->art_->favorite(f->album_art_uri), ICON_MUSIC,
-                    fnv1a_hash(f->title.c_str()) | 1);
+    const core::FavoriteRow &f = this->favs_[i];
+    const bool input = f.favorite == nullptr;
+    this->set_tile_(t.box, t.image, t.icon, input ? nullptr : this->art_->favorite(f.favorite->album_art_uri),
+                    !input ? ICON_MUSIC : f.tv ? ICON_TV : ICON_LINE_IN, fnv1a_hash(f.title().c_str()) | 1);
   };
   put(this->f_now_, this->index_);
   put(this->f_prev_, this->index_ - 1);
@@ -794,7 +804,7 @@ void SonosDialUi::render_favorites_() {
       show(t->box, false);
       show(t->image, false);
     }
-  set_text(this->f_name_, this->index_ == n - 1 ? "Settings" : this->favs_[this->index_]->title);
+  set_text(this->f_name_, this->index_ == n - 1 ? "Settings" : this->favs_[this->index_].title());
   set_text(this->f_count_, std::to_string(this->index_ + 1) + " of " + std::to_string(n) +
                                (this->favs_more_ > 0 ? "+" : ""));
 }
@@ -1098,13 +1108,13 @@ void SonosDialUi::toggle_play_() {
 }
 
 void SonosDialUi::play_favorite_() {
-  const core::Favorite *f = this->favs_[this->index_];
+  const core::FavoriteRow f = this->favs_[this->index_];
   this->go_(Screen::HOME);
   if (this->view_.kind == View::NO_ROOM || this->view_.kind == View::OFFLINE)
     return;
-  this->note_("Starting " + f->title);
+  this->note_("Starting " + f.title());
   if (this->may_send_("play favorite"))
-    this->sonos_->controller().play_favorite(this->view_.coordinator, f->id);
+    this->sonos_->controller().play_favorite(this->view_.coordinator, f.id());
 }
 
 void SonosDialUi::snooze_() {

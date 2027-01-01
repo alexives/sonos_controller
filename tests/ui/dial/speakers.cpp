@@ -39,6 +39,18 @@ void esphome::ui_test::add_speakers(fake::Network &net) {
       s.state = "PLAYING";
     });
   }
+  // Those of inputs.cpp.
+  if (test.rfind("inputs_", 0) == 0) {
+    net.add("RINCON_D", "10.0.0.3", "Den", house).line_in = true;
+    net.with("RINCON_D", [](fake::Speaker &s) { s.input_name = "Turntable"; });
+    net.with(K, [](fake::Speaker &s) { s.tv = true; });
+    net.add("RINCON_O", "10.0.2.1", "Office", "Sonos_H2").line_in = true;
+  }
+  if (test == "inputs_large_home")
+    for (int i = 10; i < 39; i++) {
+      const std::string n = std::to_string(i);
+      net.add("RINCON_X" + n, "10.0.1." + n, "Room " + n, house).line_in = true;
+    }
   if (test == "connecting")
     chip::online = false;
   if (test == "no_speakers") {

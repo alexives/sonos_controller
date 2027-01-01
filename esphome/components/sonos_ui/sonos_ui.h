@@ -93,6 +93,7 @@ class SonosUi : public Component {
   void build_overlay_();
   void refresh_home_(const sonos_core::State &s);
   void rebuild_groups_(const sonos_core::State &s);
+  std::vector<sonos_core::FavoriteRow> favorite_rows_(const sonos_core::State &s, const sonos_core::GroupState &group) const;
   void rebuild_favorites_(const sonos_core::State &s);
   void refresh_settings_(const sonos_core::State &s);
   void refresh_setup_();
@@ -121,7 +122,7 @@ class SonosUi : public Component {
   void fav_art_done_(int slot, PictureResult result);
   void drop_photo_();
   int find_fav_art_(const std::string &url) const;
-  void share_fav_art_(const std::vector<const sonos_core::Favorite *> &favorites);
+  void share_fav_art_(const std::vector<sonos_core::FavoriteRow> &rows);
   bool keep_fav_art_(FavArt &art);
   // False in a dry run: the command is logged, not sent.
   bool may_send_(const char *what, const std::string &target);
