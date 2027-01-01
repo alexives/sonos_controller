@@ -63,6 +63,11 @@ struct ControllerConfig {
   // The wait after an offline room that is still gone. Each one holds the
   // worker for 4 s, so this keeps it to 20% of the time.
   uint32_t offline_gap_ms = 20000;
+  // So long after a start, each subscription is renewed every 5 minutes: when
+  // the ones from before a restart end (after 20 minutes at most), a speaker can
+  // drop the new ones too, and only a renewal shows that. Later the time that
+  // the speaker grants counts.
+  uint32_t renew_often_ms = 25 * 60000;
   bool listen_ssdp = true;           // ssdp:byebye marks a room offline at once
   // The visible rooms of all systems that are on. 0: no limit. A system that
   // is known stays on, also when it grows.
@@ -350,6 +355,11 @@ class Controller : private HttpObserver {
   bool handle_old_event_(const GenaEvent &ev);
   void handle_ssdp_(const SsdpNotify &n);
   void poll_unsubscribed_();  // sets marks only
+  // A read shows a change, and there is a subscription that should have told it.
+  // When no event comes soon, the speaker does not send them any more, whatever
+  // the cause: renew_untold_() makes a new one.
+  void untold_change_(const std::string &ip, Service service);
+  void renew_untold_();
   // Reads the volume of the one room that is due most: a quiet one, one that
   // did not answer, or an offline one.
   void probe_();
@@ -480,6 +490,9 @@ class Controller : private HttpObserver {
   // The subscriptions.
   static constexpr int SUBSCRIBE_CALLS = 4;  // in one part
   static constexpr int SUBSCRIBE_MS = 200;   // no new one after this time
+  // By address and service: until when an event can still come for a change that
+  // a read showed, and when such a subscription got replaced.
+  std::map<std::pair<std::string, Service>, int64_t> untold_, replaced_;
   bool sync_ = false;
   std::set<std::pair<std::string, Service>> sync_failed_;  // in this pass
   std::set<std::string> sync_silent_;                      // speakers that did not answer in this pass

@@ -119,6 +119,11 @@ struct Options {
   // Milliseconds. With it, a subscription ends when its time is over and
   // nobody renewed it. Without it, it never ends.
   std::function<int64_t()> clock;
+  // When a subscription ends because its time is over, the speaker also drops
+  // the others that send to the same address and port: a device that started
+  // again loses its new ones together with the old ones. Seen on real speakers
+  // on 2026-12-31; the cause is not proved.
+  bool end_takes_others = false;
 };
 
 struct Stats {
@@ -248,6 +253,7 @@ class Network {
 
   void called_(Speaker &s, const std::string &action);
   bool ended_(const Sub &s) const { return this->options.clock && this->options.clock() >= s.ends_ms; }
+  void drop_ended_();
   Speaker &coord_(Speaker &s) { return this->speakers_.at(s.coordinator); }
   std::vector<Speaker *> members_(const std::string &coordinator);
   int group_volume_(const std::string &coordinator);

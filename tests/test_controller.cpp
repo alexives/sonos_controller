@@ -217,6 +217,15 @@ struct Rig {
     ControllerConfig c;
     c.event_port = 0;
     c.listen_ssdp = false;
+    c.renew_often_ms = 0;
+    return c;
+  }
+
+  // As on a device, where the renewals come sooner after a start. The tests of
+  // the renewals want the time that the speakers grant.
+  static ControllerConfig start_config() {
+    ControllerConfig c = config();
+    c.renew_often_ms = ControllerConfig{}.renew_often_ms;
     return c;
   }
 
@@ -238,7 +247,7 @@ struct Rig {
     fill(net);
     begin();
   }
-  Rig() : ctl(config()) {
+  explicit Rig(const ControllerConfig &c = config()) : ctl(c) {
     net.add(K, "10.0.0.1", "\xF0\x9F\x8D\xB3 Kitchen", H1).volume = 20;
     net.add(B, "10.0.0.2", "Bath", H1).coordinator = K;
     net.add(D, "10.0.0.3", "Den", H1);
@@ -1229,6 +1238,181 @@ void test_old_events_of_all() {
   send_event(r, D, "GroupRenderingControl", 8, "<GroupVolume>72</GroupVolume>");
   r.step();
   CHECK(r.group(D).group_volume == 20);  // what the speaker says
+}
+
+// The device starts again, and nobody ends its subscriptions from before that.
+// Their time is over two minutes later, and the speakers drop the new ones too.
+void test_lost_after_restart() {
+  Rig r(Rig::start_config());
+  r.net.options.clock = test_clock;
+  r.net.options.end_takes_others = true;
+  r.ctl.start();
+  // No event of them comes, or the 412 would end them.
+  auto mute = [&](bool on) {
+    for (const auto &p : r.net.alive())
+      r.net.with(p.first, [&](fake::Speaker &s) { s.mute_events = on; });
+  };
+  mute(true);
+  for (const auto &p : r.net.alive())
+    for (const char *path : {"/MediaRenderer/AVTransport/Event", "/MediaRenderer/RenderingControl/Event"}) {
+      HttpResponse resp;
+      CHECK(http_request(p.second, 1400, "SUBSCRIBE", path,
+                         {{"CALLBACK", "<http://127.0.0.1:" + std::to_string(r.ctl.event_port()) + "/notify/900>"},
+                          {"NT", "upnp:event"},
+                          {"TIMEOUT", "Second-1200"}},
+                         "", resp) && resp.status == 200);
+    }
+  mute(false);
+  r.advance(18 * 60000);
+  r.boot();
+  const size_t n = r.ctl.subscription_count();
+  const int64_t end = g_now + 2 * 60000;
+  while (g_now < end - 10000) {
+    r.advance(10000);
+    r.step();
+  }
+  r.settle();
+  CHECK(r.net.subscriptions() >= n);
+  r.advance(10000);
+  CHECK(r.net.subscriptions() == 0);
+  // All of them are back within a few minutes.
+  const int t = r.wait(400, [&](const State &) { return r.net.subscriptions() == n && r.ctl.subscription_count() == n; }, 10);
+  printf("  subscribed again after %d s\n", t);
+  CHECK(t > 0 && t <= 310);
+  r.settle();
+  r.net.set_volume(D, 61);
+  r.net.play_track(K, 1);
+  CHECK(r.until([](const State &s) { return s.room(D)->volume == 61 && s.group(K)->title == "Second & last"; }));
+}
+
+// After 25 minutes the renewals go back to the time that the speaker grants.
+void test_renewals_after_start() {
+  ControllerConfig c = Rig::start_config();
+  c.offline_after_ms = c.probe_after_ms = 100000000;  // one step for each minute is enough
+  Rig r(c);
+  r.boot();
+  const int n = static_cast<int>(r.ctl.subscription_count());
+  std::vector<int> minutes;
+  for (int t = 1; t <= 45; t++) {
+    r.net.take_calls();
+    r.advance(60000);
+    r.one();
+    const auto calls = r.net.take_calls();
+    const int renewed = static_cast<int>(std::count(calls.begin(), calls.end(), "RENEW"));
+    if (renewed != 0) {
+      minutes.push_back(t);
+      CHECK(r.renew(n - renewed) == (n - renewed + 3) / 4);
+      r.step();
+    }
+  }
+  CHECK(minutes == (std::vector<int>{5, 10, 15, 20, 25, 44}) && r.net.subscriptions() == r.ctl.subscription_count());
+}
+
+// The speaker takes the renewals and sends no events, whatever the cause. A read
+// shows the change, and then there is a new subscription.
+void test_untold_changes() {
+  struct Case {
+    const char *service, *what;
+    std::string uuid;  // empty: the speaker of the room lists
+    std::function<void(Rig &, int)> change;  // another one for each number
+  };
+  const std::vector<Case> cases = {
+      {"RenderingControl", "volume", D, [](Rig &r, int i) { r.net.set_volume(D, 60 + i); }},
+      {"RenderingControl", "mute", D, [](Rig &r, int i) { r.net.set_mute(D, i % 2 == 1); }},
+      {"GroupRenderingControl", "group volume", D, [](Rig &r, int i) { r.net.set_volume(D, 60 + i); }},
+      {"AVTransport", "song", K, [](Rig &r, int i) { r.net.play_track(K, i % 2); }},
+      {"AVTransport", "state", K,
+       [](Rig &r, int i) { r.net.with(K, [&](fake::Speaker &s) { s.state = i % 2 == 1 ? "STOPPED" : "PLAYING"; }); }},
+      {"ZoneGroupTopology", "room name", "", [](Rig &r, int i) { r.net.rename(L, "Lounge " + std::to_string(i)); }},
+      {"AlarmClock", "alarms", "", [](Rig &r, int i) { r.net.set_alarms(H1, {{std::to_string(i), "08:00:00", D}}); }},
+  };
+  ControllerConfig config = Rig::config();
+  config.offline_after_ms = 100000000;  // the clock jumps
+  for (const Case &c : cases) {
+    Rig r(config);
+    r.boot();
+    const std::string uuid = !c.uuid.empty() ? c.uuid : r.net.get(K).ip == ControllerTest::list_speaker(r.ctl, H1) ? K : B;
+    const size_t n = r.ctl.subscription_count();
+    std::string sid = r.net.sid_of(uuid, c.service);
+    auto replaced = [&](int max_s) {
+      const int t = r.wait(max_s, [&](const State &) { return r.net.sid_of(uuid, c.service) != sid; }, 20);
+      sid = r.net.sid_of(uuid, c.service);
+      return t;
+    };
+    r.net.with(uuid, [](fake::Speaker &s) { s.mute_events = true; });
+    c.change(r, 1);
+    const int t = replaced(400);
+    printf("  %s: a new subscription after %d s\n", c.what, t);
+    CHECK(t >= 20 && t <= 340 && r.logged(("No " + std::string(c.service) + " event from ").c_str()));
+    CHECK(r.ctl.subscription_count() == n && r.net.subscriptions() == n);
+    // It still sends none: no new subscription for each change.
+    if (&c == &cases[0]) {
+      c.change(r, 2);
+      CHECK(replaced(200) == -1 && r.room(D).volume == 62);
+      r.advance(1200000 - 200000 - 10000);
+      c.change(r, 3);
+      CHECK(replaced(400) > 0);
+    }
+  }
+}
+
+// A speaker lost all of its subscriptions, and only some are due: the refusal
+// says enough about the others.
+void test_refused_renewal_means_all() {
+  ControllerConfig c = Rig::config();
+  c.offline_after_ms = 100000000;  // the clock jumps
+  Rig r(c);
+  r.boot();
+  const size_t n = r.ctl.subscription_count();
+  r.advance(600000);
+  r.step();
+  r.settle();
+  r.net.take_calls();
+  r.ctl.play(D);  // renews one of the three: that one is due 10 minutes later than the others
+  r.step();
+  const auto calls = r.net.take_calls();
+  CHECK(!calls.empty() && calls[0] == "RENEW");
+  r.net.reboot(D);
+  r.net.with(D, [](fake::Speaker &s) { s.boot_seq--; });  // the room list does not tell it
+  CHECK(r.net.subscriptions() == n - 3);
+  r.advance(1141000 - 600000);
+  for (int i = 0; i < 20 && r.net.subscriptions() != n; i++)
+    r.step();
+  CHECK(r.net.subscriptions() == n && r.ctl.subscription_count() == n);
+}
+
+// An event can be late, and one that got lost says nothing about the others.
+void test_late_event_is_told() {
+  Rig r;
+  r.boot();
+  const std::string sid = r.net.sid_of(D, "RenderingControl");
+  auto change = [&](int volume) {  // with no event
+    r.net.with(D, [&](fake::Speaker &s) { s.volume = volume; });
+    CHECK(r.wait(70, [&](const State &s) { return s.room(D)->volume == volume; }, 5) > 0);
+  };
+  change(33);
+  r.advance(15000);
+  send_event(r, D, "RenderingControl", 50, volume_is(33));
+  r.wait(60, [](const State &) { return false; }, 5);
+  CHECK(r.net.sid_of(D, "RenderingControl") == sid && !r.logged("for a change"));
+  // The read comes right after an event: that one works.
+  send_event(r, D, "RenderingControl", 51, volume_is(34));
+  r.net.with(D, [](fake::Speaker &s) { s.volume = 35; });
+  send_event(r, D, "RenderingControl", 50, volume_is(33));  // an old one: read again
+  r.step();
+  CHECK(r.room(D).volume == 35);
+  r.wait(60, [](const State &) { return false; }, 5);
+  CHECK(r.net.sid_of(D, "RenderingControl") == sid && !r.logged("for a change"));
+  // A room that goes offline in the meantime gets no request.
+  change(36);
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  ControllerTest::http(r.ctl, r.net.get(D).ip, HttpOutcome::NO_ANSWER);
+  r.advance(6000);
+  ControllerTest::http(r.ctl, r.net.get(D).ip, HttpOutcome::NO_ANSWER);
+  CHECK(!r.room(D).online);
+  r.advance(20000);
+  r.one();
+  CHECK(!r.logged("for a change"));
 }
 
 void test_renewal() {
@@ -4805,6 +4989,11 @@ const Test TESTS[] = {
     {"event_numbers", test_event_numbers},
     {"old_event_says_more", test_old_event_says_more},
     {"old_events_of_all", test_old_events_of_all},
+    {"lost_after_restart", test_lost_after_restart},
+    {"renewals_after_start", test_renewals_after_start},
+    {"untold_changes", test_untold_changes},
+    {"refused_renewal_means_all", test_refused_renewal_means_all},
+    {"late_event_is_told", test_late_event_is_told},
     {"renewal", test_renewal},
     {"renewal_command", test_renewal_command},
     {"renewal_event", test_renewal_event},

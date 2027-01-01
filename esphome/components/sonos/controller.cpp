@@ -25,6 +25,8 @@ constexpr int LIST_RETRIES = 3;
 constexpr int NOT_HERE_MS = 30000;      // the next search, while the chosen room does not answer
 constexpr int UNSETTLED_READS = 3;      // full reads without the default room, then what is there counts
 constexpr int SURE_MS = 2000;           // two speakers cannot swap their addresses in this time
+constexpr int UNTOLD_MS = 20000;         // a speaker sends an event again after 19 s
+constexpr int REPLACE_MS = 1200000;      // the same subscription is replaced again after this time
 constexpr int MAX_UNTOLD = 2;           // speakers that did not answer an UNSUBSCRIBE: the rest get none
 
 DidlItem first_didl(const std::string &didl) {
@@ -345,7 +347,7 @@ void Controller::stop_alarm(const std::string &c) {
 void Controller::start() {
   if (this->started_)
     return;
-  if (!this->gena_.start(this->cfg_.event_port))
+  if (!this->gena_.start(this->cfg_.event_port, this->cfg_.renew_often_ms))
     this->log_(LogLevel::ERROR, "Could not open the event server on port %u; state is polled", this->cfg_.event_port);
   else
     this->log_(LogLevel::INFO, "Event server on port %u", this->gena_.port());
@@ -370,6 +372,7 @@ void Controller::stop() {
   this->waiting_.clear();
   this->look_only_ = false;
   this->volume_again_.clear();
+  this->untold_.clear();
   this->sync_ = this->reading_ = this->polling_ = false;
   this->read_soon_ = this->search_again_ = 0;
   this->busy_ = false;
@@ -471,6 +474,8 @@ void Controller::step() {
       },
       this->offline_ips_());
   this->ssdp_.poll([this](const SsdpNotify &n) { this->handle_ssdp_(n); });
+  if (renewed)
+    this->renew_untold_();
   // One of the five: each can wait for a speaker, and commands run in between.
   // The renewals come first: a late one loses its subscription.
   if (renewed && !this->retry_layout_() && !this->run_recovery_() && !this->read_part_() && !this->late_lookup_())
@@ -1117,6 +1122,8 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
     }
   }
   if (!same) {
+    if (parsed == nullptr && !old.rooms.empty())
+      this->untold_change_(ip, Service::ZONE_GROUP_TOPOLOGY);
     std::lock_guard<std::mutex> g(this->lock_);
     this->rebuild_layout_();
   }
@@ -1323,6 +1330,8 @@ bool Controller::read_room_(const std::string &uuid, const std::string &ip, bool
     if (!mute_answered && !first)
       mute = r.mute;
     bool changed = r.volume != vol || r.mute != mute || r.volume_available != vol_ok;
+    if (changed && !first && vol_ok && r.volume_available)
+      this->untold_change_(ip, Service::RENDERING_CONTROL);
     r.volume = vol;
     r.mute = mute;
     r.volume_available = vol_ok;
@@ -1390,11 +1399,19 @@ bool Controller::read_group_(const std::string &coord, const std::string &ip) {
     for (auto &gs : this->state_.groups) {
       if (gs.coordinator != coord)
         continue;
+      const bool known = !gs.transport_state.empty() && gs.subscribed;
+      bool other = gs.transport_state != ti.state;
       gs.transport_state = ti.state;
       if (!no_ram) {
+        const std::string title = gs.title;
         gs.av_transport_uri = mi.uri;
         apply_track(gs, pi.meta, mi.meta, ip);
+        other |= gs.title != title;
       }
+      if (known && other)
+        this->untold_change_(ip, Service::AV_TRANSPORT);
+      if (known && gs.group_volume >= 0 && gs.group_volume != vol)
+        this->untold_change_(ip, Service::GROUP_RENDERING_CONTROL);
       if (has_actions)
         gs.actions = parse_transport_actions(actions);
       if (has_mode)
@@ -1517,6 +1534,9 @@ Controller::Read Controller::read_alarms_(const std::string &household, const st
     this->log_(LogLevel::WARN, "Alarms from %s: %s", ip.c_str(), err.c_str());
     return err.find(HTTP_NO_MEMORY) != std::string::npos ? Read::NO_RAM : Read::FAILED;
   }
+  auto have = this->alarms_.find(household);
+  if (have != this->alarms_.end() && have->second.version != alarms.version)
+    this->untold_change_(ip, Service::ALARM_CLOCK);
   std::lock_guard<std::mutex> g(this->lock_);
   // One that rang before this list was here: its time.
   for (auto &gs : this->state_.groups) {
@@ -1784,6 +1804,7 @@ bool Controller::run_recovery_() {
 
 void Controller::handle_event_(GenaEvent &ev) {
   this->seen_(ev.ip);
+  this->untold_.erase({ev.ip, ev.service});
   size_t &largest = this->largest_event_[ev.service];
   if (ev.size > largest) {
     largest = ev.size;
@@ -2182,6 +2203,36 @@ void Controller::check_silence_() {
                  (unsigned) (this->cfg_.offline_after_ms / 1000));
       this->note_(Change::TOPOLOGY, "");
     }
+  }
+}
+
+void Controller::untold_change_(const std::string &ip, Service service) {
+  const int64_t now = now_ms();
+  for (auto it = this->replaced_.begin(); it != this->replaced_.end();)
+    it = now - it->second >= REPLACE_MS ? this->replaced_.erase(it) : std::next(it);
+  // With an event a moment ago, only one got lost: the read has what it said.
+  if (this->gena_.is_subscribed(ip, service) && !this->gena_.heard(ip, service, UNTOLD_MS) &&
+      this->replaced_.count({ip, service}) == 0)
+    this->untold_.emplace(std::make_pair(ip, service), now + UNTOLD_MS);
+}
+
+void Controller::renew_untold_() {
+  for (auto it = this->untold_.begin(); it != this->untold_.end();) {
+    if (now_ms() < it->second) {
+      ++it;
+      continue;
+    }
+    const auto key = it->first;
+    it = this->untold_.erase(it);
+    if (!this->gena_.is_subscribed(key.first, key.second) || this->online_ips_().count(key.first) == 0)
+      continue;
+    this->log_(LogLevel::WARN, "No %s event from %s for a change; subscribing again", service_info(key.second).name,
+               key.first.c_str());
+    this->replaced_[key] = now_ms();
+    this->gena_.unsubscribe(key.first, key.second);
+    this->update_subscribed_();
+    this->sync_ = true;
+    return;  // it can wait for the speaker
   }
 }
 

@@ -20,14 +20,16 @@ int parse_timeout(const std::string &h, int fallback) {
   return v > 0 ? v : fallback;
 }
 
+}  // namespace
+
 // Renew a minute early, or at 80 % for short timeouts, but not in less than
 // 30 s: other work waits while a renewal is due, so one must not always be due.
-int64_t renew_time(int timeout_s) {
+int64_t GenaClient::renew_time_(int timeout_s) const {
+  const int64_t now = now_ms();
   int64_t lead = timeout_s > 300 ? 60 : timeout_s / 5;
-  return now_ms() + std::max<int64_t>(timeout_s - lead, 30) * 1000;
+  const int64_t at = now + std::max<int64_t>(timeout_s - lead, 30) * 1000;
+  return now < this->often_until_ ? std::min(at, now + OFTEN_MS) : at;
 }
-
-}  // namespace
 
 void parse_notify_body(const std::string &body, GenaEvent &ev) {
   ev.properties.clear();
@@ -51,7 +53,10 @@ void parse_notify_body(const std::string &body, GenaEvent &ev) {
   }
 }
 
-bool GenaClient::start(uint16_t port) { return this->server_.start(port); }
+bool GenaClient::start(uint16_t port, int64_t often_ms) {
+  this->often_until_ = now_ms() + often_ms;
+  return this->server_.start(port);
+}
 
 void GenaClient::stop() {
   this->unsubscribe_all();
@@ -85,7 +90,7 @@ bool GenaClient::subscribe(const std::string &ip, Service service, std::string *
   }
   int granted = parse_timeout(resp.header("timeout"), timeout_s);
   this->unsubscribe(ip, service);  // replace an older one
-  this->subs_.push_back({ip, service, sid, granted, renew_time(granted)});
+  this->subs_.push_back({ip, service, sid, granted, this->renew_time_(granted)});
   return true;
 }
 
@@ -97,7 +102,7 @@ bool GenaClient::renew_(Sub &sub, HttpOutcome &outcome, std::string *error) {
   if (!ok || resp.status != 200)
     return false;
   sub.timeout_s = parse_timeout(resp.header("timeout"), sub.timeout_s);
-  sub.renew_at_ms = renew_time(sub.timeout_s);
+  sub.renew_at_ms = this->renew_time_(sub.timeout_s);
   return true;
 }
 
@@ -181,6 +186,13 @@ bool GenaClient::is_subscribed(const std::string &ip, Service service) const {
   return false;
 }
 
+bool GenaClient::heard(const std::string &ip, Service service, int ms) const {
+  for (const auto &s : this->subs_)
+    if (s.ip == ip && s.service == service)
+      return s.event_at_ms != 0 && now_ms() - s.event_at_ms < ms;
+  return false;
+}
+
 bool GenaClient::poll(int timeout_ms, const Callback &on_event, const Lost &on_lost,
                       const std::set<std::string> &offline) {
   auto choose = [this](const std::map<std::string, std::string> &headers) -> BodyFilter {
@@ -214,6 +226,7 @@ bool GenaClient::poll(int timeout_ms, const Callback &on_event, const Lost &on_l
       if (this->sender_for_test_)
         sender = this->sender_for_test_(sid);
 #endif
+      s.event_at_ms = now_ms();
       // From another address: the speaker moved, and another one can have the old one.
       if (sender == s.ip)
         s.heard_at_ms = now_ms();

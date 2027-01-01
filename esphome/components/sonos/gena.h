@@ -64,8 +64,9 @@ class GenaClient {
   using Callback = std::function<void(GenaEvent &)>;
   using Lost = std::function<void(const std::string &ip, Service)>;
 
-  // Opens the NOTIFY server. Port 0 picks a free port.
-  bool start(uint16_t port = 0);
+  // Opens the NOTIFY server. Port 0 picks a free port. For the next `often_ms`
+  // each subscription is renewed after OFTEN_MS at the latest.
+  bool start(uint16_t port = 0, int64_t often_ms = 0);
   void stop();  // unsubscribes everything, closes the server
   uint16_t port() const { return this->server_.port(); }
   // Events of speakers with a subscription that could not be read: the state may be old.
@@ -89,6 +90,8 @@ class GenaClient {
   // (2 s) the rest are dropped here only.
   void drop(const std::string &ip);
   bool is_subscribed(const std::string &ip, Service service) const;
+  // Whether an event of this subscription came in the last `ms`.
+  bool heard(const std::string &ip, Service service, int ms) const;
 
   // Handles waiting NOTIFY messages (up to `timeout_ms`), then renews a few
   // of the subscriptions that are due, the oldest first. The rest waits for
@@ -137,6 +140,7 @@ class GenaClient {
     int timeout_s;
     int64_t renew_at_ms;
     int64_t heard_at_ms = 0;  // its last event from `ip`; 0: none that counts
+    int64_t event_at_ms = 0;  // its last event; 0: none
     bool has_seq = false;
     uint32_t seq = 0;     // of its newest event
     uint8_t old_ones = 0;  // since that one
@@ -153,6 +157,9 @@ class GenaClient {
   static constexpr int RENEW_CALLS = 4;  // in one poll()
   static constexpr int RENEW_MS = 200;   // no new one after this time
 
+  static constexpr int64_t OFTEN_MS = 5 * 60000;
+
+  int64_t renew_time_(int timeout_s) const;
   Sub *next_due_();  // nullptr: none
   bool renew_(Sub &sub, HttpOutcome &outcome, std::string *error = nullptr);
   void renew_all_of_(const std::string &ip);  // as soon as possible
@@ -163,6 +170,7 @@ class GenaClient {
   std::function<BodyFilter()> room_list_filter_;
   std::deque<Sub> subs_;  // 200 of them in one block are too large for a chip with no PSRAM
   uint32_t next_path_ = 1;
+  int64_t often_until_ = 0;
 #ifdef SONOS_TEST_HOOKS
   std::function<std::string(const std::string &sid)> sender_for_test_;
 #endif

@@ -285,8 +285,8 @@ std::vector<std::pair<std::string, std::string>> Network::alive() {
 
 size_t Network::subscriptions() {
   std::lock_guard<std::mutex> g(this->lock_);
-  return static_cast<size_t>(
-      std::count_if(this->subs_.begin(), this->subs_.end(), [this](const Sub &s) { return !this->ended_(s); }));
+  this->drop_ended_();
+  return this->subs_.size();
 }
 
 std::vector<std::string> Network::take_calls() {
@@ -296,6 +296,7 @@ std::vector<std::string> Network::take_calls() {
 
 std::string Network::sid_of(const std::string &uuid, const std::string &service) {
   std::lock_guard<std::mutex> g(this->lock_);
+  this->drop_ended_();
   for (const auto &s : this->subs_)
     if (s.uuid == uuid && (service.empty() || s.service == service))
       return s.sid;
@@ -417,6 +418,19 @@ void Network::play_queue(const std::string &uuid, std::vector<Track> queue, size
   this->notify_transport_(s);
 }
 
+void Network::drop_ended_() {
+  std::vector<Sub> ended;
+  for (const auto &s : this->subs_)
+    if (this->ended_(s))
+      ended.push_back(s);
+  auto goes = [&](const Sub &s) {
+    return std::any_of(ended.begin(), ended.end(), [&](const Sub &e) {
+      return e.sid == s.sid ||
+             (this->options.end_takes_others && e.uuid == s.uuid && e.host == s.host && e.port == s.port);
+    });
+  };
+  this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(), goes), this->subs_.end());
+}
 void Network::forget_subscriptions_(const std::string &uuid) {
   this->subs_.erase(
       std::remove_if(this->subs_.begin(), this->subs_.end(), [&](const Sub &s) { return s.uuid == uuid; }),
@@ -693,6 +707,7 @@ Network::Vars Network::house_vars_(const Speaker &s, const std::string &service)
 void Network::notify_(const Speaker &s, const std::string &service, const Vars &vars) {
   if (s.mute_events)
     return;
+  this->drop_ended_();
   std::string body = "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\">";
   for (const auto &v : vars)
     body += "<e:property><" + v.first + ">" + esc(v.second) + "</" + v.first + "></e:property>";
@@ -1035,9 +1050,7 @@ void Network::called_(Speaker &s, const std::string &action) {
 
 Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const Request &rq) {
   Reply rp;
-  // The ones that ended would stay in the list.
-  this->subs_.erase(std::remove_if(this->subs_.begin(), this->subs_.end(), [this](const Sub &x) { return this->ended_(x); }),
-                    this->subs_.end());
+  this->drop_ended_();  // they would stay in the list
   auto header = [&](const char *n) {
     auto it = rq.headers.find(n);
     return it == rq.headers.end() ? std::string() : it->second;

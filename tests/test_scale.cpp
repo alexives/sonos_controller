@@ -45,6 +45,7 @@ struct Scale {
     ControllerConfig c;
     c.event_port = 0;
     c.listen_ssdp = false;
+    c.renew_often_ms = 0;  // the clock jumps over minutes; the renewals have a part of their own
     return c;
   }
 
