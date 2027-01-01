@@ -199,6 +199,7 @@ class Controller : private HttpObserver {
     bool group_subscribed = false;
     bool av_subscribed = false;
     bool due = false;  // read_part_() reads it
+    uint32_t snooze_seq = 0;  // of the newest event with SnoozeRunning
   };
   enum class Read : uint8_t { OK, FAILED, NO_RAM };
   struct LookedUp {
@@ -253,7 +254,7 @@ class Controller : private HttpObserver {
   bool read_part_();  // false: none was left
   bool read_household_part_(bool Household::*due);
   bool read_new_part_();    // a new room, or a group with no state yet
-  bool read_known_part_();  // a group again
+  bool read_known_part_();  // a group again, or the volume of a room
   bool look_up_part_();     // asks a player for its household
   void end_read_();
   // Another speaker of the household gives its lists and events from now on.
@@ -342,6 +343,8 @@ class Controller : private HttpObserver {
   // Returns false when no room was due.
   bool run_recovery_();
   void handle_event_(GenaEvent &ev);
+  // Reads what an old event was about, in place of using it. False: it can be used.
+  bool handle_old_event_(const GenaEvent &ev);
   void handle_ssdp_(const SsdpNotify &n);
   void poll_unsubscribed_();  // sets marks only
   // Reads the volume of the one room that is due most: a quiet one, one that
@@ -470,6 +473,7 @@ class Controller : private HttpObserver {
   } favorites_read_;
 
   std::set<std::string> new_rooms_;       // volume and fixed volume not read yet
+  std::set<std::string> volume_again_;    // room uuids: an old event was about their volume
   // The subscriptions.
   static constexpr int SUBSCRIBE_CALLS = 4;  // in one part
   static constexpr int SUBSCRIBE_MS = 200;   // no new one after this time

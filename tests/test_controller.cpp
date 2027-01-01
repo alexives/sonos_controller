@@ -895,6 +895,119 @@ void test_old_event_last() {
   CHECK(r.room(D).volume == 72);
 }
 
+// Sends one event for a subscription of this speaker and steps until it is read.
+void send_event(Rig &r, const std::string &uuid, const std::string &service, uint32_t seq, const std::string &values) {
+  std::string body = "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property>";
+  if (service == "ZoneGroupTopology" || service == "GroupRenderingControl")
+    body += values;
+  else
+    body += "<LastChange>" + xml_escape("<Event><InstanceID val=\"0\">" + values + "</InstanceID></Event>") + "</LastChange>";
+  body += "</e:property></e:propertyset>";
+  int fd = fake::connect_local(r.ctl.event_port());
+  fake::send_text(fd, "NOTIFY /notify/1 HTTP/1.1\r\nSID: " + r.net.sid_of(uuid, service) + "\r\nSEQ: " +
+                          std::to_string(seq) + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+  std::string reply;
+  // real time: the long limit of a wait for a reply over a real connection
+  for (const int64_t end = real_ms() + 5000; reply.empty() && real_ms() < end;) {
+    r.one();
+    reply = fake::read_all(fd, 10);
+  }
+  ::close(fd);
+  CHECK(reply.find(" 200 ") != std::string::npos);
+}
+std::string volume_is(int v) { return "<Volume channel=\"Master\" val=\"" + std::to_string(v) + "\"/>"; }
+
+// The numbers of the events. The speaker itself says 7, so that a read shows.
+void test_event_numbers() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) { s.volume = 7; });
+  auto shows = [&](uint32_t seq, int volume) {
+    send_event(r, D, "RenderingControl", seq, volume_is(volume));
+    r.step();
+    return r.room(D).volume;
+  };
+  CHECK(shows(5, 41) == 41);
+  const int reads = r.count(D, "GetVolume");
+  CHECK(shows(5, 99) == 41);  // the same one again
+  CHECK(shows(9, 42) == 42);  // some got lost
+  CHECK(r.count(D, "GetVolume") == reads);
+  // Old ones: read again, at once.
+  CHECK(shows(8, 99) == 7 && r.count(D, "GetVolume") == reads + 1);
+  CHECK(shows(10, 43) == 43 && shows(7, 99) == 7 && shows(11, 44) == 44);
+  // From the largest number to 1.
+  CHECK(shows(3000000000u, 49) == 49 && shows(4294967294u, 50) == 50 && shows(4294967295u, 51) == 51 && shows(1, 52) == 52);
+  CHECK(shows(4294967295u, 98) == 7 && shows(4294967294u, 98) == 7 && shows(2, 53) == 53);
+  // The speaker counts from 0 again, from a high number and from a low one: its
+  // events must not stay away.
+  CHECK(shows(5000, 54) == 54 && shows(0, 55) == 55 && shows(1, 56) == 56);
+  CHECK(shows(10, 57) == 57);
+  for (uint32_t seq : {0u, 1u, 2u})
+    CHECK(shows(seq, 97) == 7);
+  CHECK(shows(3, 58) == 58 && shows(4, 59) == 59);
+}
+
+// An event holds only what changed: what an old one said is not lost.
+void test_old_event_says_more() {
+  Rig r;
+  r.boot();
+  r.net.with(D, [](fake::Speaker &s) {
+    s.volume = 33;
+    s.mute = true;
+  });
+  send_event(r, D, "RenderingControl", 9, "<Mute channel=\"Master\" val=\"1\"/>");
+  CHECK(r.room(D).mute && r.room(D).volume == 20);
+  send_event(r, D, "RenderingControl", 8, volume_is(33));
+  r.step();
+  CHECK(r.room(D).volume == 33 && r.room(D).mute);
+
+  // The snooze is in no read.
+  r.net.start_alarm(D, "11");
+  r.settle();
+  CHECK(r.group(D).alarm_running && !r.group(D).snooze_running);
+  send_event(r, D, "AVTransport", 21, "<CurrentCrossfadeMode val=\"0\"/>");
+  send_event(r, D, "AVTransport", 20, "<SnoozeRunning val=\"1\"/>");
+  r.step();
+  CHECK(r.group(D).alarm_running && r.group(D).snooze_running);
+  send_event(r, D, "AVTransport", 24, "<SnoozeRunning val=\"0\"/>");
+  send_event(r, D, "AVTransport", 23, "<SnoozeRunning val=\"1\"/>");
+  r.step();
+  CHECK(r.group(D).alarm_running && !r.group(D).snooze_running);
+}
+
+// Old events of the group and of the household.
+void test_old_events_of_all() {
+  Rig r;
+  r.net.options.event_late_ms = 300;
+  r.net.options.retry_reset = true;  // none may get lost
+  r.net.options.resend_after_ms = 100;
+  r.boot();
+  auto late = [&](const std::string &uuid) {
+    r.net.with(uuid, [](fake::Speaker &s) {
+      s.event_fault = fake::EventFault::OVERTAKEN;
+      s.faulty_events = 1;
+    });
+  };
+  late(K);
+  r.net.play_track(K, 1);
+  r.net.play_track(K, 0);
+  r.settle();
+  CHECK(r.group(K).title == "First");
+  // The room lists come from the first speaker of the household.
+  const std::string lists = r.net.get(K).ip == ControllerTest::list_speaker(r.ctl, H1) ? K : B;
+  late(lists);
+  r.net.rename(D, "Old");
+  r.net.rename(D, "New");
+  CHECK(r.until([](const State &s) { return s.room(D)->label == "New"; }));
+  r.settle();
+  CHECK(r.room(D).label == "New");
+  send_event(r, D, "GroupRenderingControl", 9, "<GroupVolume>71</GroupVolume>");
+  CHECK(r.group(D).group_volume == 71);
+  send_event(r, D, "GroupRenderingControl", 8, "<GroupVolume>72</GroupVolume>");
+  r.step();
+  CHECK(r.group(D).group_volume == 20);  // what the speaker says
+}
+
 void test_renewal() {
   Rig r;
   r.boot();
@@ -4457,7 +4570,10 @@ const Test TESTS[] = {
     {"address_swap_households", test_address_swap_households},
     {"command_after_swap", test_command_after_swap,
      "a command goes to the address that the room had, so another room obeys it"},
-    {"old_event_last", test_old_event_last, "an old event that comes after a newer one is believed"},
+    {"old_event_last", test_old_event_last},
+    {"event_numbers", test_event_numbers},
+    {"old_event_says_more", test_old_event_says_more},
+    {"old_events_of_all", test_old_events_of_all},
     {"renewal", test_renewal},
     {"renewal_command", test_renewal_command},
     {"renewal_event", test_renewal_event},

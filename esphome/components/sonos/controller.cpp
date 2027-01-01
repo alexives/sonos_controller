@@ -368,6 +368,7 @@ void Controller::stop() {
   this->late_lookups_.clear();
   this->waiting_.clear();
   this->look_only_ = false;
+  this->volume_again_.clear();
   this->sync_ = this->reading_ = this->polling_ = false;
   this->read_soon_ = this->search_again_ = 0;
   this->busy_ = false;
@@ -747,6 +748,7 @@ void Controller::drop_lost_households_() {
 
 bool Controller::parts_left_() const {
   return this->sync_ || !this->lookups_.empty() || !this->waiting_.empty() || !this->new_rooms_.empty() ||
+         !this->volume_again_.empty() ||
          std::any_of(this->households_.begin(), this->households_.end(),
                      [](const auto &h) {
                        return h.second.rooms_due || h.second.alarms_due || h.second.favorites_due;
@@ -960,6 +962,15 @@ bool Controller::read_new_part_() {
 }
 
 bool Controller::read_known_part_() {
+  while (!this->volume_again_.empty()) {
+    const std::string uuid = *this->volume_again_.begin();
+    this->volume_again_.erase(this->volume_again_.begin());
+    const std::string ip = this->ip_of_(uuid);
+    if (this->online_ips_().count(ip) == 0)
+      continue;  // its return reads it
+    this->read_room_(uuid, ip, false);
+    return true;
+  }
   for (const auto &hk : this->topology_)
     for (const auto &g : hk.second.groups) {
       auto raw = this->raw_.find(g.coordinator);
@@ -1740,6 +1751,8 @@ void Controller::handle_event_(GenaEvent &ev) {
     this->log_(LogLevel::DEBUG, "Largest %s event so far: %u bytes, %u kept, from %s", service_info(ev.service).name,
                (unsigned) ev.size, (unsigned) ev.kept, ev.ip.c_str());
   }
+  if (ev.old && this->handle_old_event_(ev))
+    return;
   switch (ev.service) {
     case Service::AV_TRANSPORT: {
       std::string coord = this->coordinator_of_ip_(ev.ip);
@@ -1767,6 +1780,8 @@ void Controller::handle_event_(GenaEvent &ev) {
       {
         std::lock_guard<std::mutex> g(this->lock_);
         GroupRaw &raw = this->raw_[coord];
+        if (has_snooze)
+          raw.snooze_seq = ev.seq;
         for (auto &gs : this->state_.groups) {
           if (gs.coordinator != coord)
             continue;
@@ -1918,6 +1933,57 @@ void Controller::handle_event_(GenaEvent &ev) {
     }
     default:
       break;
+  }
+}
+
+bool Controller::handle_old_event_(const GenaEvent &ev) {
+  this->log_(LogLevel::DEBUG, "An old %s event from %s", service_info(ev.service).name, ev.ip.c_str());
+  switch (ev.service) {
+    case Service::AV_TRANSPORT:
+    case Service::GROUP_RENDERING_CONTROL: {
+      const std::string coord = this->coordinator_of_ip_(ev.ip);
+      if (coord.empty())
+        return true;
+      bool alarm = false;
+      int snooze = -1;  // -1: a newer event said it, or none
+      {
+        std::lock_guard<std::mutex> g(this->lock_);
+        GroupRaw &raw = this->raw_[coord];
+        raw.due = true;
+        const GroupState *gs = this->state_.group(coord);
+        alarm = gs != nullptr && gs->alarm_running;
+        // No read says these three.
+        for (const auto &c : ev.last_change) {
+          if (c.name == "EnqueuedTransportURI" && raw.enqueued_uri.empty()) {
+            raw.enqueued_uri = c.val;
+          } else if (c.name == "CurrentValidPlayModes" && !raw.valid_play_modes_known) {
+            raw.valid_play_modes = c.val;
+            raw.valid_play_modes_known = true;
+          } else if (c.name == "SnoozeRunning" && static_cast<int32_t>(ev.seq - raw.snooze_seq) > 0) {
+            raw.snooze_seq = ev.seq;
+            snooze = c.val == "1";
+          }
+        }
+      }
+      if (alarm && snooze >= 0)
+        this->set_alarm_running_(coord, ev.ip, true, snooze == 1);
+      return true;
+    }
+    case Service::RENDERING_CONTROL:
+      for (const auto &hk : this->topology_)
+        for (const auto &r : hk.second.rooms)
+          if (r.ip == ev.ip)
+            this->volume_again_.insert(r.uuid);
+      return true;
+    case Service::ZONE_GROUP_TOPOLOGY: {
+      this->event_reader_.reset();
+      const std::string hh = this->household_of_ip_(ev.ip);
+      if (!hh.empty() && this->refresh_topology_(hh, ev.ip))
+        this->layout_changed_(hh);
+      return true;
+    }
+    default:
+      return false;  // it only says that there is something to read
   }
 }
 

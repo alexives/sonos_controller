@@ -26,6 +26,10 @@ struct GenaEvent {
   Service service = Service::AV_TRANSPORT;
   std::string sid;
   uint32_t seq = 0;
+  // It came after a newer one of its subscription: what it says is not true any
+  // more. But an event holds only what changed, so the newer one can lack a part
+  // of it: read that again.
+  bool old = false;
   size_t size = 0;  // of the body, in bytes
   size_t kept = 0;  // of that, after the filter
   std::vector<std::pair<std::string, std::string>> properties;  // top-level variables, decoded
@@ -118,7 +122,17 @@ class GenaClient {
     std::string sid;
     int timeout_s;
     int64_t renew_at_ms;
+    bool has_seq = false;
+    uint32_t seq = 0;     // of its newest event
+    uint8_t old_ones = 0;  // since that one
   };
+  // The numbers of the events: 0 after the subscription, then up to the largest
+  // one, then 1. A number that is lower by at most OLD_BY is of an old event.
+  // After OLD_ONES of them, or with a lower one, the speaker began to count again.
+  static constexpr int OLD_BY = 16, OLD_ONES = 3;
+  enum class Age : uint8_t { NEW, SAME, OLD };
+  static Age take_seq_(Sub &sub, uint32_t seq);
+
   // All are due a minute early. 200 subscriptions with 50 ms for each reply
   // take 10 s of that.
   static constexpr int RENEW_CALLS = 4;  // in one poll()

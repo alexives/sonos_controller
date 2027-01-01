@@ -169,14 +169,21 @@ bool GenaClient::poll(int timeout_ms, const Callback &on_event, const Lost &on_l
     if (req.method != "NOTIFY")
       return 405;
     std::string sid = req.headers.count("sid") ? req.headers.at("sid") : "";
-    for (const auto &s : this->subs_) {
+    for (auto &s : this->subs_) {
       if (s.sid != sid)
         continue;
       GenaEvent ev;
+      auto seq = req.headers.find("seq");
+      if (seq != req.headers.end()) {
+        ev.seq = static_cast<uint32_t>(strtoul(seq->second.c_str(), nullptr, 10));
+        const Age age = take_seq_(s, ev.seq);
+        if (age == Age::SAME)
+          return 200;  // the speaker did not get the first reply
+        ev.old = age == Age::OLD;
+      }
       ev.ip = s.ip;
       ev.service = s.service;
       ev.sid = sid;
-      ev.seq = req.headers.count("seq") ? static_cast<uint32_t>(strtoul(req.headers.at("seq").c_str(), nullptr, 10)) : 0;
       ev.size = req.received;
       ev.kept = req.body.size();
       parse_notify_body(req.body, ev);
@@ -189,6 +196,20 @@ bool GenaClient::poll(int timeout_ms, const Callback &on_event, const Lost &on_l
   }, choose, is_known);
 
   return this->renew_some_(on_lost, offline);
+}
+
+GenaClient::Age GenaClient::take_seq_(Sub &sub, uint32_t seq) {
+  const int32_t ahead = static_cast<int32_t>(seq - sub.seq);  // also across the largest number
+  if (sub.has_seq && ahead == 0)
+    return Age::SAME;
+  if (sub.has_seq && ahead < 0 && ahead >= -OLD_BY && sub.old_ones < OLD_ONES) {
+    sub.old_ones++;
+    return Age::OLD;
+  }
+  sub.has_seq = true;
+  sub.seq = seq;
+  sub.old_ones = 0;
+  return Age::NEW;
 }
 
 GenaClient::Sub *GenaClient::next_due_() {
