@@ -80,6 +80,11 @@ static bool has_crash(RestartReason reason) {
   return reason == RestartReason::CRASH || reason == RestartReason::WATCHDOG;
 }
 
+static bool same_crash(const Crash &a, const Crash &b) {
+  return b.known && a.pc == b.pc && a.kind == b.kind && a.count == b.count &&
+         memcmp(a.frames, b.frames, sizeof a.frames) == 0;
+}
+
 // FNV-1a of the record, with its own field as 0.
 static uint32_t check_of(const RestartRecord &record) {
   const auto *bytes = reinterpret_cast<const uint8_t *>(&record);
@@ -155,6 +160,15 @@ void RestartLog::start(uint8_t code, const char *version, const Crash *crash, co
     rec.crash = crash != nullptr ? *crash : Crash{};
     rec.crash.known = crash != nullptr;
     rec.crash.restart = now;
+  } else if (crash != nullptr && !same_crash(*crash, rec.crash)) {
+    // The starts that crashed did not get as far as this, and then something
+    // else restarted the device: ESPHome's safe mode does after 5 minutes.
+    rec.crash = *crash;
+    rec.crash.known = 1;
+    rec.crash.restart = {};
+    rec.crash.restart.reason = RestartReason::CRASH;
+    if (!crash->other_build)
+      copy_text(rec.crash.restart.version, version);
   }
   rec.starts++;
   rec.ran_s = 0;

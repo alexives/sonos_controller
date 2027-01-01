@@ -507,9 +507,9 @@ const tests = {
     const page = await Page.open(), box = page.document.getElementById('diag');
     const copy = () => page.document.getElementById('diag_btn').onclick();
     await copy();
-    assert.equal(page.copied, undefined);  // nothing there yet
+    assert.equal(page.copied, undefined);  // nothing there yet: it says so, and asks again
+    assert.equal(page.toast, 'Not ready. Try again.');
     const text = 'Sonos Panel, version 1.4.0\n<b>Rooms: 8';
-    page.get('diag')();
     page.next('/api/diagnostics').answer(200, text);
     await settle();
     assert.equal(box.textContent, text);
@@ -531,7 +531,7 @@ const tests = {
     assert.equal(page.selection, box);
     assert.match(page.toast, /^Not copied/);
     // New text would take the selection away.
-    await page.get('diag')();
+    page.get('diag')();
     assert.equal(page.asked('/api/diagnostics'), 0);
     page.selection = null;
     page.get('diag')();
@@ -558,6 +558,8 @@ const tests = {
   },
 };
 
+// Node also ends when a test waits for something that never comes.
+process.exitCode = 1;
 (async () => {
   let failed = 0;
   for (const [name, test] of Object.entries(tests)) {

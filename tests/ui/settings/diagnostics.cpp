@@ -185,6 +185,18 @@ UI_TEST(settings_diagnostics_crash) {
   CHECK(has(d.text(), "The chip kept no address of it\n") && !has(d.text(), "0x42012344"));
 }
 
+// Starts that crashed before the settings could save it; then safe mode
+// restarts the device.
+UI_TEST(settings_diagnostics_crash_then_safe_mode) {
+  { Started d("1.4.0", POWER, EMPTY); }
+  keep_a_crash();
+  for (int reset : {FIRMWARE, POWER}) {
+    Started d("1.4.0", reset);
+    CHECK(has(d.text(), "\nLast crash\nTime not known: Crash. Version 1.4.0"));
+    CHECK(has(d.text(), "Program address: 0x42012344") && esphome::test_crash.flags == 0);
+  }
+}
+
 UI_TEST(settings_diagnostics_crash_of_another_build) {
   { Started d("1.3.0", POWER, EMPTY); }
   keep_a_crash();

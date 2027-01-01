@@ -277,11 +277,37 @@ TEST(crash_kinds) {
   }
 }
 
-// Old data of a crash is not the reason of a restart that was none.
-TEST(no_crash_without_a_crash_restart) {
-  const Crash c = crash();
-  for (uint8_t code : {1, 3, 9, 11})
-    CHECK(!has(text(after(code, &c)), "Last crash"));
+// The chip still has a crash, but the last restart was none: the crash was in a
+// start that ended before it could save it. Safe mode then restarts the device.
+TEST(crash_of_an_earlier_start) {
+  Crash c = crash();
+  for (uint8_t code : {1, 3, 9, 11}) {
+    RestartLog log = after(code, &c);
+    CHECK(log.restart(0).reason != Reason::CRASH);
+    log.run(10, NOON);  // the time of this start is not that of the crash
+    CHECK(has(text(log), "\nLast crash\nTime not known: Crash. Version 1.3.0 had run for a time that is not known\n"
+                         "Exception on core 1, cause 7"));
+    CHECK(has(text(log), "Program address: 0x42012344\n"));
+  }
+  // Of another build: the version is not known.
+  c.other_build = 1;
+  const std::string all = text(after(3, &c));
+  CHECK(has(all, "\nLast crash\nTime not known: Crash\n") && has(all, "another build"));
+}
+
+// Flash took the crash, but the chip could not forget it: what is known stays.
+TEST(crash_that_is_saved_already) {
+  Crash c = crash();
+  RestartLog log = after(4, &c);
+  log.run(10, NOON);
+  log = next(log);
+  RestartLog other = log;
+  log.start(3, "1.3.0", &c, nullptr);
+  CHECK(has(text(log), "\nLast crash\n2026-12-31 11:59: Crash. Version 1.3.0 had run for at least 1 min\n"));
+  // A new one takes its place.
+  c.frames[1]++;
+  other.start(3, "1.3.0", &c, nullptr);
+  CHECK(has(text(other), "\nLast crash\nTime not known: Crash. ") && has(text(other), "0x4200abce"));
 }
 
 TEST(run_time_in_ram) {

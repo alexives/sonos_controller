@@ -216,7 +216,7 @@ async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('lo
 async function diag(){if(!getSelection().isCollapsed)return;try{const r=await fetch('/api/diagnostics');if(r.ok)$('diag').textContent=await r.text()}catch(e){}}
 function copy(t){const a=document.createElement('textarea');a.value=t;a.readOnly=true;a.style.cssText='position:fixed;top:0;opacity:0;font-size:16px';
  document.body.append(a);a.select();a.setSelectionRange(0,t.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();return ok}
-$('diag_btn').onclick=async()=>{const e=$('diag'),t=e.textContent;if(!t)return;let ok=copy(t);
+$('diag_btn').onclick=async()=>{const e=$('diag'),t=e.textContent;if(!t){toast('Not ready. Try again.');diag();return}let ok=copy(t);
  if(!ok)try{await navigator.clipboard.writeText(t);ok=true}catch(x){}
  if(!ok)getSelection().selectAllChildren(e);toast(ok?'Copied':'Not copied. Copy the selected text by hand')};
 $('album_btn').onclick=()=>{const v=$('album').value.trim();if(v){set('album',v);$('album').value='';setTimeout(load,800)}};

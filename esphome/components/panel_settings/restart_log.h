@@ -32,7 +32,8 @@ struct Restart {
   char version[21];   // that ran before, empty = not known
 };
 
-// Where in the source an address is, with the firmware.elf of that version and
+// Where in the source an address is, with the .elf file of that version (each
+// release has it; a build of your own makes firmware.elf) and
 // the addr2line of the chip (riscv32-esp-elf- on the Panel, xtensa-esp32s3-elf-
 // on the Dial):
 //   addr2line -pfiaC -e firmware.elf 0x40013dee 0x4001a1f8
@@ -104,7 +105,8 @@ class RestartLog {
   const RestartRecord &seal();
 
   // This start. `code`: esp_reset_reason(). `crash`: what the chip kept of a
-  // crash, or null. `ran`: the run time that the RAM kept, or null.
+  // crash that is not in the record yet, or null. It can be from a start before
+  // the last one, which ended too early to save it. `ran`: the run time that the RAM kept, or null.
   void start(uint8_t code, const char *version, const Crash *crash, const RunTime *ran);
   // Call it about each second. True: write the record to flash now.
   bool run(uint32_t up_s, uint32_t clock);
