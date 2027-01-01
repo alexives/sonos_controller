@@ -93,8 +93,10 @@ UI_TEST(inputs_order_and_hidden) {
   CHECK(at("Evening", "2 of 5"));
   t->turn(1);
   CHECK(at("TV", "3 of 5"));
+  change([](auto &v) { v.favorite_order = {uri("2"), LINE_IN, uri("1"), TV}; });
+  CHECK(at("TV", "4 of 5"));
   change([](auto &v) { v.hidden_favorites = {LINE_IN}; });
-  CHECK(at("TV", "2 of 4"));
+  CHECK(at("TV", "3 of 4"));
   t->press();
   CHECK(t->until([] { return t->net.get(K).uri == TV; }));
 }
