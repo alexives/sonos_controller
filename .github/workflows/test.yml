@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   core:
-    name: Tests
+    name: Core tests
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
@@ -37,29 +37,71 @@ jobs:
           make -C tests check; code=$?;
           chown -R '"$(id -u):$(id -g)"' tests/build; exit $code'
 
-      - name: Dial and Panel UI tests
-        run: make -C tests ui
-
-      - name: Coverage of everything
-        run: make -C tests report
-
-      # Also when the time limit stops the job.
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: ui
-          path: tests/build/ui-arm64/out/
-          if-no-files-found: ignore
-          retention-days: 7
-
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: coverage
           path: |
+            tests/build/coverage/lines.json
             tests/build/coverage/index.html
             tests/build/coverage/style.css
             tests/build/coverage/control.js
             tests/build/coverage/coverage/
           if-no-files-found: ignore
           retention-days: 7
+
+  # The builds of UI_BUILDS in tests/Makefile, each on its own runner.
+  ui:
+    name: UI tests (${{ matrix.build }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [dial, panel, dial-debug, panel-debug, parts]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test
+        run: make -C tests ui-${{ matrix.build }}
+
+      # Also when the time limit stops the job.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ui-${{ matrix.build }}
+          path: tests/build/ui-arm64/out/${{ matrix.build }}/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The required check. It always runs, because GitHub lets a pull request
+  # merge when a required check is skipped.
+  report:
+    name: Tests
+    needs: [core, ui]
+    if: always()
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: All tests passed
+        run: test "${{ needs.core.result }} ${{ needs.ui.result }}" = "success success"
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: coverage
+          path: tests/build/coverage
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ui-*
+          path: ui
+
+      # The report refuses data that is older than the source.
+      - name: Coverage of everything
+        run: |
+          mkdir -p tests/build/ui-arm64/out
+          for d in ui/ui-*; do mv "$d" "tests/build/ui-arm64/out/${d#ui/ui-}"; done
+          touch tests/build/coverage/lines.json tests/build/ui-arm64/out/*/coverage.json
+          make -C tests report
