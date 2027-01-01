@@ -46,6 +46,8 @@ class Request {
   int get(const Address &to, std::string &error);
   // Where a redirect leads, as the server wrote it.
   const std::string &location() const { return this->location_; }
+  // The size of the body, or 0 when the server does not tell it.
+  int64_t length() const;
   // The body: 0 at its end, < 0 when it stopped before.
   int read(uint8_t *buf, int len);
   // Gives the connection and its RAM back.

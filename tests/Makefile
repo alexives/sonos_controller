@@ -28,6 +28,7 @@
 #   ui/panel_debug, ui/dial_debug   GET /ui of a development build
 #   ui/settings                     the real panel_settings (start from device.h)
 #   ui/art                          the real dial_art (start from art.h)
+#   ui/update                       the real dial_update (start from update.h)
 #   programs/decoders               the picture decoders (start from decode.h), with
 #                                   asan and no Docker: TEST(name) { ... }
 #   programs/speaker_guard          the rules of the test builds for real speakers

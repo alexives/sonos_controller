@@ -727,6 +727,11 @@ void PanelSettings::check_auto_update_() {
   ESPTime now = ESPTime::from_epoch_local(t);
   if (now.hour != this->update_hour_)
     return;
+  // An install that fails writes the flash of the Dial for nothing: three
+  // tries in the hour, not one each minute.
+  if (this->dial_ && this->auto_update_at_ != 0 && millis() - this->auto_update_at_ < 20 * 60 * 1000)
+    return;
+  this->auto_update_at_ = millis() | 1;
   ESP_LOGI(TAG, "Automatic update to version %s", this->update_->update_info.latest_version.c_str());
   this->update_->perform();
 }

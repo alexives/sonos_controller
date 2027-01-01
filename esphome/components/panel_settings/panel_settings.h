@@ -164,6 +164,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
   void check_auto_update_();
   update::UpdateEntity *update_{nullptr};
   uint32_t last_update_check_{0};
+  uint32_t auto_update_at_{0};  // Dial: the last automatic install, 0 = none
 #endif
   Diagnostics diagnostics_;
   ESPPreferenceObject pref_;

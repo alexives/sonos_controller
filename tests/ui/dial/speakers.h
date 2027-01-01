@@ -1,6 +1,7 @@
 // The speakers of the Dial tests, and what the tests read from the screen.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -14,6 +15,9 @@
 namespace dial {
 
 using esphome::ui_test::t;
+
+// How much of new firmware is installed, in percent, or -1 with no install.
+inline std::atomic<int> updating{-1};
 
 // The Dial's room (default_room in dial-ui-test.yaml) and another in its group.
 inline const std::string K = "RINCON_K", B = "RINCON_B";

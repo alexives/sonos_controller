@@ -2,14 +2,13 @@
 # tools (GET /ui, network flash with no password, RAM in the log). No
 # per-house values: WiFi and the room are set on the Dial.
 #
-#   esphome -s version 1.2.0 compile dial-release.yaml
-#
-# The release workflow compiles it and publishes it with the panel's build, on
-# the same install page. The Dial does not look for updates (HTTPS needs RAM,
-# and it has little): new firmware goes in from the install page over USB, or
-# through the upload on the settings page.
+# The release workflow sets version and manifest_url, as for release.yaml, and
+# publishes the Dial's build with the panel's, on the same install page:
+#   esphome -s version 1.2.0 -s manifest_url https://<owner>.github.io/<repo>/manifest.json \
+#     compile dial-release.yaml
 substitutions:
   version: "0.0.0-local"
+  manifest_url: "https://example.invalid/sonos-dial/manifest.json"
 
 packages:
   base: !include dial-base.yaml
@@ -23,7 +22,7 @@ external_components:
   - source:
       type: local
       path: components
-    components: [sonos_dial_ui]
+    components: [sonos_dial_ui, dial_update]
 
 logger:
   level: INFO
@@ -37,8 +36,20 @@ ota:
   - platform: http_request
     id: ota_http
 
+# Every 6 h, over HTTPS with a check of the certificate.
+update:
+  - platform: dial_update
+    id: firmware_update
+    name: Firmware
+    source: ${manifest_url}
+    version: ${version}
+
 panel_settings:
   id: settings
   version: ${version}
   wifi_ap: true
   dial: true
+  update_id: firmware_update
+
+sonos_dial_ui:
+  update_id: firmware_update

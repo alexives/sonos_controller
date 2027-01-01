@@ -495,6 +495,29 @@ const tests = {
     assert.equal(page.toast, 'Saved');
   },
 
+  async updates_of_a_panel_and_a_dial() {
+    for (const [dial, name] of [[false, 'panel'], [true, 'Dial']]) {
+      const page = await Page.open();
+      const show = state => page.get('render')({...JSON.parse(page.json()), dial, ring_group: 0, max_volume: 100,
+                                                updates: true, update: {state, latest: '1.2.3', notes: ''}});
+      const element = id => page.document.getElementById(id);
+      show('none');
+      assert.equal(element('upd').style.display, 'none');
+      assert.equal(element('upd_none').textContent, `This ${name} has the newest version.`);
+      show('available');
+      assert.equal(element('upd').style.display, 'flex');
+      assert.equal(element('upd_t').textContent, 'Update available');
+      assert.match(element('upd_v').innerHTML, /^Version 1\.2\.3/);
+      assert.equal(element('upd_btn').style.display, '');
+      element('upd_btn').onclick();
+      assert.equal(String(page.next('/api/set').body), 'k=install&v=1');
+      assert.equal(page.toast, `Installing. The ${name} restarts when it is done.`);
+      show('installing');
+      assert.equal(element('upd_t').textContent, 'Installing\u2026');
+      assert.equal(element('upd_btn').style.display, 'none');
+    }
+  },
+
   async other_settings_stay_a_form() {
     const page = await Page.open();
     page.get('set')('dim_after', '60');

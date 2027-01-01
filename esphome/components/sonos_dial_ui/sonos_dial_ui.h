@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -49,6 +50,8 @@ class SonosDialUi : public Component {
   void set_page(lvgl::LvPageType *p) { this->page_ = p; }
   void set_ring(sensor::Sensor *s) { this->ring_ = s; }
   void set_press(binary_sensor::BinarySensor *b) { this->press_ = b; }
+  // How much of new firmware is installed, in percent, or -1 with no install.
+  void set_updating(std::function<int()> percent) { this->updating_ = std::move(percent); }
   void set_backlight(light::LightState *l) { this->backlight_ = l; }
   void add_font(const std::string &key, font::Font *f) { this->fonts_[key] = f; }
 
@@ -107,6 +110,7 @@ class SonosDialUi : public Component {
   void note_(const std::string &text);
   void check_memory_();
   void set_dim_(bool dim);
+  int update_percent_() const { return this->updating_ == nullptr ? -1 : this->updating_(); }
   bool group_target_() const;
   int volume_() const;
   bool may_send_(const char *what);
@@ -121,6 +125,7 @@ class SonosDialUi : public Component {
   sensor::Sensor *ring_{nullptr};
   binary_sensor::BinarySensor *press_{nullptr};
   light::LightState *backlight_{nullptr};
+  std::function<int()> updating_;
   std::map<std::string, font::Font *> fonts_;
 
   View view_;

@@ -166,7 +166,7 @@ void DialArt::loop() {
       this->finish_();
     return;
   }
-  if (!network::is_connected())
+  if (this->paused_ || !network::is_connected())
     return;
   const uint32_t now = millis();
   if (this->home_wanted_ && static_cast<int32_t>(now - this->home_at_) >= 0) {

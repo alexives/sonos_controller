@@ -44,6 +44,12 @@ class DialArt : public Component {
   // One that runs stops at once, and starts again later: the Sonos task waits
   // for it (set_hold), and with it what the user asked for.
   void set_in_use(bool on);
+  bool in_use() const { return this->in_use_; }
+
+  // For something else that needs the RAM of a download (dial_update): no new
+  // one starts. Set it while none runs.
+  void set_paused(bool on) { this->paused_ = on; }
+  bool running() const { return this->running_; }
 
   // Called with true before a favorite downloads and with false after, on the
   // download task: stops what else needs much RAM (the Sonos task). False =
@@ -100,7 +106,7 @@ class DialArt : public Component {
   std::vector<std::string> favorites_;
   std::map<uint32_t, uint32_t> retry_at_;  // hash -> millis() of the next try
   uint32_t next_favorite_{0};
-  bool in_use_{false};
+  bool in_use_{false}, paused_{false};
   bool low_heap_logged_{false};
 
   bool running_{false};

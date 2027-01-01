@@ -246,6 +246,8 @@ int64_t esp_http_client_fetch_headers(esp_http_client_handle_t c) {
   return std::max<int64_t>(c->length, 0);
 }
 
+int64_t esp_http_client_get_content_length(esp_http_client_handle_t c) { return c->length; }
+
 int esp_http_client_get_status_code(esp_http_client_handle_t c) { return c->status; }
 
 bool esp_http_client_is_complete_data_received(esp_http_client_handle_t c) {

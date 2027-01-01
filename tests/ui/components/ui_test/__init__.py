@@ -36,7 +36,7 @@ CONFIG_SCHEMA = cv.Schema(
 COVERAGE_FLAGS = [
     "--coverage",
     "-fprofile-update=atomic",
-    "-fprofile-filter-files=.*/components/(sonos|sonos_ui|sonos_dial_ui|panel_settings|dial_art|lvgl_screenshot)/.*",
+    "-fprofile-filter-files=.*/components/(sonos|sonos_ui|sonos_dial_ui|panel_settings|dial_art|dial_update|lvgl_screenshot)/.*",
 ]
 
 

@@ -123,6 +123,22 @@ UI_TEST(settings_automatic_update) {
   CHECK(d.after_a_minute() == 0);
 }
 
+// Each try that fails has written the flash of the Dial for nothing.
+UI_TEST(settings_automatic_update_of_a_dial) {
+  Updating d;
+  d.settings.set_dial(true);
+  d.start();
+  t->set_time(THREE_UTC);
+  std::vector<int> at;  // the minutes in which an install starts
+  for (int minute = 1; minute <= 45; minute++)
+    if (d.after_a_minute() != 0)
+      at.push_back(minute);
+  CHECK(at == std::vector<int>({1, 21, 41}));
+  // The button always works.
+  d.set("install", "1");
+  CHECK(d.update.performed == 4);
+}
+
 UI_TEST(settings_install_from_the_page) {
   Updating d;
   d.start();

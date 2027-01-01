@@ -45,6 +45,7 @@ static const int VOLUME_STEP = 2, SWIPE_PX = 20, SNOOZE_MINUTES = 9;
 #define ICON_LINE_IN "\U000F0025"
 #define ICON_SPEAKER "\U000F04C3"
 #define ICON_CLOSE "\U000F0156"
+#define ICON_UPDATE "\U000F06B0"
 
 // ---------------------------------------------------------------- helpers
 
@@ -467,6 +468,9 @@ Screen SonosDialUi::pick_screen_() const {
   if (this->demo_ == "noroom")
     return Screen::CHOOSE_ROOM;
 #endif
+  // Nothing else works during an install: the Sonos task waits for it.
+  if (this->update_percent_() >= 0)
+    return Screen::MESSAGE;
   const uint32_t now = millis();
   if (this->offline_since_ != 0) {
     auto *wifi = wifi::global_wifi_component;
@@ -617,7 +621,8 @@ void SonosDialUi::render_() {
   show(this->message_, s == Screen::MESSAGE);
   show(this->alarm_, s == Screen::ALARM);
   show(this->idle_, s == Screen::IDLE);
-  this->set_dim_(s == Screen::IDLE);
+  // An install at night does not light up the room.
+  this->set_dim_(s == Screen::IDLE || (this->dimmed_ && this->update_percent_() >= 0));
 }
 
 // A picture, or without one a colored tile with an icon. An empty
@@ -763,7 +768,12 @@ void SonosDialUi::render_message_() {
   const char *icon = ICON_CLOSE;
   uint32_t color = CORAL;
   std::string title, sub = "Trying again";
-  if (this->offline_since_ != 0 && !this->was_online_) {
+  if (const int percent = this->update_percent_(); percent >= 0) {
+    icon = ICON_UPDATE;
+    color = YELLOW;
+    title = "Updating " + std::to_string(percent) + "%";
+    sub = "Keep it plugged in";
+  } else if (this->offline_since_ != 0 && !this->was_online_) {
     icon = ICON_SPEAKER;
     color = YELLOW;
     title = "Sonos Dial";
@@ -859,6 +869,8 @@ bool SonosDialUi::may_send_(const char *what) {
 }
 
 void SonosDialUi::turn(int steps) {
+  if (this->update_percent_() >= 0)
+    return;
   const Screen s = this->pick_screen_();
   this->input_();
   if (s == Screen::FAVORITES) {
@@ -899,6 +911,8 @@ void SonosDialUi::turn(int steps) {
 }
 
 void SonosDialUi::press() {
+  if (this->update_percent_() >= 0)
+    return;
   const Screen s = this->pick_screen_();
   ESP_LOGD(TAG, "Press on screen %d, %s", (int) s, this->view_.playing ? "playing" : "not playing");
   this->input_();
@@ -926,6 +940,8 @@ void SonosDialUi::press() {
 }
 
 void SonosDialUi::swipe(Swipe dir) {
+  if (this->update_percent_() >= 0)
+    return;
   const Screen s = this->pick_screen_();
   this->input_();
   if (s == Screen::FAVORITES || s == Screen::QR) {
@@ -954,6 +970,8 @@ void SonosDialUi::swipe(Swipe dir) {
 }
 
 void SonosDialUi::tap(int x, int y) {
+  if (this->update_percent_() >= 0)
+    return;
   const Screen s = this->pick_screen_();
   this->input_();
   auto in = [x, y](int left, int top, int w, int h) { return x >= left && x < left + w && y >= top && y < top + h; };

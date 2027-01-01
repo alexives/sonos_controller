@@ -148,6 +148,10 @@ esp_err_t Request::on_event_(esp_http_client_event_t *event) {
   return ESP_OK;
 }
 
+int64_t Request::length() const {
+  return std::max<int64_t>(0, esp_http_client_get_content_length(this->client_));
+}
+
 int Request::read(uint8_t *buf, int len) {
   const int n = esp_http_client_read(this->client_, reinterpret_cast<char *>(buf), len);
   return n == 0 && !esp_http_client_is_complete_data_received(this->client_) ? -1 : n;
@@ -161,6 +165,7 @@ void Request::close() {
   if (this->transport_ != nullptr)
     esp_transport_destroy(this->transport_);
   this->transport_ = nullptr;
+  this->location_.clear();
 }
 
 // ---------------------------------------------------------------- the connection

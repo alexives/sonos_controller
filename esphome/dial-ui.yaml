@@ -27,7 +27,7 @@ font:
     file: &mdi {type: web, url: "https://cdn.jsdelivr.net/npm/@mdi/font@7.4.47/fonts/materialdesignicons-webfont.ttf"}
     glyphs: ["\U000F057E"]
   - {id: i24, size: 24, bpp: 4, file: *mdi, glyphs: ["\U000F0493", "\U000F0387"]}
-  - {id: i48, size: 48, bpp: 4, file: *mdi, glyphs: ["\U000F0493", "\U000F03E4", "\U000F0387", "\U000F038A", "\U000F05AA", "\U000F0502", "\U000F0025", "\U000F04C3", "\U000F0156"]}
+  - {id: i48, size: 48, bpp: 4, file: *mdi, glyphs: ["\U000F0493", "\U000F03E4", "\U000F0387", "\U000F038A", "\U000F05AA", "\U000F0502", "\U000F0025", "\U000F04C3", "\U000F0156", "\U000F06B0"]}
 
 lvgl:
   displays: [main_display]

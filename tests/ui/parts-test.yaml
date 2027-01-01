@@ -1,10 +1,10 @@
-# The real panel_settings and dial_art, for which the other builds have test
+# The real panel_settings, dial_art and dial_update, for which the other builds have test
 # versions. There is no UI: a test makes the component that it needs. The tests
-# are in settings/ and art/; parts/ has the speakers and the tests of the test
+# are in settings/, art/ and update/; parts/ has the speakers and the tests of the test
 # versions themselves.
 esphome:
   name: parts-test
-  includes: [../check.h, ../fake_sonos.h, ../fake_sonos.cpp, ../pictures.h, parts, settings, art]
+  includes: [../check.h, ../fake_sonos.h, ../fake_sonos.cpp, ../pictures.h, parts, settings, art, update]
   on_boot:
     # Its loop would write to the flash of the tests: the list of restarts.
     - lambda: id(unused_settings).mark_failed();
@@ -16,7 +16,7 @@ logger:
 
 external_components:
   - source: {type: local, path: ../../esphome/components}
-    components: [sonos, panel_settings, dial_art]
+    components: [sonos, panel_settings, dial_art, dial_update]
   - source: {type: local, path: components}
     components: [chip, test_touch, ui_test, web_server_base, wifi]
 
@@ -30,10 +30,11 @@ time:
 sonos:
   id: sonos_ctl
 
-# So that the two are in the build. The tests do not use these ones.
+# So that they are in the build. The tests do not use these ones.
 panel_settings:
   id: unused_settings
 dial_art:
+dial_update:
 
 display:
   - platform: snapshot

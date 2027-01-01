@@ -5,6 +5,12 @@ packages:
   common: !include common.yaml
   ui: !include ../../esphome/dial-ui.yaml
 
+# An install of new firmware, which dial/speakers.h has a number for.
+esphome:
+  on_boot:
+    then:
+      - lambda: id(dial_ui).set_updating([]() { return dial::updating.load(); });
+
 dial_art:
 
 panel_settings:

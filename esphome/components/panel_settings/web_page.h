@@ -207,7 +207,7 @@ function render(s){shown=s;const on=document.activeElement,k=on&&on.className=='
  $('upd_t').textContent=u.state=='installing'?'Installing\u2026':'Update available';
  $('upd_v').innerHTML='Version '+esc(u.latest||'')+(u.notes?' \u00b7 <a style="color:#2A1400" target="_blank" rel="noopener" href="'+esc(u.notes)+'">what is new</a>':'');
  $('upd_btn').style.display=u.state=='available'?'':'none';
- $('upd_none').textContent=u.state=='none'?'This panel has the newest version.':'';
+ $('upd_none').textContent=u.state=='none'?'This '+(s.dial?'Dial':'panel')+' has the newest version.':'';
 }
 let last='';
 async function load(){if(held())return;const from=turn;try{const r=await fetch('/api/state');if(r.status==401){location.reload();return}
@@ -223,7 +223,7 @@ $('album_btn').onclick=()=>{const v=$('album').value.trim();if(v){set('album',v)
 $('album_rm').onclick=()=>{set('album','');setTimeout(load,800)};
 $('fav_sonos').onclick=()=>{order='sonos';far=false;turn++;save()};
 for(const k of ['default_room','return_timeout','dim_after','photos_after','tz','upside_down','ring_group','max_volume'])$(k).onchange=e=>set(k,e.target.value);
-$('upd_btn').onclick=()=>{set('install','1');toast('Installing. The panel restarts when it is done.')};
+$('upd_btn').onclick=()=>{set('install','1');toast('Installing. The '+(shown.dial?'Dial':'panel')+' restarts when it is done.')};
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
 $('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));
 $('pw_btn').onclick=async()=>{const m=$('pw_msg');m.className='msg';m.textContent='';
