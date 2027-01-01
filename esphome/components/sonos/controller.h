@@ -108,6 +108,7 @@ class Controller : private HttpObserver {
   // True from a room list that does not fit in the RAM until one does. The
   // state is the last one that did; the worker tries again by itself.
   bool short_of_memory() const { return this->short_of_memory_; }
+  size_t subscriptions() const { return this->subscriptions_; }  // at the start of the last step
   State snapshot();  // copies every room and group: too much for a chip with no PSRAM
   RoomView view(const std::string &room_uuid);
   // Runs `use` on the state itself, with no copy. The worker waits for it, so
@@ -271,6 +272,7 @@ class Controller : private HttpObserver {
 
   std::atomic<bool> hold_{false}, held_{false}, busy_{false};
   std::atomic<bool> short_of_memory_{false};
+  std::atomic<size_t> subscriptions_{0};
 
   // Worker only.
   uint32_t failed_events_ = 0;

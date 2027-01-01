@@ -401,6 +401,8 @@ void test_start() {
   CHECK(s.favorites_for(O).size() == 1 && s.favorites_for(O)[0]->title == "Office radio");
   // 2 for each group, 1 for each room, 3 for each household.
   CHECK(r.ctl.subscription_count() == 4 * 2 + 5 + 2 * 3 && r.net.subscriptions() == r.ctl.subscription_count());
+  r.ctl.step();
+  CHECK(r.ctl.subscriptions() == r.ctl.subscription_count());  // for other threads
   r.ctl.stop();
   CHECK(r.net.subscriptions() == 0);
 }

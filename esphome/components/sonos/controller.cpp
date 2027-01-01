@@ -400,6 +400,7 @@ void Controller::step() {
   }
   if (!this->started_)
     this->start();
+  this->subscriptions_ = this->gena_.count();
   int64_t now = now_ms();
   if (this->paused_) {
     this->paused_ = false;
