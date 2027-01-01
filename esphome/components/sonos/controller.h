@@ -21,6 +21,7 @@
 
 #include "discovery.h"
 #include "gena.h"
+#include "inputs.h"
 #include "model.h"
 #include "services.h"
 #include "systems.h"
@@ -181,7 +182,7 @@ class Controller : private HttpObserver {
   void join(const std::string &room_uuid, const std::string &coordinator);
   void leave(const std::string &room_uuid);  // never the coordinator of a group with members
   void group_all(const std::string &coordinator);
-  void play_favorite(const std::string &coordinator, const std::string &favorite_id);
+  void play_favorite(const std::string &coordinator, const std::string &favorite_id);  // FavoriteRow::id()
   void snooze_alarm(const std::string &coordinator, int minutes = 10);
   void stop_alarm(const std::string &coordinator);
 
@@ -230,6 +231,8 @@ class Controller : private HttpObserver {
     std::set<std::string> saved;  // speakers that are saved for a system
     bool proven = false;       // it has a room of looked_up_ at its address
     bool room_hidden = false;  // the followed room is in it, but is no visible room
+    std::vector<ListedPlayer> players;
+    std::vector<std::pair<uint32_t, std::string>> renamed;  // rooms with an Input
   };
   // What the settings page asked for, until the worker does it.
   struct SystemOp {
@@ -333,6 +336,36 @@ class Controller : private HttpObserver {
   bool wait_for_ram_();  // before a full read; false: go on
   bool give_up_(const char *why);  // false: nothing is left
   void take_back_();
+
+  // The inputs of the speakers (inputs.cpp). A speaker is asked once, and
+  // rarely after that: when it restarts, when its address changes, and every 6
+  // hours. Its room list says the first two. The questions come after all else,
+  // one in a step that made no other request.
+  void play_input_(const std::string &coordinator, const std::string &id);
+  InputCheck *input_check_(uint32_t uuid);
+  std::shared_ptr<const Input> input_(uint32_t uuid) const;
+  void put_input_(const Input &input);
+  void drop_input_(uint32_t uuid);
+  void forget_input_(uint32_t uuid);  // and nobody asks the speaker
+  void input_changed_();              // tend_inputs_() tells it, once for a round of questions
+  void input_here_(InputCheck &check);
+  void list_input_player_(const Room &r, bool visible);
+  void list_inputs_(const std::string &household, const Topology &list);
+  void input_speaker_answers_(const std::string &ip);
+  void input_speaker_left_(const std::string &uuid);
+  void read_input_part_();
+  void read_input_name_();
+  void input_failed_(uint32_t uuid, const std::string &why);
+  void input_read_(uint32_t uuid, std::unique_ptr<Input> input);
+  void count_inputs_left_out_();
+  bool give_up_inputs_();  // lock held; false: there are none
+  void ask_inputs_again_(bool only_left_out);
+  void input_event_(const GenaEvent &ev);
+  bool refused_input_events_(const std::string &ip, Service service);
+  std::vector<std::string> input_event_ips_() const;
+  void tend_inputs_();
+  void derive_input_(GroupState &g);  // lock held
+
   // Whether the RAM has room for the rooms and groups of this list.
   bool layout_fits_(const std::string &household, const Topology &list) const;
   void wait_for_layout_(const std::string &household, const char *why);
@@ -494,6 +527,11 @@ class Controller : private HttpObserver {
     bool changed = false;  // an event said so, or more of them can fit now
     bool part = false;     // the read took too long: these are the first ones
   } favorites_read_;
+
+  std::vector<InputCheck> input_checks_;
+  std::unique_ptr<Input> input_found_;  // its name is not read yet
+  int64_t input_gap_ = 0;       // no silent speaker is asked before
+  int64_t inputs_changed_ = 0;  // since then, and not told yet; 0: nothing
 
   std::set<std::string> new_rooms_;       // volume and fixed volume not read yet
   std::set<std::string> volume_again_;    // room uuids: an old event was about their volume

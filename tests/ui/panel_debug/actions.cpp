@@ -54,12 +54,12 @@ bool press(const std::string &label) {
   return true;
 }
 
-// What a speaker was told, other than to send events.
+// What a speaker was told: not what it was asked, or to send events.
 size_t commands(const std::string &uuid) {
   size_t n = 0;
   for (const auto &call : t->net.get(uuid).calls)
     n += call.rfind("Get", 0) != 0 && call.rfind("List", 0) != 0 && call.rfind("Browse", 0) != 0 &&
-         call.find("SUBSCRIBE") == std::string::npos;
+         call.find("SUBSCRIBE") == std::string::npos && call != "description";
   return n;
 }
 

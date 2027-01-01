@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "systems.h"
+
 namespace sonos_core {
 
 namespace {
@@ -167,7 +169,10 @@ Source classify_source(const std::string &u) {
   return Source::STREAM;  // radio, AirPlay, Spotify Connect, plain http
 }
 
-std::string strip_emoji(const std::string &name) {
+namespace {
+
+// Empty when nothing is left.
+std::string without_emoji(const std::string &name) {
   std::string out;
   size_t i = 0;
   while (i < name.size()) {
@@ -193,8 +198,58 @@ std::string strip_emoji(const std::string &name) {
       continue;
     collapsed += ch;
   }
-  collapsed = trim(collapsed);
-  return collapsed.empty() ? name : collapsed;
+  return trim(collapsed);
+}
+
+constexpr size_t INPUT_NAME_MAX = 64;
+const char *const LINE_IN_START = "x-rincon-stream:";
+const char *const TV_START = "x-sonos-htastream:";
+const char *const TV_END = ":spdif";
+
+}  // namespace
+
+std::string strip_emoji(const std::string &name) {
+  const std::string out = without_emoji(name);
+  return out.empty() ? name : out;
+}
+
+std::string input_name(const std::string &name) {
+  if (name == "Audio Component")
+    return "";
+  std::string out = without_emoji(name);
+  if (out.size() > INPUT_NAME_MAX) {
+    size_t end = INPUT_NAME_MAX;  // before a character, not inside one
+    while (end > 0 && (out[end] & 0xC0) == 0x80)
+      end--;
+    out.resize(end);
+  }
+  return out;
+}
+
+std::string Input::uri(bool of_tv) const {
+  return of_tv ? TV_START + this->uuid + TV_END : LINE_IN_START + this->uuid;
+}
+
+bool Input::operator==(const Input &o) const {
+  return this->uuid == o.uuid && this->name == o.name && this->room == o.room && this->household == o.household &&
+         this->line_in == o.line_in && this->tv == o.tv && this->here == o.here && this->connected == o.connected;
+}
+
+std::string FavoriteRow::title() const {
+  if (this->favorite != nullptr)
+    return this->favorite->title;
+  if (this->tv)
+    return "TV";
+  return !this->input->name.empty() ? this->input->name : !this->input->room.empty() ? this->input->room : "Line-in";
+}
+
+std::string FavoriteRow::description() const {
+  if (this->favorite != nullptr)
+    return this->favorite->description;
+  if (this->tv)
+    return this->input->room;
+  return this->input->name.empty() || this->input->name == this->input->room ? "Line-in"
+                                                                             : "Line-in \xC2\xB7 " + this->input->room;
 }
 
 bool favorite_is_playable(const DidlItem &fav) {
@@ -252,7 +307,7 @@ const GroupState *State::group_of_room(const std::string &room_uuid) const {
 RoomView State::view(const std::string &chosen) const {
   RoomView v;
   v.favorites = this->favorites;
-  v.favorites_more = this->favorites_more;
+  v.favorites_more = this->favorites_more + this->inputs_more;
   v.not_found = this->room_not_found;
   const std::string &room_uuid = chosen == this->followed && !this->shown_as.empty() ? this->shown_as : chosen;
   const RoomState *r = this->room(room_uuid);
@@ -267,6 +322,7 @@ RoomView State::view(const std::string &chosen) const {
     v.members += member != nullptr && !member->hidden;
   }
   v.members += g->more;
+  v.inputs = this->inputs_for(g->coordinator);
   const RoomState *lead = this->room(g->coordinator);
   v.coordinator_online = lead == nullptr || lead->online;
   return v;
@@ -287,6 +343,39 @@ std::vector<const Favorite *> State::favorites_for(const std::string &coordinato
   for (const auto &f : this->favorites)
     if (f.household_id == g->household_id)
       out.push_back(&f);
+  return out;
+}
+
+bool State::input_online(const Input &input) const {
+  const RoomState *r = this->room(input.uuid);
+  return input.here && (r == nullptr || r->online);
+}
+
+std::vector<FavoriteRow> State::inputs_for(const std::string &coordinator) const {
+  std::vector<FavoriteRow> out;
+  const GroupState *g = this->group(coordinator);
+  if (g == nullptr || this->inputs.empty())
+    return out;
+  const uint32_t household = system_hash(g->household_id);
+  for (auto &row : this->all_inputs()) {
+    if (row.input->household != household || !this->input_online(*row.input) || (row.tv && row.input->uuid != coordinator))
+      continue;
+    const std::string uri = row.uri();
+    if (std::none_of(this->favorites.begin(), this->favorites.end(),
+                     [&](const Favorite &f) { return f.uri == uri && f.household_id == g->household_id; }))
+      out.push_back(std::move(row));
+  }
+  return out;
+}
+
+std::vector<FavoriteRow> State::all_inputs() const {
+  std::vector<FavoriteRow> out;
+  for (const auto &i : this->inputs) {
+    if (i->line_in && i->connected)
+      out.push_back({nullptr, i, false});
+    if (i->tv)
+      out.push_back({nullptr, i, true});
+  }
   return out;
 }
 

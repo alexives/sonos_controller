@@ -69,6 +69,8 @@ const Rule RULES[] = {
     {Service::GROUP_RENDERING_CONTROL, "SetGroupVolume", Kind::NEVER},
     {Service::GROUP_RENDERING_CONTROL, "SetRelativeGroupVolume", Kind::NEVER},
     {Service::GROUP_RENDERING_CONTROL, "SetGroupMute", Kind::NEVER},
+    {Service::AUDIO_IN, "GetAudioInputAttributes", Kind::READ},
+    {Service::AUDIO_IN, "SetAudioInputAttributes", Kind::NEVER},
 };
 
 struct Call {
@@ -219,7 +221,7 @@ std::string SpeakerGuard::check_command_(const std::string &host, uint16_t port,
     return "mute off is not permitted";
   if (call.kind == Kind::QUEUE && keep_queue)
     return "the queue of " + host + " must stay";
-  static const std::string JOIN = "x-rincon:";
+  static const std::string JOIN = "x-rincon:", LINE_IN = "x-rincon-stream:", TV = "x-sonos-htastream:";
   std::string join;  // the ID of the speaker whose group it joins
   if (call.kind == Kind::SOURCE) {
     const std::string &uri = call.args["CurrentURI"];
@@ -231,6 +233,10 @@ std::string SpeakerGuard::check_command_(const std::string &host, uint16_t port,
       if (!this->listed_(join))
         return "a join to " + join + ", which is not on the list";
     }
+    if (uri.compare(0, LINE_IN.size(), LINE_IN) == 0 && !this->listed_(uri.substr(LINE_IN.size())))
+      return "the line-in of " + uri.substr(LINE_IN.size()) + ", which is not on the list";
+    if (uri.compare(0, TV.size(), TV) == 0 && uri != TV + uuid + ":spdif")
+      return "a TV that is not the one of " + host;
   }
 
   Topology t;

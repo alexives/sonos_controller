@@ -470,7 +470,8 @@ void test_systems_type() {
     r.net.set_type(HP, 0);
     find(r, {P1});
     r.boot();
-    CHECK(r.ctl.systems()[0].type == 1 && r.count(P1, "description") == 1);
+    // Once for the type, and once for its inputs.
+    CHECK(r.ctl.systems()[0].type == 1 && r.count(P1, "description") == 2);
   }
   Rig q(homes);
   q.net.with(P1, [](fake::Speaker &s) {

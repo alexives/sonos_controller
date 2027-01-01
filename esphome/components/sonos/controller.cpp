@@ -309,6 +309,9 @@ void Controller::group_all(const std::string &c) {
 }
 
 void Controller::play_favorite(const std::string &c, const std::string &fav_id) {
+  const Source source = classify_source(fav_id);
+  if (source == Source::LINE_IN || source == Source::TV)
+    return this->play_input_(c, fav_id);
   this->enqueue_({"PlayFavorite " + fav_id, c, [this, c, fav_id](std::string &e) {
                     DidlItem item;
                     {
@@ -461,7 +464,7 @@ void Controller::step() {
         std::string coord = this->coordinator_of_ip_(ip);
         std::lock_guard<std::mutex> g(this->lock_);
         for (auto &gs : this->state_.groups)
-          if (gs.coordinator == coord)
+          if (gs.coordinator == coord && svc != Service::AUDIO_IN)
             gs.subscribed = false;
         if (svc == Service::RENDERING_CONTROL)
           for (const auto &hk : this->topology_)
@@ -478,8 +481,13 @@ void Controller::step() {
     this->renew_untold_();
   // One of the five: each can wait for a speaker, and commands run in between.
   // The renewals come first: a late one loses its subscription.
-  if (renewed && !this->retry_layout_() && !this->run_recovery_() && !this->read_part_() && !this->late_lookup_())
+  if (renewed && !this->retry_layout_() && !this->run_recovery_() && !this->read_part_() && !this->late_lookup_()) {
+    const uint32_t before = this->requests_;
     this->probe_();
+    if (this->requests_ == before)
+      this->read_input_part_();
+  }
+  this->tend_inputs_();
   if (this->reading_ && !this->search_.running() && !this->parts_left_())
     this->end_read_();
 
@@ -1085,6 +1093,7 @@ bool Controller::refresh_topology_(const std::string &household, const std::stri
     this->log_(LogLevel::INFO, "Enough RAM for the room list again");
     this->short_of_memory_ = !this->layout_retry_.empty();
   }
+  this->list_inputs_(household, list);
   // No copies: with 32 rooms each one takes 10 KB.
   Topology &topo = this->topology_[household];
   const Topology old = std::move(topo);
@@ -1466,8 +1475,10 @@ void Controller::derive_group_(GroupState &g, const GroupRaw &raw) {
   g.play_modes = raw.valid_play_modes_known ? parse_valid_play_modes(raw.valid_play_modes)
                                             : play_mode_support_for(g.source);
   // Two households can hold the same station under different ids.
-  g.playing_favorite = match_favorite(this->state_.favorites, g.av_transport_uri, raw.enqueued_uri,
+  const bool input = g.source == Source::LINE_IN || g.source == Source::TV;  // nothing was enqueued for it
+  g.playing_favorite = match_favorite(this->state_.favorites, g.av_transport_uri, input ? "" : raw.enqueued_uri,
                                       [&g](const Favorite &f) { return f.household_id == g.household_id; });
+  this->derive_input_(g);
 }
 
 Controller::Read Controller::read_favorites_(const std::string &household, const std::string &ip) {
@@ -1666,6 +1677,8 @@ std::deque<std::pair<std::string, Service>> Controller::wanted_subscriptions_() 
       want.emplace_back(ip->second, Service::CONTENT_DIRECTORY);
     }
   }
+  for (const auto &ip : this->input_event_ips_())
+    want.emplace_back(ip, Service::AUDIO_IN);
   return want;
 }
 
@@ -1708,7 +1721,7 @@ bool Controller::subscribe_part_(bool lists) {
       if (skip.count(w->first) || this->sync_failed_.count(*w) || this->gena_.is_subscribed(w->first, w->second))
         continue;
       std::string err;
-      if (!this->gena_.subscribe(w->first, w->second, &err)) {
+      if (!this->gena_.subscribe(w->first, w->second, &err) && !this->refused_input_events_(w->first, w->second)) {
         if (this->sync_failed_.empty())
           this->sync_error_ = std::string(service_info(w->second).name) + " on " + w->first + ": " + err;
         this->sync_failed_.insert(*w);
@@ -1742,7 +1755,7 @@ bool Controller::subscribe_speaker_(const std::string &ip) {
     if (w.first != ip || this->gena_.is_subscribed(w.first, w.second))
       continue;
     std::string err;
-    ok = this->gena_.subscribe(w.first, w.second, &err);
+    ok = this->gena_.subscribe(w.first, w.second, &err) || this->refused_input_events_(w.first, w.second);
     if (!ok) {  // each one can wait 4 s for a speaker that does not answer
       this->log_(LogLevel::WARN, "%s on %s: %s", service_info(w.second).name, ip.c_str(), err.c_str());
       break;
@@ -2016,6 +2029,9 @@ void Controller::handle_event_(GenaEvent &ev) {
       this->favorites_update_[hh] = ver;
       break;
     }
+    case Service::AUDIO_IN:
+      this->input_event_(ev);
+      break;
     default:
       break;
   }
@@ -2109,6 +2125,7 @@ void Controller::handle_ssdp_(const SsdpNotify &n) {
     return;
   }
   this->set_offline_(n.uuid, "said byebye", true);
+  this->input_speaker_left_(n.uuid);
 }
 
 void Controller::set_offline_(const std::string &uuid, const char *why, bool keep_volume) {
@@ -2171,6 +2188,7 @@ void Controller::on_http(const std::string &host, HttpOutcome outcome) {
 }
 
 void Controller::seen_(const std::string &ip) {
+  this->input_speaker_answers_(ip);
   int64_t now = now_ms();
   std::vector<std::string> uuids;
   for (const auto &hk : this->topology_)

@@ -87,7 +87,8 @@ void test_follow_same_state() {
   CHECK(own == 6 && b.favorites.size() == 6 && b.favorites[0].title == "Radio One");
 }
 
-// Ten minutes: no request to a speaker outside the group.
+// Ten minutes: no request to a speaker outside the group, but one question
+// for each speaker of the system: which inputs it has.
 void test_follow_requests() {
   int total[2];
   for (bool follow : {false, true}) {
@@ -97,12 +98,25 @@ void test_follow_requests() {
     r.boot();
     const int start = requests(r);
     const auto before = r.asked;
+    for (int i = 0; i < 40; i++)
+      r.one();  // the rest of those
+    if (follow) {
+      auto others = asked_since(r, before);
+      others.erase(r.net.get(r.uuids[0]).ip);
+      CHECK(others.size() <= 15);
+      for (int i = 1; i < 32; i++) {
+        const auto calls = r.net.get(r.uuids[i]).calls;
+        CHECK(i < 16 ? calls == (std::vector<std::string>{"description"})
+                     : count_of(calls, "description") == (i == 16));  // the type of the other system
+      }
+    }
+    const auto rest = r.asked;
     minutes(r, 10);
     total[follow] = requests(r) - start;
     printf("  %s: %d requests to start, %d in 10 minutes, %d subscriptions\n", follow ? "one room" : "all rooms", start,
            total[follow], static_cast<int>(r.ctl.subscription_count()));
     if (follow)
-      CHECK(asked_since(r, before) == (std::set<std::string>{r.net.get(r.uuids[0]).ip}) && r.ctl.subscription_count() == 6);
+      CHECK(asked_since(r, rest) == (std::set<std::string>{r.net.get(r.uuids[0]).ip}) && r.ctl.subscription_count() == 6);
   }
   CHECK(total[1] * 10 < total[0]);
 }

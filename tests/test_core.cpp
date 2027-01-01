@@ -24,6 +24,7 @@
 #include "favorite_order.h"
 #include "gena.h"
 #include "http.h"
+#include "inputs.h"
 #include "model.h"
 #include "services.h"
 #include "soap.h"
@@ -1070,6 +1071,73 @@ static void test_favorite_pages() {
 
 // play_favorite() against fake speakers: what plays at the end, and that a
 // failed step ends the call.
+// What a speaker has, from its device description.
+static void test_inputs_reader() {
+  auto read = [](const std::string &xml, size_t piece) {
+    InputsReader r;
+    for (size_t at = 0; at < xml.size(); at += piece)
+      r.add(xml.substr(at, piece));
+    return r;
+  };
+  auto service = [](const std::string &type) { return "<service><serviceType>" + type + "</serviceType></service>"; };
+  const std::string head = "<?xml version=\"1.0\" ?>\n<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device>"
+                           "<deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType>"
+                           "<UDN>uuid:RINCON_A</UDN>\n<roomName>Tom &amp; Ann</roomName>";
+  const std::string parts = "<deviceList><device><UDN>uuid:RINCON_A_MR</UDN><roomName>x</roomName><serviceList>" +
+                            service("urn:schemas-upnp-org:service:AVTransport:1") + "</serviceList></device></deviceList>";
+  const std::string line_in = service("urn:schemas-upnp-org:service:AudioIn:1"),
+                    tv = service("urn:schemas-upnp-org:service:HTControl:1"),
+                    other = service("urn:schemas-upnp-org:service:VirtualLineIn:1");
+  const std::string end = "</device></root>";
+  for (size_t piece : {1, 7, 1460}) {
+    const auto both = read(head + "<serviceList>" + line_in + other + tv + "</serviceList>" + parts + end, piece);
+    CHECK(both.complete() && both.found.line_in && both.found.tv);
+    CHECK(both.found.uuid == "RINCON_A" && both.found.room == "Tom & Ann");
+    const auto none = read(head + "<serviceList>" + other + "</serviceList>" + parts + end, piece);
+    CHECK(none.complete() && !none.found.line_in && !none.found.tv);
+    // The names of the other devices, also when they come first.
+    const auto swapped = read("<root><device>" + parts + head.substr(head.find("<UDN>")) + tv + end, piece);
+    CHECK(swapped.found.uuid == "RINCON_A" && swapped.found.room == "Tom & Ann" && swapped.found.tv && !swapped.found.line_in);
+  }
+  const std::string whole = head + line_in + parts + end;
+  for (size_t n = 0; n < whole.size(); n++)
+    CHECK(!read(whole.substr(0, n), 100).complete());
+  // Text with no end takes no memory.
+  const auto long_text = read("<root><device><UDN>" + std::string(100000, 'x') + "</UDN></device></root>", 1000);
+  CHECK(long_text.complete() && long_text.found.uuid.size() == 256);
+  std::string real;
+  CHECK(read_file("fixtures/device_description.xml", real));
+  const auto fixture = read(real, 1000);
+  DeviceInfo info;
+  CHECK(parse_device_description(real, info));
+  CHECK(fixture.complete() && fixture.found.tv && !fixture.found.line_in);
+  CHECK(fixture.found.uuid == info.uuid && fixture.found.room == info.room);
+}
+
+static void test_input_rows() {
+  Input i;
+  i.uuid = "RINCON_A";
+  i.room = "Den";
+  CHECK(i.uri(false) == "x-rincon-stream:RINCON_A" && i.uri(true) == "x-sonos-htastream:RINCON_A:spdif");
+  CHECK(classify_source(i.uri(false)) == Source::LINE_IN && classify_source(i.uri(true)) == Source::TV);
+  auto row = [&](bool tv) { return FavoriteRow{nullptr, std::make_shared<const Input>(i), tv}; };
+  CHECK(row(false).title() == "Den" && row(false).description() == "Line-in" && row(false).id() == i.uri(false));
+  CHECK(row(true).title() == "TV" && row(true).description() == "Den" && row(true).id() == i.uri(true));
+  i.name = "Tape";
+  CHECK(row(false).title() == "Tape" && row(false).description() == "Line-in \xC2\xB7 Den" && row(true).title() == "TV");
+  i.name = "Den";
+  CHECK(row(false).title() == "Den" && row(false).description() == "Line-in");
+  i.name = i.room = "";
+  CHECK(row(false).title() == "Line-in");
+  Favorite f;
+  f.id = "FV:2/1";
+  f.uri = "x:1";
+  f.title = "Radio";
+  f.description = "TuneIn";
+  const FavoriteRow favorite{&f, nullptr, false};
+  CHECK(favorite.id() == "FV:2/1" && favorite.uri() == "x:1" && favorite.title() == "Radio" && favorite.description() == "TuneIn");
+}
+
 static void test_play_favorite() {
   fake::Network net;
   net.add("RINCON_A", IP, "Den", "Sonos_H");
@@ -1512,6 +1580,8 @@ int main(int argc, char **argv) {
   test_reads();
   test_favorite_pages();
   test_play_favorite();
+  test_inputs_reader();
+  test_input_rows();
   test_ssdp_notify();
   for (int i = 1; i < argc; i++)
     test_recorded(argv[i]);

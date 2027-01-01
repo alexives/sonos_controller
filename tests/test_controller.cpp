@@ -159,6 +159,17 @@ struct ControllerTest {
   static std::mutex &lock(Controller &c) { return c.lock_; }
   static const RoomChoices &choices(Controller &c) { return c.choices_; }
   static void discover_soon(Controller &c) { c.read_soon_ = 0; }
+  // A speaker that can answer is still to be asked for its inputs.
+  static bool asks_inputs(Controller &c) {
+    const auto offline = c.offline_ips_();
+    for (const auto &x : c.input_checks_) {
+      in_addr a{};
+      a.s_addr = x.ip;
+      if (x.due <= now_ms() && !(x.silent && now_ms() < c.input_gap_) && !offline.count(inet_ntoa(a)))
+        return true;
+    }
+    return c.input_found_ != nullptr || c.inputs_changed_ != 0;
+  }
   static const std::set<std::string> &silent(Controller &c) { return c.silent_ips_; }
 };
 }  // namespace sonos_core
@@ -4990,6 +5001,8 @@ void test_busy() {
 
 #include "controller_follow.h"
 
+#include "controller_inputs.h"
+
 const Test TESTS[] = {
     {"search_no_socket", test_search_no_socket},
     {"search_cut_no_socket", test_search_cut_no_socket},
@@ -5063,6 +5076,25 @@ const Test TESTS[] = {
     {"follow_slow_favorites", test_follow_slow_favorites},
     {"slow_favorites", test_slow_favorites},
     {"follow_back_in_part", test_follow_back_in_part},
+    {"inputs_rows", test_inputs_rows},
+    {"inputs_play", test_inputs_play},
+    {"inputs_play_refused", test_inputs_play_refused},
+    {"inputs_same_as_favorite", test_inputs_same_as_favorite},
+    {"inputs_adapter", test_inputs_adapter},
+    {"inputs_silent", test_inputs_silent},
+    {"inputs_silent_gap", test_inputs_silent_gap},
+    {"inputs_goodbye", test_inputs_goodbye},
+    {"inputs_bad_answer", test_inputs_bad_answer},
+    {"inputs_room_lists", test_inputs_room_lists},
+    {"inputs_other_system", test_inputs_other_system},
+    {"inputs_events", test_inputs_events},
+    {"inputs_events_refused", test_inputs_events_refused},
+    {"inputs_events_one_room", test_inputs_events_one_room},
+    {"inputs_names", test_inputs_names},
+    {"inputs_changes", test_inputs_changes},
+    {"inputs_room_to_follow", test_inputs_room_to_follow},
+    {"inputs_ram", test_inputs_ram},
+    {"inputs_given_up", test_inputs_given_up},
     {"ram_layout", test_ram_layout},
     {"layout_keeps_values", test_layout_keeps_values},
     {"layout_in_two_households", test_layout_in_two_households},

@@ -102,6 +102,9 @@ using FavoriteFn = std::function<void(int index, DidlItem &&item)>;
 using FavoritesGoOn = std::function<bool(int total, const std::string &update_id)>;
 bool browse_favorites(const std::string &ip, const FavoriteFn &item, std::string *error = nullptr,
                       int *total = nullptr, std::string *update_id = nullptr, const FavoritesGoOn &goes_on = nullptr);
+// The name of the line-in: "Audio Component" when nobody gave it another one.
+// A short wait, for speakers that nobody controls now.
+bool get_line_in_name(const std::string &ip, std::string &name, std::string *error = nullptr);
 bool list_alarms(const std::string &ip, Alarms &out, std::string *error = nullptr);
 // Only the id, the time and the room of each alarm, in a fraction of the RAM.
 // Not for update_alarm(), which sends every field back.
@@ -136,6 +139,8 @@ bool set_volume(const std::string &ip, int volume, std::string *error = nullptr)
 bool set_mute(const std::string &ip, bool muted, std::string *error = nullptr);
 bool play_favorite(const std::string &coordinator_ip, const std::string &coordinator_uuid, const DidlItem &fav,
                    std::string *error = nullptr);
+// Plays the line-in or the TV with this address (Input::uri()). The queue stays.
+bool play_input(const std::string &coordinator_ip, const std::string &uri, std::string *error = nullptr);
 // duration "00:10:00"
 bool snooze_alarm(const std::string &coordinator_ip, const std::string &duration, std::string *error = nullptr);
 bool update_alarm(const std::string &ip, const Alarm &alarm, std::string *error = nullptr);

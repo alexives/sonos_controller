@@ -42,6 +42,7 @@ const std::pair<const char *, const char *> EVENT_PATHS[] = {
     {"/AlarmClock/Event", "AlarmClock"},
     {"/DeviceProperties/Event", "DeviceProperties"},
     {"/ZoneGroupTopology/Event", "ZoneGroupTopology"},
+    {"/AudioIn/Event", "AudioIn"},
 };
 
 std::string replace_all(std::string s, const std::string &from, const std::string &to) {
@@ -387,6 +388,14 @@ void Network::rename(const std::string &uuid, const std::string &name) {
   this->notify_topology_(this->speakers_.at(uuid).household);
 }
 
+void Network::name_input(const std::string &uuid, const std::string &name, const std::string &connected) {
+  std::lock_guard<std::mutex> g(this->lock_);
+  Speaker &s = this->speakers_.at(uuid);
+  s.input_name = name;
+  s.line_in_connected = connected;
+  this->notify_(s, "AudioIn", this->house_vars_(s, "AudioIn"));
+}
+
 void Network::leave(const std::string &uuid) {
   std::lock_guard<std::mutex> g(this->lock_);
   this->leave_(this->speakers_.at(uuid));
@@ -701,6 +710,12 @@ Network::Vars Network::house_vars_(const Speaker &s, const std::string &service)
     return {{"AlarmListVersion", s.household + ":" + std::to_string(h.alarms_version)}};
   if (service == "ContentDirectory")
     return {{"FavoritesUpdateID", s.uuid + "," + std::to_string(h.favorites_version)}};
+  if (service == "AudioIn") {
+    Vars out = {{"AudioInputName", s.input_name}, {"Icon", "AudioComponent"}, {"LeftLineInLevel", "1"}, {"RightLineInLevel", "1"}};
+    if (!s.line_in_connected.empty())
+      out.emplace_back("LineInConnected", s.line_in_connected);
+    return out;
+  }
   return {};
 }
 
@@ -986,11 +1001,21 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
         return rp;
       }
       const int type = this->houses_.at(s.household).type;
+      auto service = [](const std::string &name) {
+        return "<service><serviceType>urn:schemas-upnp-org:service:" + name + ":1</serviceType><controlURL>/" + name +
+               "/Control</controlURL></service>";
+      };
       const std::string gen = type != 0 ? "<swGen>" + std::to_string(type) + "</swGen>" : "";
       rp.body = "<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><modelNumber>S14"
-                "</modelNumber><modelName>Sonos Beam</modelName><softwareVersion>85.0-64200</softwareVersion>" +
-                gen + "<UDN>uuid:" + s.uuid + "</UDN><displayVersion>27.5</displayVersion><roomName>" +
-                esc(s.name) + "</roomName></device></root>";
+                "</modelNumber><modelName>" + s.model + "</modelName><softwareVersion>85.0-64200</softwareVersion>" +
+                gen + "<UDN>uuid:" + (s.described_as.empty() ? s.uuid : s.described_as) + "</UDN><displayVersion>27.5</displayVersion><roomName>" +
+                esc(s.name) + "</roomName><serviceList>" + (s.line_in ? service("AudioIn") : "") +
+                service("DeviceProperties") + (s.tv ? service("HTControl") : "") +
+                "</serviceList><deviceList><device><friendlyName>Media Server</friendlyName><UDN>uuid:" + s.uuid +
+                "_MS</UDN><roomName>Not this one</roomName><serviceList>" + service("ContentDirectory") +
+                "</serviceList></device></deviceList></device></root>";
+      if (s.fault_action == "description")
+        rp.fault = s.fault;
     } else if (rq.path == "/xml/AVTransport1.xml") {
       rp.body = "<?xml version=\"1.0\"?><scpd><actionList><action><name>Play</name></action><action><name>Pause"
                 "</name></action></actionList></scpd>";
@@ -1001,7 +1026,7 @@ Network::Reply Network::handle_(Speaker &s, const Request &rq) {
   }
   if (rq.method == "SUBSCRIBE" || rq.method == "UNSUBSCRIBE") {
     for (const auto &p : EVENT_PATHS)
-      if (rq.path == p.first)
+      if (rq.path == p.first && (p.second != std::string("AudioIn") || s.line_in))
         return this->subscribe_(s, p.second, rq);
     rp.status = 404;
     return rp;
@@ -1086,6 +1111,11 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
     sub->ends_ms = ends_ms;
   } else {
     this->called_(s, "SUBSCRIBE");
+    if (service == "AudioIn" && s.refuse_input_events) {
+      s.input_events_refused++;
+      rp.status = 503;
+      return rp;
+    }
     if (s.refuse_subscribe) {
       rp.status = 503;
       return rp;
@@ -1130,6 +1160,9 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
     return ok({{"CurrentHouseholdID", s.household}});
   if (call == "ZoneGroupTopology.GetZoneGroupState")
     return ok({{"ZoneGroupState", this->topology_(s.household)}});
+
+  if (call == "AudioIn.GetAudioInputAttributes" && s.line_in)
+    return ok({{"CurrentName", s.input_name}, {"CurrentIcon", "AudioComponent"}});
 
   if (service == "RenderingControl") {
     if (action == "GetVolume")
@@ -1264,6 +1297,14 @@ Network::Reply Network::soap_(Speaker &s, const std::string &service, const std:
       this->join_(s, to->first);
       return ok({});
     }
+    if (starts(uri, "x-rincon-stream:")) {
+      auto from = this->speakers_.find(uri.substr(16));
+      if (from == this->speakers_.end() || from->second.household != s.household || !from->second.line_in ||
+          from->second.dead)
+        return fault(714);
+    }
+    if (starts(uri, "x-sonos-htastream:") && (!s.tv || uri != "x-sonos-htastream:" + s.uuid + ":spdif"))
+      return fault(714);
     s.uri = uri;
     s.meta = a("CurrentURIMetaData");
     if (!starts(uri, "x-rincon-queue:"))

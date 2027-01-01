@@ -58,6 +58,15 @@ struct Speaker {
   std::string pair_of;       // the hidden right half of this speaker
   std::string satellite_of;  // a surround or sub of this speaker
   bool fixed = false;        // fixed line-out volume
+  // Inputs. As seen on real speakers on 2026-12-31: a Move has the service for
+  // a line-in too, and nothing says that a cable is in it.
+  bool line_in = false, tv = false;
+  std::string input_name = "Audio Component";
+  std::string line_in_connected;  // sent in events, if not empty; no real speaker is known to do it
+  std::string model = "Sonos Beam";
+  bool refuse_input_events = false;
+  int input_events_refused = 0;
+  std::string described_as;  // another uuid in its description
   int boot_seq = 33;
 
   int volume = 20;
@@ -168,6 +177,8 @@ class Network {
   void play_track(const std::string &coordinator, size_t index);  // as if the song changed
   void set_volume(const std::string &uuid, int volume);  // as the buttons on the speaker
   void rename(const std::string &uuid, const std::string &name);
+  // As in the Sonos app; sends an event. `connected`: "", "0" or "1".
+  void name_input(const std::string &uuid, const std::string &name, const std::string &connected = "");
   // It forgets its subscriptions and counts up BootSeq. No event goes out;
   // send_topology() tells the others.
   void reboot(const std::string &uuid);

@@ -628,6 +628,7 @@ Controller::Read Controller::read_line_(const std::string &household, const std:
     return Read::FAILED;
   const int place = this->place_of_(household);
   this->see_list_(household, reader->list, reader.get());
+  this->seen_list_.players = {};  // nobody can play their inputs
   if (this->following_ && !reader->host.empty() && this->topology_.empty())
     this->turn_on_(static_cast<size_t>(place));  // the room is in this one
   return Read::OK;

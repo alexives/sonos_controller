@@ -101,6 +101,7 @@ std::shared_ptr<RoomListReader> Controller::new_reader_(bool with_room) {
   };
   o.each = [this](const Room &r, bool visible) {
     ListSeen &seen = this->seen_list_;
+    this->list_input_player_(r, visible);
     // The list says its household, so nobody has to ask it.
     for (auto it = this->lookups_.begin(); it != this->lookups_.end(); ++it)
       if (it->uuid == r.uuid) {
@@ -410,11 +411,13 @@ bool Controller::give_up_(const char *why) {
       case GiveUp::FAVORITES: {
         std::lock_guard<std::mutex> g(this->lock_);
         freed = !this->state_.favorites.empty();
+        const bool inputs = this->give_up_inputs_();
         this->state_.favorites = FavoriteList{};
         this->favorites_read_ = {};
         this->state_.favorites_more = 0;
         for (auto &h : this->households_)
           h.second.favorites_due |= freed && this->is_on_(h.first) && !this->room_.empty();
+        freed |= inputs;
         this->note_(Change::FAVORITES, "");
         break;
       }
@@ -480,6 +483,8 @@ void Controller::take_back_() {
     h.second.favorites_due |= before >= GiveUp::FAVORITES && this->given_up_ < GiveUp::FAVORITES && !this->room_.empty();
   }
   this->favorites_read_.changed = true;
+  if (this->given_up_ < GiveUp::FAVORITES)
+    this->ask_inputs_again_(true);
   std::lock_guard<std::mutex> g(this->lock_);
   this->note_(Change::TOPOLOGY, "");  // the screen reads given_up()
 }

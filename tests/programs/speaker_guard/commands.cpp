@@ -78,7 +78,7 @@ struct Rig {
     for (const auto &u : {K, B, D, O})
       for (const auto &c : net.get(u).calls)
         n += c.rfind("Get", 0) != 0 && c.rfind("List", 0) != 0 && c != "Browse" && c != "SUBSCRIBE" && c != "RENEW" &&
-             c != "UNSUBSCRIBE";
+             c != "UNSUBSCRIBE" && c != "description";
     return n;
   }
   int count(const std::string &uuid, const std::string &action) { return net.get(uuid).count(action); }
@@ -299,6 +299,38 @@ TEST(joins) {
   CHECK(leave_group(O_IP) && r.net.get(O).coordinator == O);
   CHECK(join_group(O_IP, K) && r.net.get(O).coordinator == K);
   CHECK(r.net.get(D).coordinator == D);
+}
+
+TEST(inputs) {
+  Rig r;
+  for (const auto &u : {K, B, D, O})
+    r.net.with(u, [](fake::Speaker &s) { s.line_in = s.tv = true; });
+  auto input = [](const std::string &uri) -> Send { return [uri](auto &ip, auto *e) { return play_input(ip, uri, e); }; };
+  const std::string line_in = "x-rincon-stream:", tv = "x-sonos-htastream:";
+  check_refused(r, input(line_in + D), K_IP, "the line-in of RINCON_D, which is not on the list");
+  check_refused(r, input(line_in), K_IP, "which is not on the list");
+  check_refused(r, input(line_in + B + "0"), K_IP, "which is not on the list");
+  check_refused(r, input(tv + B + ":spdif"), K_IP, "a TV that is not the one of 10.0.0.1");
+  check_refused(r, input(tv + K), K_IP, "a TV that is not the one of 10.0.0.1");
+  check_refused(r, input(tv + K + ":spdif2"), K_IP, "a TV that is not the one of 10.0.0.1");
+  check_refused(r, input(line_in + K), D_IP, "10.0.0.3 is not on the list");
+  // Bath keeps its source and its queue, Office plays for Den too.
+  check_refused(r, input(line_in + K), B_IP, "the source of 10.0.0.2 must stay");
+  check_refused(r, input(tv + B + ":spdif"), B_IP, "the source of 10.0.0.2 must stay");
+  r.group(O, O);
+  r.group(D, O);
+  check_refused(r, input(line_in + K), O_IP, "its group has a speaker that is not on the list");
+  CHECK(play_input(K_IP, line_in + B) && r.net.get(K).uri == line_in + B);
+  CHECK(play_input(K_IP, line_in + K) && r.net.get(K).uri == line_in + K && r.net.get(K).queue.size() == 2);
+  CHECK(play_input(K_IP, tv + K + ":spdif") && r.net.get(K).uri == tv + K + ":spdif");
+  // Its name: read from every speaker, changed on none.
+  std::string name;
+  CHECK(get_line_in_name(D_IP, name) && name == "Audio Component");
+  check_refused(r, [](auto &ip, auto *e) {
+    auto s = soap_call(ip, Service::AUDIO_IN, "SetAudioInputAttributes", {{"DesiredName", "x"}});
+    *e = s.error;
+    return s.ok;
+  }, K_IP, "SetAudioInputAttributes is not permitted");
 }
 
 TEST(group_with_another_speaker) {

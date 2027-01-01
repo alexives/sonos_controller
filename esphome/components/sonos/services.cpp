@@ -5,6 +5,8 @@
 
 #include "clock.h"
 #include "http.h"
+#include "inputs.h"
+#include "model.h"
 #include "xml.h"
 
 namespace sonos_core {
@@ -183,6 +185,17 @@ bool get_eq(const std::string &ip, const std::string &eq_type, int &value, std::
   if (!call(ip, Service::RENDERING_CONTROL, "GetEQ", {{"InstanceID", "0"}, {"EQType", eq_type}}, r, error))
     return false;
   value = atoi(r.get("CurrentValue").c_str());
+  return true;
+}
+
+bool get_line_in_name(const std::string &ip, std::string &name, std::string *error) {
+  SoapResult r = soap_call(ip, Service::AUDIO_IN, "GetAudioInputAttributes", {}, INPUT_TIMEOUT_MS);
+  if (!r.ok) {
+    if (error != nullptr)
+      *error = "GetAudioInputAttributes: " + r.error;
+    return false;
+  }
+  name = r.get("CurrentName");
   return true;
 }
 
@@ -459,6 +472,22 @@ bool play_favorite(const std::string &ip, const std::string &coordinator_uuid, c
   if (!call(ip, Service::AV_TRANSPORT, "Seek", {{"InstanceID", "0"}, {"Unit", "TRACK_NR"}, {"Target", "1"}}, error))
     return false;
   return play(ip, error);
+}
+
+bool play_input(const std::string &ip, const std::string &uri, std::string *error) {
+  if (!call(ip, Service::AV_TRANSPORT, "SetAVTransportURI",
+            {{"InstanceID", "0"}, {"CurrentURI", uri}, {"CurrentURIMetaData", ""}}, error))
+    return false;
+  SoapResult r;
+  std::string why;
+  if (call(ip, Service::AV_TRANSPORT, "Play", {{"InstanceID", "0"}, {"Speed", "1"}}, r, &why))
+    return true;
+  // The sound of a TV starts by itself, so a speaker can refuse this while it is off.
+  if (r.upnp_error != 0 && classify_source(uri) == Source::TV)
+    return true;
+  if (error != nullptr)
+    *error = why;
+  return false;
 }
 
 bool snooze_alarm(const std::string &ip, const std::string &duration, std::string *error) {

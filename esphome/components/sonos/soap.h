@@ -19,6 +19,7 @@ enum class Service {
   ALARM_CLOCK,
   DEVICE_PROPERTIES,
   ZONE_GROUP_TOPOLOGY,
+  AUDIO_IN,  // only a speaker with a line-in has it
 };
 
 struct ServiceInfo {
