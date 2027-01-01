@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Make the install site for one release: the install page, the firmware
-files of the Panel and the Dial, and one manifest.json for both.
+"""Make the install site for one release: the install page, the quick start
+guide, the firmware files of the Panel and the Dial, and one manifest.json for both.
 
     make_site.py <Panel build dir> <Dial build dir> <out dir> <version> <release url>
 
@@ -21,7 +21,9 @@ import shutil
 import sys
 from pathlib import Path
 
-PAGE = Path(__file__).resolve().parents[2] / "install" / "index.html"
+INSTALL = Path(__file__).resolve().parents[2] / "install"
+# The install page, and the quick start guide for the Panel that it links to.
+PAGES = ("index.html", "quick-start.html")
 # File name, name for people, chip family, and the chip's number in the header
 # of a firmware image.
 DEVICES = (
@@ -47,7 +49,8 @@ def make_site(builds, out: Path, version: str, release_url: str) -> None:
         check(build / "firmware.ota.bin", family, chip)
 
     out.mkdir(parents=True, exist_ok=True)
-    shutil.copy(PAGE, out / "index.html")
+    for page in PAGES:
+        shutil.copy(INSTALL / page, out / page)
     entries = []
     for build, (file, name, family, _) in zip(builds, DEVICES):
         shutil.copy(build / "firmware.factory.bin", out / f"{file}.factory.bin")
