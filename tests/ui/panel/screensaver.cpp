@@ -432,25 +432,227 @@ UI_TEST(photos_and_an_alarm_that_the_user_stops) {
 
 // ---- The list ----
 
-// The addresses of the photos are good for about 2 hours.
-UI_TEST(photos_new_list_after_two_hours) {
+// An album as iCloud serves it: each list has new addresses, and they end
+// after a time. Photo i of each list has the color i, up to the number of
+// COLORS.
+class Album {
+ public:
+  Album(chip::WebServer &web, size_t n, uint32_t good_for) : good_for_(good_for) {
+    icloud::serve(web, {});
+    web.on(icloud::QUERY, [this, n](const WebRequest &) {
+      std::lock_guard<std::mutex> guard(this->lock_);
+      this->lists_.push_back(millis());
+      std::vector<std::string> urls;
+      for (size_t i = 0; i < n; i++)
+        urls.push_back(url(i, "list" + std::to_string(this->lists_.size()) + "-"));
+      return WebReply{.body = icloud::jpegs(urls)};
+    });
+    web.on("photos.example.com", [this](const WebRequest &r) {
+      std::lock_guard<std::mutex> guard(this->lock_);
+      const size_t list = std::stoul(r.url.substr(r.url.find("/list") + 5));
+      const size_t i = std::stoul(r.url.substr(r.url.rfind('-') + 1));
+      if (this->refuse_ || millis() - this->lists_[list - 1] >= this->good_for_) {
+        this->refused_++;
+        return WebReply{.status = this->status_};
+      }
+      this->shown_.push_back(i);
+      return WebReply{.type = "image/jpeg", .body = pictures::jpeg(48, 80, COLORS[i % COLORS.size()])};
+    });
+  }
+  int lists() { return this->get_([this] { return int(this->lists_.size()); }); }
+  int refused() { return this->get_([this] { return this->refused_; }); }
+  // The photos that went out, in their order.
+  std::vector<size_t> shown() { return this->get_([this] { return this->shown_; }); }
+  std::vector<uint32_t> times() { return this->get_([this] { return this->lists_; }); }
+  // From now on, whatever the age.
+  void refuse(int64_t status = EXPIRED) {
+    this->get_([&] { return this->refuse_ = true, this->status_ = status; });
+  }
+
+ private:
+  template<typename F> auto get_(F fn) -> decltype(fn()) {
+    std::lock_guard<std::mutex> guard(this->lock_);
+    return fn();
+  }
+  std::mutex lock_;
+  const uint32_t good_for_;
+  std::vector<uint32_t> lists_;
+  std::vector<size_t> shown_;
+  int refused_ = 0;
+  bool refuse_ = false;
+  int64_t status_ = EXPIRED;
+};
+
+constexpr uint32_t GOOD_FOR = 15 * MINUTE;
+
+// In steps, each long enough for the next photo. False if the photos were off at
+// the end of one.
+bool on_for(chip::WebServer &web, uint32_t ms, uint32_t step = 61 * SECOND) {
+  bool on = true;
+  for (uint32_t gone = 0; gone < ms; gone += step) {
+    pass(step);
+    const Photo p = at_rest(web) ? photo() : Photo{};
+    on = on && p.on && p.loaded && p.color >= 0;
+  }
+  return on;
+}
+
+UI_TEST(photos_for_three_hours) {
   chip::WebServer web;
-  serve(web, 2);
-  CHECK(album_ready() && web.count(icloud::RESOLVE) == 1);
-  pass(HOUR + 58 * MINUTE);
-  CHECK(photos_on() && web.count(icloud::RESOLVE) == 1);
-  CHECK(web.count("photos.example.com") == 2);
-  serve(web, 2, "b", 2);
-  pass(2 * MINUTE);
-  CHECK(t->until([&] { return web.count(icloud::QUERY) == 2 && web.idle(); }));
-  // The new addresses from here on.
-  const int old = web.count("photos.example.com/a");
-  CHECK(t->until([&] {
-    pass(61 * SECOND);
-    return web.count("photos.example.com/b") >= 2;
-  }));
-  CHECK(t->until([] { return photo().color >= 2; }));
-  CHECK(web.count("photos.example.com/a") <= old + 1 && web.count(icloud::RESOLVE) == 2);
+  Album album(web, 4, GOOD_FOR);
+  CHECK(album_ready() && open_photos(web));
+  const size_t before = album.shown().size();
+  CHECK(on_for(web, 3 * HOUR) && brightness() == 1.0f);
+  CHECK(album.refused() == 0);
+  // A new list about every 12 minutes, and a new photo each minute, also while
+  // the list changes.
+  CHECK(album.lists() >= 14 && album.lists() <= 16);
+  CHECK(album.shown().size() - before >= 160 && album.shown().size() - before <= 180);
+}
+
+// A list is too short to show all of them: the next one goes on where it ended.
+UI_TEST(photos_of_a_large_album_all_show) {
+  chip::WebServer web;
+  Album album(web, 30, GOOD_FOR);
+  CHECK(album_ready() && open_photos(web));
+  CHECK(on_for(web, 35 * MINUTE) && album.lists() >= 3);
+  const auto shown = album.shown();
+  CHECK(shown.size() >= 30);
+  if (shown.size() >= 30)
+    CHECK(std::set<size_t>(shown.begin(), shown.begin() + 30).size() == 30);
+}
+
+// The photo in RAM shows at once. No old address is tried before the new list.
+UI_TEST(photos_on_with_an_old_list) {
+  chip::WebServer web;
+  Album album(web, 3, GOOD_FOR);
+  set([](auto &v) { v.photos_after_s = 3600; });
+  CHECK(album_ready());
+  pass(HOUR - 10 * SECOND);
+  CHECK(!photos_on() && at_rest(web));
+  CHECK(album.lists() == 1 && album.shown().size() == 1);
+  std::atomic<bool> go{false};
+  web.on(icloud::RESOLVE, [&](const WebRequest &) {
+    t->until([&] { return go.load(); });
+    return WebReply{.body = icloud::resolved()};
+  });
+  pass(11 * SECOND);
+  CHECK(t->until([&] { return web.count(icloud::RESOLVE) == 2; }));
+  // The list is on its way: the screen has the first photo and goes on.
+  CHECK(photo().on && photo().color == int(album.shown()[0]));
+  t->set_time(1768470060 + 60);
+  CHECK(see("9:42") && album.shown().size() == 1 && album.refused() == 0);
+  go = true;
+  CHECK(t->until([&] { return album.lists() == 2; }) && at_rest(web));
+  // The next photo does not wait for its minute.
+  pass(SECOND);
+  CHECK(at_rest(web) && album.shown().size() == 2 && album.refused() == 0);
+  CHECK(photo().on && photo().color == int(album.shown()[1]));
+}
+
+// The first photo waits for the WiFi until its address is too old.
+UI_TEST(photos_first_one_with_an_old_address) {
+  chip::WebServer web;
+  Album album(web, 3, GOOD_FOR);
+  std::atomic<bool> go{false};
+  web.on(icloud::ZONE, [&](const WebRequest &) {
+    t->until([&] { return go.load(); });
+    return WebReply{.body = icloud::zone({icloud::post("post-1")})};
+  });
+  CHECK(panel::home());
+  set([](auto &v) { v.album_link = icloud::LINK; });
+  pass(21 * SECOND);
+  CHECK(t->until([&] { return web.count(icloud::ZONE) == 1; }));
+  t->on_main([] { chip::online = false; });
+  go = true;
+  CHECK(t->until([&] { return album.lists() == 1; }) && at_rest(web));
+  for (int i = 0; i < 20; i++)
+    pass(MINUTE);
+  t->on_main([] { chip::online = true; });
+  pass(SECOND);
+  CHECK(at_rest(web) && !photo().loaded);
+  for (int i = 0; i < 3; i++)
+    pass(10 * SECOND);
+  CHECK(at_rest(web));
+  pass(SECOND);
+  CHECK(at_rest(web) && photos_on() && photo().loaded && album.shown().size() >= 1);
+  CHECK(album.refused() == 0 && album.lists() == 2);
+}
+
+UI_TEST(photos_requests_in_an_hour) {
+  chip::WebServer web;
+  Album album(web, 3, GOOD_FOR);
+  set([](auto &v) { v.photos_after_s = 3600; });
+  CHECK(album_ready() && album.lists() == 1);
+  // Off: nothing. Somebody uses the Panel.
+  const int off = web.count("example.com") + web.count("icloud.com");
+  for (int i = 0; i < 6; i++) {
+    pass(10 * MINUTE);
+    touch();
+  }
+  CHECK(!photos_on() && web.count("example.com") + web.count("icloud.com") == off);
+  // And a list every 2 hours.
+  for (int i = 0; i < 7; i++) {
+    pass(10 * MINUTE);
+    touch();
+  }
+  CHECK(at_rest(web) && !photos_on() && album.lists() == 2 && album.shown().size() == 1);
+  // On: five lists and a photo each minute.
+  pass(HOUR + SECOND);
+  CHECK(photos_on() && at_rest(web));
+  const int lists = album.lists();
+  const size_t photos = album.shown().size();
+  CHECK(on_for(web, HOUR));
+  CHECK(album.lists() - lists >= 4 && album.lists() - lists <= 5);
+  CHECK(album.shown().size() - photos >= 50 && album.shown().size() - photos <= 60);
+}
+
+// One photo stays, so it needs no new address.
+UI_TEST(photos_only_one_needs_no_new_list) {
+  chip::WebServer web;
+  Album album(web, 1, GOOD_FOR);
+  CHECK(album_ready() && open_photos(web));
+  CHECK(on_for(web, HOUR) && album.lists() == 1 && album.shown().size() == 1);
+  CHECK(on_for(web, HOUR) && album.lists() == 2);
+}
+
+// iCloud makes the time shorter again.
+void addresses_end_after(uint32_t good_for) {
+  chip::WebServer web;
+  Album album(web, 4, good_for);
+  CHECK(album_ready() && open_photos(web));
+  CHECK(on_for(web, 40 * MINUTE, 20 * SECOND));
+  const auto times = album.times();
+  // Never more often than every 5 minutes, and soon after the end.
+  const uint32_t most = std::max(good_for, 5 * MINUTE) + 2 * MINUTE;
+  for (size_t i = 1; i < times.size(); i++)
+    CHECK(times[i] - times[i - 1] >= 5 * MINUTE && times[i] - times[i - 1] <= most);
+  CHECK(times.size() >= 40 * MINUTE / most);
+  // Five tries for each list at most.
+  CHECK(album.refused() > 0 && album.refused() <= 5 * int(times.size()));
+}
+
+UI_TEST(photos_addresses_that_end_after_8_minutes) { addresses_end_after(8 * MINUTE); }
+UI_TEST(photos_addresses_that_end_after_3_minutes) { addresses_end_after(3 * MINUTE); }
+
+// No new list: the photo stays for a while, then the screen dims.
+UI_TEST(photos_with_no_new_list) {
+  chip::WebServer web;
+  Album album(web, 3, GOOD_FOR);
+  CHECK(album_ready() && open_photos(web));
+  web.on(icloud::RESOLVE, {.status = 500});
+  CHECK(on_for(web, 20 * MINUTE) && album.refused() == 0);
+  for (int i = 0; i < 10; i++)
+    pass(MINUTE);
+  CHECK(!photos_on() && album.refused() == 0);
+  pass(5 * MINUTE);
+  CHECK(!photos_on() && brightness() < 0.5f);
+  // They come back with the next list.
+  web.on(icloud::RESOLVE, {.body = icloud::resolved()});
+  for (int i = 0; i < 17; i++)
+    pass(MINUTE);
+  CHECK(at_rest(web) && album.lists() == 2 && photos_on());
+  CHECK(on_for(web, 30 * MINUTE) && album.refused() == 0);
 }
 
 UI_TEST(photos_list_waits_for_wifi) {
@@ -568,7 +770,7 @@ UI_TEST(photos_end_after_five_bad_ones) {
   serve(web, 2);
   CHECK(album_ready() && open_photos(web));
   CHECK(web.count("photos.example.com") == 2);
-  web.on("photos.example.com", {.status = EXPIRED});
+  web.on("photos.example.com", {.status = 404});
   pass(61 * SECOND);
   for (int bad = 1; bad < 5; bad++) {
     CHECK(photos_on() && web.count("photos.example.com") == 2 + bad);
@@ -586,31 +788,44 @@ UI_TEST(photos_end_after_five_bad_ones) {
   CHECK(t->until([] { return photo().color >= 2; }));
 }
 
-// Old addresses that fail: a new list before the 2 hours are over.
-UI_TEST(photos_new_list_for_old_addresses) {
-  chip::WebServer web;
-  serve(web, 2);
-  CHECK(album_ready() && open_photos(web));
-  CHECK(web.count("photos.example.com") == 2);
-  web.on("photos.example.com/a", {.status = EXPIRED});
-  // Two failures in the first 90 minutes: the list stays.
-  pass(61 * SECOND);
-  pass(4 * SECOND);
-  CHECK(web.count("photos.example.com") == 4 && web.count(icloud::RESOLVE) == 1);
-  web.on(url(0), {.type = "image/jpeg", .body = pictures::jpeg(48, 80, COLORS[0])});
-  web.on(url(1), {.type = "image/jpeg", .body = pictures::jpeg(48, 80, COLORS[1])});
-  pass(4 * SECOND);  // a good one: the count starts again
-  CHECK(web.count("photos.example.com") == 5 && at_rest(web));
-  serve(web, 2, "b", 2);
-  web.on("photos.example.com/a", {.status = EXPIRED});
-  pass(95 * MINUTE);
-  CHECK(web.count("photos.example.com/a") == 6 && web.count(icloud::RESOLVE) == 1);
-  pass(4 * SECOND);
-  CHECK(t->until([&] { return web.count(icloud::RESOLVE) == 2; }));
-  CHECK(t->until([&] {
+// Two in a row that iCloud refuses: a new list. If that one gives no photo
+// either, the screen dims, and it does not ask again before the 2 hours are over.
+UI_TEST(photos_end_if_icloud_refuses_all) {
+  for (int64_t status : {EXPIRED, int64_t(403)}) {
+    chip::WebServer web;
+    Album album(web, 4, GOOD_FOR);
+    set([](auto &v) { v.album_link.clear(); });
+    CHECK(t->until([] { return !photo().loaded; }));
+    CHECK(album_ready() && open_photos(web) && on_for(web, 5 * MINUTE));
+    CHECK(album.lists() == 1);
+    album.refuse(status);
+    pass(61 * SECOND);
+    CHECK(at_rest(web) && album.refused() == 1 && album.lists() == 1);
     pass(4 * SECOND);
-    return photo().color >= 2;
-  }));
+    CHECK(t->until([&] { return album.lists() == 2; }) && at_rest(web) && photos_on());
+    for (int i = 0; i < 10; i++)
+      pass(4 * SECOND);
+    CHECK(!photos_on() && album.refused() == 7);
+    for (int i = 0; i < 11; i++)
+      pass(10 * MINUTE);
+    CHECK(!photos_on() && brightness() < 0.5f && album.refused() == 7 && album.lists() == 2);
+    // The next list: five tries, and that is all.
+    for (int i = 0; i < 20; i++)
+      pass(MINUTE);
+    CHECK(!photos_on() && album.refused() == 12 && album.lists() == 3);
+  }
+}
+
+// An error of the server says nothing about the age of the list.
+UI_TEST(photos_keep_the_list_after_other_errors) {
+  chip::WebServer web;
+  Album album(web, 4, GOOD_FOR);
+  CHECK(album_ready() && open_photos(web) && on_for(web, 5 * MINUTE));
+  album.refuse(500);
+  pass(61 * SECOND);
+  for (int i = 0; i < 6; i++)
+    pass(4 * SECOND);
+  CHECK(!photos_on() && album.refused() == 5 && album.lists() == 1);
 }
 
 // ---- Another link ----

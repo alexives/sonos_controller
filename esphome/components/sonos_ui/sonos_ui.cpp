@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
 
 #include <esp_heap_caps.h>
 #ifdef USE_SONOS_UI_DEBUG
@@ -41,6 +42,12 @@ static const int SNOOZE_MINUTES = 9;
 static const uint32_t FAV_ART_RETRY_MS = 60 * 60 * 1000;
 static const uint32_t MEMORY_RETRY_MS = 60 * 1000;  // a picture that had no RAM
 static const uint32_t TASK_RETRY_MS = 5 * 1000;
+static const uint32_t PHOTO_EVERY_MS = 60 * 1000;
+// The addresses of the photos end 15 minutes after iCloud gave them.
+static const uint32_t LIST_EVERY_MS = 12 * 60 * 1000;      // while photos load
+static const uint32_t LIST_GOOD_MS = 14 * 60 * 1000;       // no address is used after that
+static const uint32_t LIST_AGAIN_MS = 5 * 60 * 1000;       // the same as LIST_EVERY_MS, if they ended before their time
+static const uint32_t ALBUM_EVERY_MS = 2 * 60 * 60 * 1000;  // while no photos load
 static const uint32_t PICTURE_MS = 120 * 1000, FAV_ART_MS = 30 * 1000;  // the most that one may take
 static const size_t FAV_ART_SLOTS = 70;
 
@@ -869,6 +876,11 @@ void SonosUi::start_picture_(uint32_t now) {
   if (this->loader_.busy() || (this->no_task_at_ != 0 && now - this->no_task_at_ < TASK_RETRY_MS))
     return;
   this->no_task_at_ = 0;
+  // It waited too long, for the WiFi or for memory.
+  if (!this->photo_wanted_.empty() && !this->list_good_()) {
+    this->photo_wanted_.clear();
+    this->last_photo_ = 0;  // another one as soon as there is a new list
+  }
   if (this->art_wanted_ && (this->art_at_ == 0 || (int32_t) (now - this->art_at_) >= 0)) {
     if (this->start_(PictureJob::HOME_ART, this->art_, this->art_url_, PICTURE_MS))
       this->art_wanted_ = false;
@@ -946,6 +958,9 @@ void SonosUi::photo_done_(PictureResult result) {
   this->photo_wanted_.clear();
   if (result == PictureResult::LOADED) {
     this->photo_errors_ = 0;
+    this->photos_refused_ = 0;
+    this->list_gave_photo_ = true;
+    this->list_ended_ = false;
     this->album_broken_ = false;
     this->photo_shown_ = true;
     lv_image_set_src(this->saver_img_, this->photo_.get_lv_image_dsc());
@@ -959,12 +974,16 @@ void SonosUi::photo_done_(PictureResult result) {
   // No URL in the log: photo links open the album's photos.
   ESP_LOGW(TAG, "Photo download failed: %s", this->loader_.error().c_str());
   ++this->photo_errors_;
-  // Photo URLs expire after about 2 hours: an old list is read again
-  // after two failures in a row.
-  if (this->photo_errors_ >= 2 && millis() - this->last_album_ > 90 * 60 * 1000)
-    this->album_asked_ = false;
-  // An album whose photos do not load: no screensaver, the screen dims.
-  if (this->photo_errors_ >= 5 && !this->album_broken_) {
+  // iCloud says 410 for an address that is too old. After two in a row the
+  // list is read again, also before its time. Not for a new list that gave no
+  // photo yet: another one would not help.
+  const bool refused = this->loader_.error() == "HTTP 410" || this->loader_.error() == "HTTP 403";
+  this->photos_refused_ = refused ? this->photos_refused_ + 1 : 0;
+  if (this->photos_refused_ >= 2 && (this->list_gave_photo_ || millis() - this->list_at_ > LIST_AGAIN_MS))
+    this->list_ended_ = true;
+  // An album whose photos do not load: no screensaver, the screen dims. If
+  // only the list ended, the photo stays until the next list.
+  if (this->photo_errors_ >= 5 && !this->album_broken_ && !this->list_ended_) {
     ESP_LOGW(TAG, "Photo album: 5 photos in a row did not load; no screensaver until the next listing");
     this->album_broken_ = true;
     this->close_saver_();
@@ -1749,9 +1768,6 @@ void SonosUi::place_fav_art_() {
 
 // ---------------------------------------------------------------- screensaver
 
-static const uint32_t PHOTO_EVERY_MS = 60 * 1000;
-static const uint32_t ALBUM_EVERY_MS = 2 * 60 * 60 * 1000;  // photo URLs last about 2 h
-
 bool SonosUi::saver_ready_() const {
   // Only an album that gave a photo: an empty or broken album leaves the
   // screen to dim as with no link.
@@ -1759,8 +1775,18 @@ bool SonosUi::saver_ready_() const {
          this->photo_shown_ && !this->album_broken_;
 }
 
-// Lists the album in its own task: at start, every 2 hours, after a new
-// link, and after photo downloads fail.
+// More photos load now or soon, so their addresses must be good. A single
+// photo stays as it is.
+bool SonosUi::photos_needed_() const {
+  return !this->album_broken_ && (this->saver_on_ || !this->photo_shown_) &&
+         this->photo_urls_.size() > (this->photo_shown_ ? 1u : 0u);
+}
+
+bool SonosUi::list_good_() const { return this->saver_test_ || millis() - this->list_at_ < LIST_GOOD_MS; }
+
+// Lists the album in its own task: at start, every 12 minutes while the photos
+// show, every 2 hours while they do not, after a new link, and after photo
+// downloads fail.
 void SonosUi::check_album_(uint32_t now) {
   if (this->settings_ == nullptr || this->saver_test_)
     return;
@@ -1772,6 +1798,9 @@ void SonosUi::check_album_(uint32_t now) {
     this->drop_photo_();
     this->album_broken_ = false;
     this->photo_errors_ = 0;
+    this->photos_refused_ = 0;
+    this->list_ended_ = false;
+    this->album_wait_ms_ = 0;
     this->album_retry_ms_ = 60000;
     this->album_asked_ = false;
     if (this->saver_on_)
@@ -1788,31 +1817,51 @@ void SonosUi::check_album_(uint32_t now) {
     } else if (!error.empty() || urls.empty()) {
       ESP_LOGW(TAG, "Photo album: %s; again in %u min", error.empty() ? "no photos" : error.c_str(),
                (unsigned) (this->album_retry_ms_ / 60000));
-      // Again soon, not in 2 hours (a TLS handshake can fail for want of
-      // memory just after a boot), but less often while it keeps failing.
-      this->last_album_ = now - ALBUM_EVERY_MS + this->album_retry_ms_;
+      // Again soon (a TLS handshake can fail for want of memory just after a
+      // boot), but less often while it keeps failing.
+      this->last_album_ = now;
+      this->album_wait_ms_ = this->album_retry_ms_;
       this->album_retry_ms_ = std::min<uint32_t>(this->album_retry_ms_ * 2, ALBUM_EVERY_MS);
+      // The fifth in a row, 15 minutes after the first: the addresses ended,
+      // and the same photo must not stay for hours.
+      if (this->album_wait_ms_ >= 16 * 60 * 1000 && this->photo_urls_.size() > 1 && !this->album_broken_) {
+        ESP_LOGW(TAG, "Photo album: no new list; no screensaver until the next listing");
+        this->album_broken_ = true;
+        this->close_saver_();
+      }
     }
     if (!urls.empty() && h != 0) {
-      // Shuffled, so each photo shows once a round.
+      // Shuffled, so each photo shows once a round. A list is too short for a
+      // round of a large album: the next one goes on in the same order.
+      if (urls.size() != this->photo_urls_.size() || this->photo_index_ >= urls.size()) {
+        this->photo_seed_ = random_uint32();
+        this->photo_index_ = 0;
+      }
+      std::minstd_rand random(this->photo_seed_);
       for (size_t i = urls.size() - 1; i > 0; i--)
-        std::swap(urls[i], urls[random_uint32() % (i + 1)]);
+        std::swap(urls[i], urls[random() % (i + 1)]);
       this->photo_urls_.swap(urls);
-      this->photo_index_ = 0;
+      this->last_album_ = this->list_at_ = now;
       this->photo_errors_ = 0;
+      this->photos_refused_ = 0;
+      this->list_gave_photo_ = false;
+      this->list_ended_ = false;
+      this->album_wait_ms_ = 0;
       this->album_retry_ms_ = 60000;
       this->album_broken_ = false;
       ESP_LOGI(TAG, "Photo album: %u photos", (unsigned) this->photo_urls_.size());
     }
   }
-  bool due = !this->album_asked_ || now - this->last_album_ > ALBUM_EVERY_MS;
+  uint32_t wait = this->album_wait_ms_;
+  if (wait == 0)
+    wait = !this->photos_needed_() ? ALBUM_EVERY_MS : this->list_ended_ ? LIST_AGAIN_MS : LIST_EVERY_MS;
+  bool due = !this->album_asked_ || now - this->last_album_ > wait;
   // The album waits 20 s after WiFi comes up: the speakers come first, and
   // the TLS handshakes of a fetch slow the first screens (kitchen panel).
   // Signed: net_since_ is now | 1, which can be 1 ms ahead.
   bool settled = this->net_since_ != 0 && (int32_t) (now - this->net_since_) > 20000;
-  if (h != 0 && !this->album_busy_ && due && settled && !this->loader_.busy()) {
+  if (h != 0 && !this->album_busy_ && !this->album_.busy() && due && settled && !this->loader_.busy()) {
     this->album_asked_ = true;
-    this->last_album_ = now;
     ESP_LOGI(TAG, "Photo album: listing (WiFi up %u s, internal DMA RAM free %u, largest %u)",
              (unsigned) ((int32_t) (now - this->net_since_) / 1000),
              (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
@@ -1823,17 +1872,24 @@ void SonosUi::check_album_(uint32_t now) {
   }
 }
 
-void SonosUi::next_photo_() {
+// False if none can load now.
+bool SonosUi::next_photo_() {
+  if (!this->photo_wanted_.empty())
+    return true;
   // One TLS connection at a time: two run out of internal DMA memory.
-  if (this->photo_urls_.empty() || !this->photo_wanted_.empty() || this->album_busy_)
-    return;
+  if (this->photo_urls_.empty() || this->album_busy_)
+    return false;
+  // The photo that shows stays until there are new addresses.
+  if (!this->list_good_() || (this->list_ended_ && this->photo_errors_ >= 5))
+    return false;
   // One photo that already shows: no need to load it again each minute.
   if (this->photo_urls_.size() == 1 && this->photo_shown_)
-    return;
+    return false;
   if (this->photo_index_ >= this->photo_urls_.size())
     this->photo_index_ = 0;
   const PString &url = this->photo_urls_[this->photo_index_++];
   this->photo_wanted_.assign(url.c_str(), url.size());
+  return true;
 }
 
 void SonosUi::open_saver_() {
@@ -1864,8 +1920,8 @@ void SonosUi::check_saver_(const State &s, uint32_t now) {
   // that gives none never shows a black screen.
   if (!this->saver_on_ && !this->photo_shown_ && !this->album_broken_ && !this->photo_urls_.empty() &&
       (this->last_photo_ == 0 || now - this->last_photo_ > PHOTO_EVERY_MS)) {
-    this->last_photo_ = now;
-    this->next_photo_();
+    if (this->next_photo_())
+      this->last_photo_ = now;
   }
   if (!this->saver_on_) {
     if (!this->saver_ready_() || !this->alarm_coord_.empty() || this->page_now_ == SETUP)
@@ -1876,8 +1932,8 @@ void SonosUi::check_saver_(const State &s, uint32_t now) {
     this->open_saver_();
   }
   if (this->last_photo_ == 0 || now - this->last_photo_ > PHOTO_EVERY_MS) {
-    this->last_photo_ = now;
-    this->next_photo_();
+    if (this->next_photo_())
+      this->last_photo_ = now;
   }
   // Clock and what plays in the selected room.
   if (this->time_ != nullptr && this->time_->now().is_valid()) {

@@ -108,7 +108,9 @@ class SonosUi : public Component {
   void check_saver_(const sonos_core::State &s, uint32_t now);
   void open_saver_();
   void close_saver_();
-  void next_photo_();
+  bool next_photo_();
+  bool photos_needed_() const;
+  bool list_good_() const;
   bool saver_ready_() const;
   void start_picture_(uint32_t now);
   int next_fav_art_() const;
@@ -156,13 +158,19 @@ class SonosUi : public Component {
   AlbumFetcher album_;
   PStringList photo_urls_;
   size_t photo_index_{0};
+  uint32_t photo_seed_{0};      // the order of the photos comes from it
   uint32_t album_hash_{0};      // hash of the album link in use, 0 = none
   uint32_t album_fetch_hash_{0};  // the same for the list that is on its way
   bool album_busy_{false}, album_asked_{false};
-  uint32_t last_album_{0}, last_photo_{0};
-  uint32_t album_retry_ms_{60000};  // wait after a failed listing: 1 min, doubling to 2 h
+  uint32_t last_album_{0}, last_photo_{0};  // when the last listing ended, when the last photo was chosen
+  uint32_t list_at_{0};             // when photo_urls_ came
+  uint32_t album_wait_ms_{0};       // wait after a failed listing, 0 = the last one was good
+  uint32_t album_retry_ms_{60000};  // the next album_wait_ms_: 1 min, doubling to 2 h
   int photo_errors_{0};        // failed photos in a row
-  bool album_broken_{false};   // 5 photos in a row failed: no screensaver until the next listing
+  int photos_refused_{0};      // the same, only those with an address that is too old
+  bool list_gave_photo_{false};  // a photo of this list did load
+  bool list_ended_{false};     // its addresses ended before their time
+  bool album_broken_{false};   // 5 photos or listings in a row failed: no screensaver until the next good listing
   bool photo_shown_{false};     // a photo is in the image
   bool saver_on_{false};
   bool saver_test_{false};      // development: /ui?photo=<url> in place of the album
