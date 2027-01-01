@@ -350,9 +350,13 @@ struct Rig {
     until([this](const State &) { return net.idle(); });
     step();
   }
+  // With the questions for the inputs, one for each speaker after the start:
+  // else they come between the requests of a test.
   void boot() {
     step();
     settle();
+    for (int i = 0; i < 400 && ControllerTest::asks_inputs(ctl); i++)
+      one();
     changes.clear();
   }
   void advance(int64_t ms) { g_now += ms; }
@@ -4632,7 +4636,10 @@ void test_poll_and_probes() {
   r.net.with(member, [&](fake::Speaker &s) { s.coordinator = r.uuids[39]; });
   r.answer_ms = 50;
   r.silence_ms = 4000;
-  r.boot();
+  // Not boot(): each room gets a probe in about 125 s here, so how many fit in
+  // the 200 s below depends on when they begin.
+  r.step();
+  r.settle();
   CHECK(r.ctl.event_port() == 0 && r.ctl.subscription_count() == 0);
   std::vector<int> probes;
   for (const auto &u : r.uuids)

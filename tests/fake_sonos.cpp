@@ -258,6 +258,7 @@ void Network::with(const std::string &uuid, const std::function<void(Speaker &)>
   {
     std::lock_guard<std::mutex> g(this->lock_);
     fn(this->speakers_.at(uuid));
+    this->houses_[this->speakers_.at(uuid).household];  // it can be in a new one, and still gets requests
   }
   this->wake_.notify_all();
 }
