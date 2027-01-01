@@ -1,4 +1,9 @@
 // The Panel's home screen, without its volume (volume.cpp).
+#include <cstdlib>
+#include <functional>
+
+#include "esphome/components/lvgl/lvgl_esphome.h"
+
 #include "speakers.h"
 
 using namespace panel;
@@ -77,6 +82,55 @@ UI_TEST(home_says_when_a_command_fails) {
   CHECK(tap(PAUSE));
   CHECK(t->until([] { return t->shown_part("Did not work: ") == 1; }));
   CHECK(t->shown(PAUSE) == 1 && t->net.get(K).state == "PLAYING");
+}
+
+// Where the message on top of the page is.
+bool message(const std::string &start, lv_area_t &at) {
+  bool found = false;
+  t->on_main([&] {
+    lv_obj_update_layout(lv_layer_top());
+    std::function<void(lv_obj_t *)> look = [&](lv_obj_t *o) {
+      if (lv_obj_check_type(o, &lv_label_class) && lv_obj_is_visible(o) &&
+          std::string(lv_label_get_text(o)).rfind(start, 0) == 0) {
+        lv_obj_get_coords(lv_obj_get_parent(o), &at);
+        found = true;
+      }
+      for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++)
+        look(lv_obj_get_child(o, i));
+    };
+    look(lv_layer_top());
+  });
+  return found;
+}
+
+void office_has_fixed_volume() {
+  t->net.with(O, [](fake::Speaker &s) { s.fixed = true; });
+}
+
+// A long room name does not move the start of the message off the screen.
+UI_TEST_WITH_START(home_long_message_shows_its_start, office_has_fixed_volume) {
+  CHECK(panel::home());
+  t->net.rename(O, "The office at the far end of the house, above the garage");
+  CHECK(t->until([] {
+    const auto s = t->sonos()->controller().snapshot();
+    const auto *r = s.room(O);
+    return r != nullptr && r->label.size() > 40 && r->fixed_volume;
+  }));
+  t->on_main([] { t->sonos()->controller().set_room_volume(O, 20); });
+  lv_area_t at{};
+  CHECK(t->until([&] { return message("Did not work: The office", at); }));
+  CHECK(at.x1 >= 8 && at.x2 <= 471);
+  CHECK(at.y2 - at.y1 < 60);  // one line
+  t->picture("long_message");
+}
+
+// A short one is no wider than its text.
+UI_TEST(home_short_message) {
+  CHECK(panel::home() && panel::tap("Favorites") && panel::tap("News radio"));
+  lv_area_t at{};
+  CHECK(t->until([&] { return message("Playing News radio", at); }));
+  CHECK(at.x2 - at.x1 > 120 && at.x2 - at.x1 < 240);
+  CHECK(std::abs((at.x1 + at.x2) / 2 - 240) <= 1);
 }
 
 // A stream cannot pause: the button stops it.

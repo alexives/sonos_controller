@@ -181,6 +181,9 @@ static lv_obj_t *text(lv_obj_t *parent, const lv_font_t *f, uint32_t color, cons
   return l;
 }
 
+// The widest text of a message: the screen, less the edge of its box and 16 on each side.
+static constexpr int TOAST_WIDTH = 404;
+
 // One line with a fixed width that ends in "…" when too long.
 static lv_obj_t *text_w(lv_obj_t *parent, const lv_font_t *f, uint32_t color, int width, const char *s = "") {
   lv_obj_t *l = text(parent, f, color, s);
@@ -800,7 +803,7 @@ void SonosUi::build_overlay_() {
 
   this->toast_box_ = box(top, LV_SIZE_CONTENT, LV_SIZE_CONTENT, WHITE, 24);
   pad(this->toast_box_, 12, 22, 12, 22);
-  this->toast_text_ = text(this->toast_box_, this->f_("f18s"), BG, "");
+  this->toast_text_ = text_w(this->toast_box_, this->f_("f18s"), BG, TOAST_WIDTH);
   lv_obj_align(this->toast_box_, LV_ALIGN_BOTTOM_MID, 0, -100);
   show(this->toast_box_, false);
 }
@@ -839,6 +842,10 @@ std::string SonosUi::group_name_(const State &s, const GroupState &g) const {
 }
 
 void SonosUi::toast_(const std::string &t) {
+  // As wide as the text, but never wider than the screen: the start always shows.
+  lv_point_t size;
+  lv_text_get_size(&size, t.c_str(), this->f_("f18s"), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  lv_obj_set_width(this->toast_text_, std::min<int>(size.x, TOAST_WIDTH));
   set_text(this->toast_text_, t);
   show(this->toast_box_, true);
   lv_obj_move_foreground(this->toast_box_);
