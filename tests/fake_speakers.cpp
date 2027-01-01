@@ -2,7 +2,7 @@
 // test build (esphome/dial-fake.yaml, panel-fake.yaml). No test runs it by itself.
 //
 //   fake_speakers <address of this computer> [players in each household] [ms before each reply]
-//                [households]
+//                [households] [1: each player has a line-in and a TV]
 //
 // The player 10.0.<household>.<player> listens on port 20000 + 100 *
 // (household - 1) + player. Port 20000 takes commands, for example with curl:
@@ -45,12 +45,13 @@
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: fake_speakers <address of this computer> [players] [ms before each reply] [households]\n");
+    fprintf(stderr, "usage: fake_speakers <address of this computer> [players] [ms before each reply] [households] [inputs]\n");
     return 2;
   }
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const int players = argc > 2 ? atoi(argv[2]) : 32;
   const int households = argc > 4 ? atoi(argv[4]) : 2;
+  const bool inputs = argc > 5 && atoi(argv[5]) != 0;
   fake::Network net;
   net.options.listen_host = argv[1];
   net.options.full_topology = net.options.parallel_events = true;
@@ -66,6 +67,9 @@ int main(int argc, char **argv) {
       s.port = static_cast<uint16_t>(20000 + 100 * house + player);
       list += s.ip + " " + s.uuid + "\n";
       s.boot_seq = static_cast<int>(::time(nullptr));  // new in each run: the speakers restarted
+      s.line_in = s.tv = inputs;
+      if (inputs)
+        s.input_name = "Turntable " + std::to_string(i + 1);
     });
   }
   uint16_t port = 20000;
@@ -82,7 +86,7 @@ int main(int argc, char **argv) {
     net.with(uuid, [&](fake::Speaker &s) {
       for (const auto &c : s.calls) {
         bool read = false;
-        for (const char *start : {"Get", "Browse", "List", "SUBSCRIBE", "UNSUBSCRIBE"})
+        for (const char *start : {"Get", "Browse", "List", "SUBSCRIBE", "UNSUBSCRIBE", "description"})
           read = read || c.rfind(start, 0) == 0;
         if (!read)
           out += " " + c;
@@ -119,7 +123,7 @@ int main(int argc, char **argv) {
                "new subscriptions in %lld ms; now %zu of %d subscriptions, %s\n",
                s.requests, s.events, s.lost, s.resent, static_cast<long long>(s.longest_event_ms), s.largest_event,
                static_cast<long long>(s.last_subscribe_ms - s.first_subscribe_ms), net.subscriptions(),
-               households * (3 * players + 3), net.idle() ? "idle" : "events wait");
+               households * ((inputs ? 4 : 3) * players + 3), net.idle() ? "idle" : "events wait");
       body = out;
     } else if (path == "GET /each" || path == "GET /all") {
       const size_t next = song ^= 1;

@@ -134,7 +134,7 @@ build/asan/fake_speakers: build/asan/fake_speakers.o build/asan/fake_sonos.o
 fake: FAKE_HOST = $(or $(HOST),$(shell ipconfig getifaddr en0 2>/dev/null))
 fake: build/asan/fake_speakers
 	@test -n "$(FAKE_HOST)" || { echo "no address on en0: give HOST=<address of this computer>"; exit 1; }
-	./build/asan/fake_speakers "$(FAKE_HOST)" $(PLAYERS) $(DELAY) $(HOUSEHOLDS)
+	./build/asan/fake_speakers "$(FAKE_HOST)" $(PLAYERS) $(DELAY) $(HOUSEHOLDS) $(INPUTS)
 
 scale: build/asan/test_scale
 	./build/asan/test_scale $(SCALE)
