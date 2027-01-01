@@ -392,11 +392,18 @@ void Controller::step() {
   } observe(this);
   bool cut_off = this->paused_;
   if (this->hold_) {
+    const int64_t from = now_ms();
     this->held_ = true;
     while (this->hold_)
       usleep(20000);
     this->held_ = false;
     cut_off = true;
+    // Nobody could be heard in that time. It only leaves the silence of a room
+    // out for that long: holds that come often must not hide that it is gone.
+    const int64_t held = now_ms() - from;
+    this->silence_from_ += held;
+    for (auto &seen : this->last_seen_)
+      seen.second += held;
   }
   if (!this->started_)
     this->start();

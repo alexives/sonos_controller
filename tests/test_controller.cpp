@@ -140,6 +140,7 @@ struct ControllerTest {
     return measure([&] { c.rebuild_layout_(); });
   }
   static bool fits(Controller &c, const std::string &household, const Topology &t) { return c.layout_fits_(household, t); }
+  static bool hold_asked(Controller &c) { return c.hold_; }
   static size_t known_players(Controller &c) { return c.household_of_uuid_.size(); }
 };
 }  // namespace sonos_core
@@ -1572,6 +1573,34 @@ void test_gap_in_steps() {
   r.boot();
   r.advance(275000);
   r.ctl.no_network();
+  for (int i = 0; i < 8; i++)
+    r.step();
+  for (const auto &room : r.ctl.snapshot().rooms)
+    CHECK(room.online);
+  CHECK(!r.logged("offline"));
+  // One that is gone is still found.
+  r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
+  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+}
+
+// An install of new firmware held the worker for longer than a room can be
+// silent, and the renewals are due after it: nobody was asked yet.
+void test_long_hold() {
+  Rig r;
+  r.boot();
+  r.to_renewals();
+  std::atomic<bool> done{false};
+  std::thread other([&] {
+    CHECK(r.ctl.hold(true));
+    r.advance(300000);
+    r.ctl.hold(false);
+    done = true;
+  });
+  while (!ControllerTest::hold_asked(r.ctl))  // no step before it: that would do the renewals
+    std::this_thread::yield();
+  while (!done)
+    r.ctl.step();
+  other.join();
   for (int i = 0; i < 8; i++)
     r.step();
   for (const auto &room : r.ctl.snapshot().rooms)
@@ -4373,6 +4402,7 @@ const Test TESTS[] = {
     {"dead_subscriptions", test_dead_subscriptions},
     {"dead_leaves_group", test_dead_leaves_group},
     {"gap_in_steps", test_gap_in_steps},
+    {"long_hold", test_long_hold},
     {"gap_forgets_failure", test_gap_forgets_failure},
     {"offline_turns", test_offline_turns},
     {"slow_start", test_slow_start},
