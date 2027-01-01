@@ -42,6 +42,8 @@ input[type=checkbox]{width:24px;height:24px;flex:none;accent-color:#6FE3B5}
 label.f{display:flex;flex-direction:column;gap:6px;font-size:15px;font-weight:500;color:#AEB6D9}
 label.c{display:flex;align-items:center;justify-content:space-between;min-height:44px;font-size:17px;font-weight:600}
 select,input[type=password],input[type=time]{height:44px;border-radius:12px;border:0;padding:0 12px;font:inherit;font-size:17px;background:#26306A;color:#fff;width:100%}
+input[type=time]{-webkit-appearance:none;appearance:none;min-width:0}input[type=time]::-webkit-date-and-time-value{text-align:left}
+.note:empty{display:none}
 button{height:48px;border-radius:24px;border:0;background:#fff;color:#1C1E4A;font:inherit;font-size:17px;font-weight:600}
 button:disabled{opacity:.6}
 button.small{height:36px;border-radius:18px;padding:0 14px;font-size:15px;flex:none;background:#26306A;color:#fff}
