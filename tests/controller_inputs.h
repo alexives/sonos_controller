@@ -106,7 +106,7 @@ void test_inputs_play() {
   boot_inputs(r);
   since(r, K);
   r.ctl.play_favorite(K, LINE_IN + D);
-  CHECK(r.until([](const State &s) { return s.group(K)->source == Source::LINE_IN && s.group(K)->play_state == PlayState::PLAYING; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).source == Source::LINE_IN && known(s.group(K)).play_state == PlayState::PLAYING; }));
   const auto calls = since(r, K);
   CHECK(count_of(calls, "SetAVTransportURI") == 1 && count_of(calls, "Play") == 1);
   CHECK(count_of(calls, "RemoveAllTracksFromQueue") + count_of(calls, "AddURIToQueue") + count_of(calls, "Seek") == 0);
@@ -117,15 +117,15 @@ void test_inputs_play() {
   CHECK(r.group(D).playing_favorite.empty());
   r.changes.clear();
   r.net.name_input(D, "Record player");
-  CHECK(r.until([](const State &s) { return s.group(K)->station == "Record player"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).station == "Record player"; }));
   CHECK(r.changed(Change::GROUP, K) && !r.changed(Change::GROUP, L));
 
   r.ctl.play_favorite(L, TV + L + ":spdif");
-  CHECK(r.until([](const State &s) { return s.group(L)->source == Source::TV; }));
+  CHECK(r.until([](const State &s) { return known(s.group(L)).source == Source::TV; }));
   CHECK(r.group(L).playing_favorite == TV + L + ":spdif" && r.group(L).station.empty());
   // A favorite after it.
   r.ctl.play_favorite(K, "FV:2/1");
-  CHECK(r.until([](const State &s) { return s.group(K)->playing_favorite == "FV:2/1"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).playing_favorite == "FV:2/1"; }));
 }
 
 void test_inputs_play_refused() {
@@ -177,7 +177,7 @@ void test_inputs_same_as_favorite() {
   boot_inputs(r);
   CHECK(titles(r, K) == (Labels{"Living & Dining"}));
   r.ctl.play_favorite(K, "FV:2/1");
-  CHECK(r.until([](const State &s) { return s.group(K)->source == Source::LINE_IN; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).source == Source::LINE_IN; }));
   CHECK(r.group(K).playing_favorite == "FV:2/1" && r.net.get(K).queue.size() == 2);
 }
 

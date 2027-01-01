@@ -610,7 +610,7 @@ void test_systems_speaker_replaced() {
   r.settle();
   CHECK(ControllerTest::list_speaker(r.ctl, HA) == "10.0.1.2");
   r.net.rename(A2, "Hall");
-  CHECK(r.until([](const State &s) { return s.room(A2)->label == "Hall"; }));
+  CHECK(r.until([](const State &s) { return known(s.room(A2)).label == "Hall"; }));
 }
 
 // Four speakers of a system are saved. One that has no power stays saved, and

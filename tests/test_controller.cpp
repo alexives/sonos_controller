@@ -220,6 +220,14 @@ struct TwoHouseholds {
   int players;  // in each
 };
 
+// A room or group that must be there: without this, a test that finds none ends the
+// program, and the other tests do not run.
+template<typename T> const T &known(const T *there) {
+  static const T none{};
+  CHECK(there != nullptr);
+  return there != nullptr ? *there : none;
+}
+
 struct Rig {
   fake::Network net;
   Controller ctl;
@@ -508,22 +516,22 @@ void test_transport() {
   Rig r;
   r.boot();
   r.ctl.pause(K);
-  CHECK(r.until([](const State &s) { return s.group(K)->play_state == PlayState::PAUSED; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).play_state == PlayState::PAUSED; }));
   CHECK(r.net.get(K).state == "PAUSED_PLAYBACK" && r.changed(Change::GROUP, K));
   r.ctl.play(K);
-  CHECK(r.until([](const State &s) { return s.group(K)->play_state == PlayState::PLAYING; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).play_state == PlayState::PLAYING; }));
   r.ctl.next(K);
-  CHECK(r.until([](const State &s) { return s.group(K)->title == "Second & last"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).title == "Second & last"; }));
   CHECK(!r.group(K).actions.next && r.group(K).actions.previous);
   r.ctl.previous(K);
-  CHECK(r.until([](const State &s) { return s.group(K)->title == "First"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).title == "First"; }));
   r.ctl.set_play_mode(K, true, Repeat::ALL);
-  CHECK(r.until([](const State &s) { return s.group(K)->shuffle && s.group(K)->repeat == Repeat::ALL; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).shuffle && known(s.group(K)).repeat == Repeat::ALL; }));
   CHECK(r.net.get(K).play_mode == "SHUFFLE");
   r.ctl.set_crossfade(K, true);
-  CHECK(r.until([](const State &s) { return s.group(K)->crossfade; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).crossfade; }));
   r.ctl.stop_playback(K);
-  CHECK(r.until([](const State &s) { return s.group(K)->play_state == PlayState::STOPPED; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).play_state == PlayState::STOPPED; }));
   CHECK(r.failure(K).empty());
 }
 
@@ -533,21 +541,21 @@ void test_volume() {
   // Only the newest value goes out.
   for (int v = 21; v <= 35; v++)
     r.ctl.set_room_volume(K, v);
-  CHECK(r.until([](const State &s) { return s.room(K)->volume == 35; }));
+  CHECK(r.until([](const State &s) { return known(s.room(K)).volume == 35; }));
   CHECK(r.count(K, "SetVolume") == 1 && r.changed(Change::ROOM_VOLUME, K));
   r.ctl.set_room_volume(K, 20);
-  CHECK(r.until([](const State &s) { return s.room(K)->volume == 20 && s.group(K)->group_volume == 30; }));
+  CHECK(r.until([](const State &s) { return known(s.room(K)).volume == 20 && known(s.group(K)).group_volume == 30; }));
   // The group keeps the ratio of its rooms (20 and 40).
   r.ctl.begin_group_volume(K);
   for (int v = 31; v <= 60; v++)
     r.ctl.set_group_volume(K, v);
   CHECK(r.until([](const State &s) {
-    return s.room(K)->volume == 40 && s.room(B)->volume == 80 && s.group(K)->group_volume == 60;
+    return known(s.room(K)).volume == 40 && known(s.room(B)).volume == 80 && known(s.group(K)).group_volume == 60;
   }));
   CHECK(r.count(K, "SnapshotGroupVolume") == 1 && r.count(K, "SetGroupVolume") == 1);
   // Out of range.
   r.ctl.set_room_volume(D, 140);
-  CHECK(r.until([](const State &s) { return s.room(D)->volume == 100; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).volume == 100; }));
   // A fixed output: no call.
   r.ctl.set_room_volume(L, 10);
   r.step();
@@ -572,7 +580,7 @@ void test_favorites_play() {
   CHECK(r.group(D).playing_favorite == "FV:2/2" && r.net.get(D).queue.size() == 3);
   // The same id in the other household is another favorite.
   r.ctl.play_favorite(O, "FV:2/1");
-  CHECK(r.until([](const State &s) { return s.group(O)->play_state == PlayState::PLAYING; }));
+  CHECK(r.until([](const State &s) { return known(s.group(O)).play_state == PlayState::PLAYING; }));
   CHECK(r.net.get(O).uri == "x-sonosapi-stream:o1");
   r.ctl.play_favorite(O, "FV:2/6");
   r.step();
@@ -585,13 +593,13 @@ void test_groups() {
   Rig r;
   r.boot();
   r.ctl.join(D, K);
-  CHECK(r.until([](const State &s) { return s.group(D) == nullptr && s.group(K)->members.size() == 3; }));
+  CHECK(r.until([](const State &s) { return s.group(D) == nullptr && known(s.group(K)).members.size() == 3; }));
   CHECK(r.group(K).display_name == "Kitchen + 2" && r.changed(Change::TOPOLOGY, ""));
   CHECK(r.room(D).coordinator == K && !r.room(D).is_coordinator);
   r.settle();
   CHECK(r.ctl.subscription_count() == 3 * 2 + 5 + 2 * 3);  // Den has no group now
   r.ctl.leave(D);
-  CHECK(r.until([](const State &s) { return s.group(D) != nullptr && s.group(K)->members.size() == 2; }));
+  CHECK(r.until([](const State &s) { return s.group(D) != nullptr && known(s.group(K)).members.size() == 2; }));
   r.settle();
   CHECK(r.group(D).subscribed && r.ctl.subscription_count() == 4 * 2 + 5 + 2 * 3);
   // A coordinator with members stays; no call goes out.
@@ -609,7 +617,7 @@ void test_group_all() {
   bye.alive = false;
   ControllerTest::ssdp(r.ctl, bye);
   r.ctl.group_all(K);
-  CHECK(r.until([](const State &s) { return s.group(K)->members.size() == 3; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).members.size() == 3; }));
   r.settle();
   CHECK(r.net.get(D).coordinator == K);
   CHECK(r.net.get(O).coordinator == O && r.net.get(L).coordinator == L);  // other household; offline
@@ -625,14 +633,14 @@ void test_coordinator_leaves() {
   CHECK(r.group(B).play_state == PlayState::PLAYING && r.group(B).subscribed);
   CHECK(r.group(K).play_state == PlayState::STOPPED && r.group(K).members.size() == 1);
   r.net.play_track(B, 1);
-  CHECK(r.until([](const State &s) { return s.group(B)->title == "Second & last"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(B)).title == "Second & last"; }));
 }
 
 void test_rename() {
   Rig r;
   r.boot();
   r.net.rename(D, "Study");
-  CHECK(r.until([](const State &s) { return s.room(D)->label == "Study"; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).label == "Study"; }));
   CHECK(r.group(D).display_name == "Study");
 }
 
@@ -641,10 +649,10 @@ void test_new_address() {
   r.boot();
   r.net.with(D, [](fake::Speaker &s) { s.ip = "10.0.0.33"; });
   r.net.send_topology(H1);
-  CHECK(r.until([](const State &s) { return s.room(D)->ip == "10.0.0.33"; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).ip == "10.0.0.33"; }));
   r.settle();
   r.ctl.set_room_volume(D, 44);
-  CHECK(r.until([](const State &s) { return s.room(D)->volume == 44; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).volume == 44; }));
 }
 
 // ---- Events ----
@@ -654,7 +662,7 @@ void test_track_event() {
   r.boot();
   int polls = r.count(K, "GetPositionInfo");
   r.net.play_track(K, 1);
-  CHECK(r.until([](const State &s) { return s.group(K)->title == "Second & last"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).title == "Second & last"; }));
   CHECK(r.group(K).artist == "Bob" && r.changed(Change::GROUP, K));
   CHECK(r.count(K, "GetPositionInfo") == polls);  // from the event, no read
 }
@@ -685,23 +693,23 @@ void test_alarm() {
   r.net.set_alarms(H1, {{"11", "07:00:00", B}, {"12", "08:30:00", D}});
   r.settle();
   r.net.start_alarm(D, "12");
-  CHECK(r.until([](const State &s) { return s.group(D)->alarm_running; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).alarm_running; }));
   GroupState g = r.group(D);
   CHECK(g.alarm.id == "12" && g.alarm.start_time == "08:30:00" && g.alarm.room_label == "Den");
   CHECK(r.changed(Change::ALARM_STARTED, D));
   r.ctl.snooze_alarm(D, 9);
-  CHECK(r.until([](const State &s) { return s.group(D)->snooze_running; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).snooze_running; }));
   CHECK(r.group(D).alarm_running && r.net.get(D).snooze_duration == "00:09:00");
   r.ctl.stop_alarm(D);
-  CHECK(r.until([](const State &s) { return !s.group(D)->alarm_running && !s.group(D)->snooze_running; }));
+  CHECK(r.until([](const State &s) { return !known(s.group(D)).alarm_running && !known(s.group(D)).snooze_running; }));
   CHECK(r.changed(Change::ALARM_ENDED, D) && r.group(D).alarm.id.empty());
   // One that ends by itself.
   r.changes.clear();
   r.net.start_alarm(K, "11");
-  CHECK(r.until([](const State &s) { return s.group(K)->alarm_running; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).alarm_running; }));
   CHECK(r.group(K).alarm.room_label == "Bath");
   r.net.end_alarm(K);
-  CHECK(r.until([](const State &s) { return !s.group(K)->alarm_running; }));
+  CHECK(r.until([](const State &s) { return !known(s.group(K)).alarm_running; }));
 }
 
 // The events between two alarms got lost: the full read finds the new one.
@@ -710,7 +718,7 @@ void test_next_alarm() {
   r.net.set_alarms(H1, {{"11", "07:00:00", B}, {"12", "08:30:00", D}});
   r.boot();
   r.net.start_alarm(D, "11");
-  CHECK(r.until([](const State &s) { return s.group(D)->alarm.id == "11"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).alarm.id == "11"; }));
   r.changes.clear();
   r.net.with(D, [](fake::Speaker &s) { s.alarm_id = "12"; });
   r.advance(300000);
@@ -731,9 +739,9 @@ void test_alarm_id_gone() {
   r.net.set_alarms(H1, {{"11", "07:00:00", B}});
   r.boot();
   r.net.start_alarm(D, "11");
-  CHECK(r.until([](const State &s) { return s.group(D)->alarm.id == "11"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).alarm.id == "11"; }));
   r.net.snooze(D);
-  CHECK(r.until([](const State &s) { return s.group(D)->snooze_running; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).snooze_running; }));
   r.settle();
   r.changes.clear();
   r.net.with(D, [](fake::Speaker &s) { s.alarm_id = ""; });
@@ -758,12 +766,12 @@ void test_alarm_id_later() {
     s.fault_action = "GetRunningAlarmProperties";
   });
   r.net.start_alarm(D, "11");
-  CHECK(r.until([](const State &s) { return s.group(D)->alarm_running; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).alarm_running; }));
   r.settle();
   CHECK(r.group(D).alarm.id.empty());
   r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
   r.net.snooze(D);
-  CHECK(r.until([](const State &s) { return s.group(D)->snooze_running; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).snooze_running; }));
   r.settle();
   r.changes.clear();
   r.advance(300000);
@@ -1115,7 +1123,7 @@ void test_command_no_subscription() {
   CHECK(r.count(K, "Pause") == 1 && r.failure(K).empty());
   r.net.set_volume(K, 12);
   r.net.play_track(K, 1);
-  CHECK(r.until([&](const State &s) { return r.ctl.subscription_count() == n && s.room(K)->volume == 12; }));
+  CHECK(r.until([&](const State &s) { return r.ctl.subscription_count() == n && known(s.room(K)).volume == 12; }));
 }
 
 // No network here says nothing about the speaker: its subscription stays.
@@ -1168,7 +1176,7 @@ void test_old_event_last() {
   });
   r.net.set_volume(D, 61);
   r.net.set_volume(D, 72);
-  CHECK(r.until([](const State &s) { return s.room(D)->volume == 72; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).volume == 72; }));
   r.settle();
   CHECK(r.room(D).volume == 72);
 }
@@ -1277,7 +1285,7 @@ void test_old_events_of_all() {
   late(lists);
   r.net.rename(D, "Old");
   r.net.rename(D, "New");
-  CHECK(r.until([](const State &s) { return s.room(D)->label == "New"; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).label == "New"; }));
   r.settle();
   CHECK(r.room(D).label == "New");
   send_event(r, D, "GroupRenderingControl", 9, "<GroupVolume>71</GroupVolume>");
@@ -1388,7 +1396,7 @@ void test_lost_after_restart() {
   r.settle();
   r.net.set_volume(D, 61);
   r.net.play_track(K, 1);
-  CHECK(r.until([](const State &s) { return s.room(D)->volume == 61 && s.group(K)->title == "Second & last"; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).volume == 61 && known(s.group(K)).title == "Second & last"; }));
 }
 
 // After 25 minutes the renewals go back to the time that the speaker grants.
@@ -1513,7 +1521,7 @@ void test_late_event_is_told() {
   const std::string sid = r.net.sid_of(D, "RenderingControl");
   auto change = [&](int volume) {  // with no event
     r.net.with(D, [&](fake::Speaker &s) { s.volume = volume; });
-    CHECK(r.wait(70, [&](const State &s) { return s.room(D)->volume == volume; }, 5) > 0);
+    CHECK(r.wait(70, [&](const State &s) { return known(s.room(D)).volume == volume; }, 5) > 0);
   };
   change(33);
   r.advance(15000);
@@ -1897,7 +1905,7 @@ void test_lost_subscription() {
   r.step();
   CHECK(r.group(K).subscribed);
   r.net.play_track(K, 0);
-  CHECK(r.until([](const State &s) { return s.group(K)->title == "First"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).title == "First"; }));
 }
 
 void test_unreadable_event() {
@@ -2090,7 +2098,7 @@ void test_offline_by_silence() {
   State s = r.ctl.snapshot();
   CHECK(s.eligibility(D, K).listed && s.eligibility(D, K).reason == JoinReason::OFFLINE);
   r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
-  int t = r.wait(90, [](const State &s) { return s.room(D)->online; }, 5);
+  int t = r.wait(90, [](const State &s) { return known(s.room(D)).online; }, 5);
   printf("  online after %d s\n", t);
   CHECK(t > 0 && t <= 65);
 }
@@ -2164,7 +2172,7 @@ void test_offline_after_command() {
   r.ctl.play(D);
   r.step();
   CHECK(!r.failure(D).empty() && r.room(D).online);
-  int t = r.wait(20, [](const State &s) { return !s.room(D)->online; }, 1);
+  int t = r.wait(20, [](const State &s) { return !known(s.room(D)).online; }, 1);
   CHECK(t > 0 && t <= 6);
 }
 
@@ -2174,7 +2182,7 @@ void test_errors_stay_online() {
   r.boot();
   r.net.with(D, [](fake::Speaker &s) { s.fault = fake::Fault::UPNP; });
   int asked = r.count(D, "GetVolume");
-  CHECK(r.wait(290, [](const State &s) { return !s.room(D)->online; }, 10) == -1);
+  CHECK(r.wait(290, [](const State &s) { return !known(s.room(D)).online; }, 10) == -1);
   CHECK(r.count(D, "GetVolume") > asked + 1);
 }
 
@@ -2237,7 +2245,7 @@ void test_dead_subscriptions() {
   r.renew(others);
   CHECK(r.asked["10.0.0.3"] == 1);
   CHECK(!r.group(D).subscribed && r.group(K).subscribed);
-  CHECK(r.wait(20, [](const State &s) { return !s.room(D)->online; }) > 0);
+  CHECK(r.wait(20, [](const State &s) { return !known(s.room(D)).online; }) > 0);
   printf("  %d requests until it was offline\n", r.asked["10.0.0.3"]);
   CHECK(r.asked["10.0.0.3"] <= 5);
   r.asked.clear();
@@ -2245,7 +2253,7 @@ void test_dead_subscriptions() {
   printf("  %d requests in 2 minutes offline\n", r.asked["10.0.0.3"]);
   CHECK(r.asked["10.0.0.3"] >= 1 && r.asked["10.0.0.3"] <= 2);  // only the probes
   r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
-  CHECK(r.wait(90, [](const State &s) { return s.room(D)->online && s.group(D)->subscribed; }, 5) > 0);
+  CHECK(r.wait(90, [](const State &s) { return known(s.room(D)).online && known(s.group(D)).subscribed; }, 5) > 0);
 }
 
 // Den joins another group and dies: it gets one UNSUBSCRIBE, not two.
@@ -2278,7 +2286,7 @@ void test_gap_in_steps() {
   CHECK(!r.logged("offline"));
   // One that is gone is still found.
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
-  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+  CHECK(r.wait(60, [](const State &s) { return !known(s.room(D)).online; }) > 0);
 }
 
 // An install of new firmware held the worker for longer than a room can be
@@ -2306,7 +2314,7 @@ void test_long_hold() {
   CHECK(!r.logged("offline"));
   // One that is gone is still found.
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
-  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+  CHECK(r.wait(60, [](const State &s) { return !known(s.room(D)).online; }) > 0);
 }
 
 // A failure from before the gap and one after it are not two in a row.
@@ -2331,7 +2339,7 @@ void test_offline_turns() {
   for (const auto &u : gone)
     r.net.with(u, [](fake::Speaker &s) { s.dead = true; });
   CHECK(r.wait(80, [&](const State &s) {
-    return std::none_of(gone.begin(), gone.end(), [&](const std::string &u) { return s.room(u)->online; });
+    return std::none_of(gone.begin(), gone.end(), [&](const std::string &u) { return known(s.room(u)).online; });
   }) > 0);
   r.asked.clear();
   r.wait(150, [](const State &) { return false; }, 5);
@@ -2346,9 +2354,9 @@ void test_slow_start() {
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
   r.net.reboot(D);
   r.leave_and_return(D, "10.0.0.3");
-  CHECK(r.wait(14, [](const State &s) { return !s.room(D)->online; }, 1) == -1);
+  CHECK(r.wait(14, [](const State &s) { return !known(s.room(D)).online; }, 1) == -1);
   r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
-  CHECK(r.wait(20, [](const State &s) { return s.group(D)->subscribed; }, 1) > 0);
+  CHECK(r.wait(20, [](const State &s) { return known(s.group(D)).subscribed; }, 1) > 0);
   CHECK(r.logged("Den: subscribed and read again") && !r.logged("does not answer"));
 }
 
@@ -2357,11 +2365,11 @@ void test_offline_restart_in_list() {
   Rig r;
   r.boot();
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
-  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+  CHECK(r.wait(60, [](const State &s) { return !known(s.room(D)).online; }) > 0);
   r.net.reboot(D);
   r.net.with(D, [](fake::Speaker &s) { s.dead = false; });
   r.net.send_topology(H1);
-  CHECK(r.wait(5, [](const State &s) { return s.room(D)->online; }, 1) > 0);
+  CHECK(r.wait(5, [](const State &s) { return known(s.room(D)).online; }, 1) > 0);
 }
 
 // One renewal gets no answer, and the speaker is well again: the events of
@@ -2388,7 +2396,7 @@ void test_false_alive() {
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
   r.leave_and_return(D, "10.0.0.3");
   CHECK(r.room(D).online);
-  int t = r.wait(120, [](const State &s) { return !s.room(D)->online; });
+  int t = r.wait(120, [](const State &s) { return !known(s.room(D)).online; });
   printf("  offline after %d s\n", t);
   CHECK(t > 0 && !r.room(D).volume_available);
 }
@@ -2452,7 +2460,7 @@ void test_fixed_volume_later() {
   r.step();
   CHECK(!r.room(L).fixed_volume);
   r.net.with(L, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
-  CHECK(r.wait(20, [](const State &s) { return s.room(L)->fixed_volume && s.room(L)->volume_available; }) > 0);
+  CHECK(r.wait(20, [](const State &s) { return known(s.room(L)).fixed_volume && known(s.room(L)).volume_available; }) > 0);
 }
 
 // An access point starts again: the rooms on it return together, without the
@@ -2464,7 +2472,7 @@ void test_many_return() {
   for (const auto &u : gone)
     r.net.with(u, [](fake::Speaker &s) { s.dead = true; });
   auto count = [&](const State &s) {
-    return std::count_if(gone.begin(), gone.end(), [&](const std::string &u) { return s.room(u)->online; });
+    return std::count_if(gone.begin(), gone.end(), [&](const std::string &u) { return known(s.room(u)).online; });
   };
   CHECK(r.wait(80, [&](const State &s) { return count(s) == 0; }) > 0);
   for (const auto &u : gone)
@@ -2479,7 +2487,7 @@ void test_return_after_silence() {
   Rig r;
   r.boot();
   r.net.with(D, [](fake::Speaker &s) { s.dead = true; });
-  CHECK(r.wait(60, [](const State &s) { return !s.room(D)->online; }) > 0);
+  CHECK(r.wait(60, [](const State &s) { return !known(s.room(D)).online; }) > 0);
   r.net.reboot(D);
   r.net.with(D, [](fake::Speaker &s) {
     s.dead = false;
@@ -2488,7 +2496,7 @@ void test_return_after_silence() {
     s.uri = "x-rincon-queue:" + D + "#0";
     s.state = "PLAYING";
   });
-  CHECK(r.wait(90, [](const State &s) { return s.room(D)->online; }, 5) > 0);
+  CHECK(r.wait(90, [](const State &s) { return known(s.room(D)).online; }, 5) > 0);
   CHECK(r.until([&](const State &) { return r.logged("Den: subscribed and read again"); }));
   CHECK(r.room(D).volume_available && r.room(D).volume == 33);
   CHECK(r.group(D).play_state == PlayState::PLAYING && r.group(D).title == "New" && r.group(D).subscribed);
@@ -2820,7 +2828,7 @@ void test_command_failures() {
   });
   r.ctl.pause(K);
   r.ctl.play_favorite(D, "FV:2/1");
-  CHECK(r.until([](const State &s) { return s.group(D)->play_state == PlayState::PLAYING; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).play_state == PlayState::PLAYING; }));
   CHECK(r.failure(K).find("UPnP error 501") != std::string::npos);
   CHECK(r.group(K).play_state == PlayState::PLAYING);
 
@@ -2837,7 +2845,7 @@ void test_command_failures() {
   r.net.with(K, [](fake::Speaker &s) { s.dead = true; });
   r.ctl.next(K);
   r.ctl.stop_playback(D);
-  CHECK(r.until([](const State &s) { return s.group(D)->play_state == PlayState::STOPPED; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).play_state == PlayState::STOPPED; }));
   CHECK(r.failure(K).find("connect to 10.0.0.1:1400 failed") != std::string::npos);
 
   r.changes.clear();
@@ -2858,7 +2866,7 @@ void test_hanging_speaker() {
   CHECK(r.failure(K).find("timed out") != std::string::npos);
   r.net.with(K, [](fake::Speaker &s) { s.fault = fake::Fault::NONE; });
   r.ctl.next(K);
-  CHECK(r.until([](const State &s) { return s.group(K)->title == "Second & last"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).title == "Second & last"; }));
 }
 
 // ---- The calls that the controller does not use ----
@@ -3087,7 +3095,7 @@ void test_layout_in_two_households() {
   rest.groups.erase(rest.groups.begin());
   ControllerTest::layout(ctl, H1, rest);
   check(1);
-  CHECK(ctl.snapshot().rooms.size() == 3 && ctl.snapshot().room(moved)->household_id == H2);
+  CHECK(ctl.snapshot().rooms.size() == 3 && known(ctl.snapshot().room(moved)).household_id == H2);
 }
 
 // The view of one room has the same size in a small and in a large home, with
@@ -3118,7 +3126,7 @@ void test_view() {
     const RoomView v = r.ctl.view(uuid);
     const State s = r.ctl.snapshot();
     const GroupState *g = s.group_of_room(uuid);
-    return v.found && v.room.uuid == uuid && v.room.volume == s.room(uuid)->volume && v.group.coordinator == g->coordinator &&
+    return v.found && v.room.uuid == uuid && v.room.volume == known(s.room(uuid)).volume && v.group.coordinator == g->coordinator &&
            v.group.title == g->title && v.group.display_name == g->display_name && v.favorites.size() == s.favorites.size();
   };
   CHECK(same(K) && same(B) && same(O));
@@ -3240,7 +3248,7 @@ void test_short_of_memory() {
   CHECK(old_state() && r.logged("Not enough RAM"));
   CHECK(!r.changed(Change::TOPOLOGY, "") && tries() == 0);
   r.ctl.set_room_volume(D, 33);
-  CHECK(r.until([](const State &s) { return s.room(D)->volume == 33; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).volume == 33; }));
   // After 5, 10 and 20 s more.
   for (int wait_s : {5, 10, 20}) {
     const int before = tries();
@@ -3650,7 +3658,7 @@ void test_listener() {
                           "::urn:schemas-upnp-org:device:ZonePlayer:1\r\n\r\n";
   CHECK(sendto(fd, bye.data(), bye.size(), 0, reinterpret_cast<sockaddr *>(&to), sizeof(to)) > 0);
   ::close(fd);
-  CHECK(r.until([](const State &s) { return !s.room(D)->online; }));
+  CHECK(r.until([](const State &s) { return !known(s.room(D)).online; }));
   CHECK(r.logged("Den said byebye; offline") && r.room(K).online);
   no_search();
 }
@@ -3846,7 +3854,7 @@ void test_group_without_coordinator() {
   CHECK(r.ctl.subscription_count() == 3 * 2 + 4 + 2 * 3);
   r.advance(10000);  // the poll of groups with no events
   r.ctl.set_room_volume(B, 12);
-  CHECK(r.until([](const State &s) { return s.room(B)->volume == 12; }));
+  CHECK(r.until([](const State &s) { return known(s.room(B)).volume == 12; }));
   CHECK(r.net.get(B).volume == 12);
 }
 
@@ -3866,9 +3874,9 @@ void test_volume_after_room_was_gone() {
   r.settle();
   CHECK(r.net.get(D).volume == 20);  // not the old value
   r.ctl.set_room_volume(D, 33);
-  CHECK(r.until([](const State &s) { return s.room(D)->volume == 33; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).volume == 33; }));
   r.ctl.set_group_volume(D, 44);
-  CHECK(r.until([](const State &s) { return s.room(D)->volume == 44; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).volume == 44; }));
 }
 
 // ---- Reads that fail ----
@@ -3886,10 +3894,10 @@ void test_mute_not_read() {
   r.silent = "10.0.0.3";
   r.replies = 1;
   r.advance(28000);  // a quiet room is asked after 30 s
-  CHECK(r.wait(10, [](const State &s) { return s.room(D)->volume == 33; }) > 0);
+  CHECK(r.wait(10, [](const State &s) { return known(s.room(D)).volume == 33; }) > 0);
   CHECK(r.room(D).mute && r.room(D).online && r.room(D).volume_available);
   r.silent.clear();
-  CHECK(r.wait(20, [](const State &s) { return !s.room(D)->mute; }) > 0);
+  CHECK(r.wait(20, [](const State &s) { return !known(s.room(D)).mute; }) > 0);
 }
 
 // The favorites change while one of them plays: only that group changes.
@@ -3897,11 +3905,11 @@ void test_playing_favorite_new_id() {
   Rig r;
   r.boot();
   r.ctl.play_favorite(D, "FV:2/1");
-  CHECK(r.until([](const State &s) { return s.group(D)->playing_favorite == "FV:2/1"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).playing_favorite == "FV:2/1"; }));
   r.settle();
   r.changes.clear();
   r.net.set_favorites(H1, {{"FV:2/20", "Radio One", RADIO}});
-  CHECK(r.until([](const State &s) { return s.group(D)->playing_favorite == "FV:2/20"; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).playing_favorite == "FV:2/20"; }));
   CHECK(r.changed(Change::FAVORITES, H1) && r.changed(Change::GROUP, D) && !r.changed(Change::GROUP, K));
 }
 
@@ -3916,7 +3924,7 @@ void test_alarm_list_not_read() {
   CHECK(r.until([&](const State &) { return r.logged("Alarms from 10.0.0.2: "); }));
   // The old list stays.
   r.net.start_alarm(K, "11");
-  CHECK(r.until([](const State &s) { return s.group(K)->alarm_running; }));
+  CHECK(r.until([](const State &s) { return known(s.group(K)).alarm_running; }));
   CHECK(r.group(K).alarm.start_time == "07:00:00" && r.group(K).alarm.room_label == "Bath");
 }
 
@@ -3930,12 +3938,12 @@ void test_alarm_without_details() {
     s.fault_action = "GetRunningAlarmProperties";
   });
   r.net.start_alarm(D, "11");
-  CHECK(r.until([](const State &s) { return s.group(D)->alarm_running; }));
+  CHECK(r.until([](const State &s) { return known(s.group(D)).alarm_running; }));
   CHECK(r.logged("Running alarm on 10.0.0.3: ") && r.changed(Change::ALARM_STARTED, D));
   GroupState g = r.group(D);
   CHECK(g.alarm.id.empty() && g.alarm.start_time.empty() && g.alarm.room_uuid == D && g.alarm.room_label == "Den");
   r.ctl.stop_alarm(D);
-  CHECK(r.until([](const State &s) { return !s.group(D)->alarm_running; }));
+  CHECK(r.until([](const State &s) { return !known(s.group(D)).alarm_running; }));
 }
 
 // ---- Subscriptions ----
@@ -4012,6 +4020,8 @@ template<typename F> int longest_wait(Rig &r, const std::string &coordinator, in
   CHECK(calls.size() == requests);
   size_t longest = 0;
   taps = 0;
+  if (calls.size() != requests)
+    return -1;  // a request did not arrive, so the places do not fit
   for (size_t from : at) {
     const auto to = std::find(calls.begin() + static_cast<long>(from), calls.end(), "Pause");
     if (to == calls.end())
@@ -4092,7 +4102,7 @@ void test_read_requests() {
   size_t requests = 0, second_list = 0, first_room = 0;
   r.on_request = [&] { requests++; };
   auto complete = [](const State &s, const std::string &u) {
-    return s.room(u) != nullptr && s.room(u)->volume_available && !s.group(u)->title.empty();
+    return s.room(u) != nullptr && s.room(u)->volume_available && !known(s.group(u)).title.empty();
   };
   for (int i = 0; i < 500 && r.ctl.subscription_count() <= 6; i++) {
     r.one();
@@ -4294,7 +4304,7 @@ void test_read_stop() {
   const State s = r.ctl.snapshot();
   CHECK(s.groups.size() == 16 && r.net.subscriptions() == 2 * (3 * 8 + 3));
   for (const auto &u : r.uuids)
-    CHECK(s.group(u)->title == "First" && s.group(u)->subscribed && s.room(u)->volume == 20);
+    CHECK(known(s.group(u)).title == "First" && known(s.group(u)).subscribed && known(s.room(u)).volume == 20);
 }
 
 // The speaker that gives the lists dies: another one of the household gives
@@ -4313,10 +4323,10 @@ void test_household_speaker_dies() {
   CHECK(r.asked[ip] <= 4);
   r.net.set_alarms(H1, {{"15", "05:00:00", D}});
   r.net.rename(D, "Study");
-  CHECK(r.until([](const State &s) { return s.room(D)->label == "Study"; }));
+  CHECK(r.until([](const State &s) { return known(s.room(D)).label == "Study"; }));
   r.settle();
   r.net.start_alarm(D, "15");
-  CHECK(r.until([](const State &s) { return s.group(D)->alarm_running; }) && r.group(D).alarm.start_time == "05:00:00");
+  CHECK(r.until([](const State &s) { return known(s.group(D)).alarm_running; }) && r.group(D).alarm.start_time == "05:00:00");
 }
 
 // In the middle of the read, after the room list.

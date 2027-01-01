@@ -69,10 +69,10 @@ void test_follow_same_state() {
       r.ctl.follow_room(B);
     r.boot();
     r.ctl.set_room_volume(B, 44);
-    CHECK(r.until([](const State &s) { return s.room(B)->volume == 44; }));
+    CHECK(r.until([](const State &s) { return known(s.room(B)).volume == 44; }));
     r.settle();
     r.net.play_track(K, 1);
-    CHECK(r.until([](const State &s) { return s.group(K)->title == "Second & last"; }));
+    CHECK(r.until([](const State &s) { return known(s.group(K)).title == "Second & last"; }));
     all[follow] = r.ctl.view(B);
   }
   const RoomView &a = all[0], &b = all[1];
@@ -249,7 +249,7 @@ void test_follow_group_changes() {
   RoomView v = r.ctl.view(D);
   CHECK(v.members == 3 && v.group.coordinator == K && v.group.title == "First" && v.group.subscribed);
   CHECK(r.ctl.subscription_count() == 8 && r.net.subscriptions() == 8 && r.ctl.view(D).room.volume_available);
-  CHECK(r.ctl.snapshot().room(B)->volume == 40);
+  CHECK(known(r.ctl.snapshot().room(B)).volume == 40);
   // The coordinator leaves: another room has the music.
   r.net.leave(K);
   CHECK(r.until([](const State &s) { return s.rooms.size() == 2; }));
@@ -354,7 +354,7 @@ void test_follow_room_returns() {
     s.state = "PLAYING";
   });
   r.net.reboot(D);
-  CHECK(r.wait(120, [](const State &s) { return s.room(D)->online && s.group(D)->play_state == PlayState::PLAYING; }) > 0);
+  CHECK(r.wait(120, [](const State &s) { return known(s.room(D)).online && known(s.group(D)).play_state == PlayState::PLAYING; }) > 0);
   r.settle();
   CHECK(ControllerTest::list_speaker(r.ctl, H1) == "10.0.0.3" && r.net.subscriptions() == 6 && r.ctl.subscription_count() == 6);
   // A restart with no byebye: only the room list says it.
@@ -406,7 +406,7 @@ void test_follow_coordinator_offline() {
   CHECK(v.found && v.room.online && !v.coordinator_online && v.members == 2 && v.group.title == "First");
   CHECK(ControllerTest::list_speaker(r.ctl, H1) == "10.0.0.2");
   r.ctl.set_room_volume(B, 12);
-  CHECK(r.until([](const State &s) { return s.room(B)->volume == 12; }));
+  CHECK(r.until([](const State &s) { return known(s.room(B)).volume == 12; }));
 }
 
 // The room is in no list: after 30 s that is said. It comes back by itself.
@@ -729,7 +729,7 @@ void test_follow_short_at_start() {
   CHECK(waited <= 15 && r.ctl.view(room).found && r.ctl.view(room).group.subscribed);
   CHECK(r.ctl.given_up() == GiveUp::GROUP_ROOMS);
   r.ctl.play(room);
-  CHECK(r.until([&](const State &s) { return s.group(room)->play_state == PlayState::PLAYING; }));
+  CHECK(r.until([&](const State &s) { return known(s.group(room)).play_state == PlayState::PLAYING; }));
   Ram::all();
   r.advance(61000);
   r.step();
