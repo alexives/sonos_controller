@@ -189,6 +189,10 @@ void DialArt::set_in_use(bool on) {
     this->cancel_ = true;
 }
 
+void DialArt::set_paused(bool on) { this->paused_ = on; }
+
+bool DialArt::running() const { return this->running_; }
+
 void DialArt::set_favorites(std::vector<std::string> urls) {
   this->favorites_ = std::move(urls);
   this->next_favorite_ = millis();

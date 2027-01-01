@@ -55,8 +55,8 @@ class DialArt : public Component {
 
   // For something else that needs the RAM of a download (dial_update): no new
   // one starts. Set it while none runs.
-  void set_paused(bool on) { this->paused_ = on; }
-  bool running() const { return this->running_; }
+  void set_paused(bool on);
+  bool running() const;
 
   // Called with true before a favorite downloads and with false after, on the
   // download task: stops what else needs much RAM (the Sonos task). False =
