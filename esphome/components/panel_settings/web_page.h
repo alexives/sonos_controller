@@ -131,7 +131,6 @@ static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 </section>
 <section><h2>Password</h2>
 <span class="note">The password protects this page and the panel's setup WiFi.</span>
-<label class="f">Current password<input type="password" id="pw_cur" autocomplete="current-password"></label>
 <label class="f">New password<input type="password" id="pw_new" autocomplete="new-password"></label>
 <div class="msg" id="pw_msg"></div>
 <button type="button" id="pw_btn">Change password</button>
@@ -260,8 +259,8 @@ $('upd_btn').onclick=()=>{set('install','1');toast('Installing. The '+(shown.dia
 $('auto_update').onchange=e=>set('auto_update',e.target.checked?'1':'0');
 $('update_time').onchange=e=>set('update_hour',String(parseInt(e.target.value)||0));
 $('pw_btn').onclick=async()=>{const m=$('pw_msg');m.className='msg';m.textContent='';
- const r=await post('/api/password',{current:$('pw_cur').value,next:$('pw_new').value});const t=await r.text();
- m.className='msg '+(r.ok?'ok':'err');m.textContent=r.ok?'Password changed. Old QR codes no longer sign in.':t;if(r.ok){$('pw_cur').value='';$('pw_new').value=''}};
+ const r=await post('/api/password',{next:$('pw_new').value});const t=await r.text();
+ m.className='msg '+(r.ok?'ok':'err');m.textContent=r.ok?'Password changed. Old QR codes no longer sign in.':t;if(r.ok)$('pw_new').value=''};
 $('fw_btn').onclick=async()=>{const f=$('fw').files[0],m=$('fw_msg');if(!f){m.className='msg err';m.textContent='Pick a .bin file first.';return}
  busy=true;$('fw_btn').disabled=true;m.className='msg';m.textContent='Uploading\u2026 Do not close this page.';
  try{const r=await fetch('/api/firmware',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});const t=await r.text();

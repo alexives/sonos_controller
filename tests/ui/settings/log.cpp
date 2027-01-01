@@ -86,7 +86,7 @@ UI_TEST(settings_log_no_secrets) {
   d.web.request({.method = "POST", .url = "/login", .body = "password=" + first});
   d.web.request({.method = "POST", .url = "/login", .body = "password=NotThePassword"});
   d.web.request({.url = "/?token=" + first_token});
-  d.post("/api/password", "current=" + first + "&next=" + next);
+  d.post("/api/password", "next=" + next);
   d.loop();
   d.set("album", "https://photos.example.com/album/#MadeUpAlbum123");
   d.set("return_timeout", "30");
