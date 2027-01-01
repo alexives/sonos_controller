@@ -4038,6 +4038,16 @@ void test_read_command() {
 }
 
 // The first start: the read, then the subscriptions.
+// A song with a picture on another server: its address arrives as it is.
+void test_song_picture() {
+  Rig r;
+  r.boot();
+  const std::string art = "http://x/a?b=1&c=2";
+  r.net.play_queue(D, {{"New", "Ann", "LP", "x-sonos-http:9", art}}, 0);
+  r.settle();
+  CHECK(r.group(D).title == "New" && r.group(D).art_url == art);
+}
+
 void test_start_command() {
   Rig r(TwoHouseholds{LARGE});
   while (r.group(r.uuids[0]).transport_state.empty())
@@ -5199,6 +5209,7 @@ const Test TESTS[] = {
     {"renewal_granted_time", test_renewal_granted_time},
     {"renewal_short_time", test_renewal_short_time},
     {"read_command", test_read_command},
+    {"song_picture", test_song_picture},
     {"start_command", test_start_command},
     {"regroup_command", test_regroup_command},
     {"read_requests", test_read_requests},
