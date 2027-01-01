@@ -22,7 +22,7 @@ env:
 jobs:
   compile:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -49,14 +49,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/esphome
-          key: esphome-tools-${{ env.ESPHOME_VERSION }}-${{ runner.os }}
+          key: esphome-tools-${{ env.ESPHOME_VERSION }}-${{ runner.os }}-${{ runner.arch }}
 
       - name: Cache the compiled files
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ matrix.config }}-${{ env.ESPHOME_VERSION }}-${{ github.sha }}
-          restore-keys: ccache-${{ matrix.config }}-${{ env.ESPHOME_VERSION }}-
+          key: ccache-${{ runner.arch }}-${{ matrix.config }}-${{ env.ESPHOME_VERSION }}-${{ github.sha }}
+          restore-keys: ccache-${{ runner.arch }}-${{ matrix.config }}-${{ env.ESPHOME_VERSION }}-
 
       - name: Compile
         working-directory: esphome

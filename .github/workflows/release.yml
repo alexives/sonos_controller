@@ -29,7 +29,7 @@ jobs:
   build:
     name: ${{ matrix.name }}
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
       matrix:
@@ -57,14 +57,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/esphome
-          key: esphome-tools-2026.12.3-${{ runner.os }}
+          key: esphome-tools-2026.12.3-${{ runner.os }}-${{ runner.arch }}
 
       - name: Cache the compiled files
         uses: actions/cache@v6
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ matrix.config }}-2026.12.3-${{ github.sha }}
-          restore-keys: ccache-${{ matrix.config }}-2026.12.3-
+          key: ccache-${{ runner.arch }}-${{ matrix.config }}-2026.12.3-${{ github.sha }}
+          restore-keys: ccache-${{ runner.arch }}-${{ matrix.config }}-2026.12.3-
 
       - name: Build
         working-directory: esphome
@@ -88,7 +88,7 @@ jobs:
   # Runs only when both builds are good, so a release always has both.
   release:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     permissions:
       contents: write   # the GitHub release
     steps:
@@ -133,7 +133,7 @@ jobs:
 
   deploy:
     needs: release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     permissions:
       pages: write
       id-token: write

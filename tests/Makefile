@@ -146,7 +146,7 @@ floor:
 	@$(MAKE) --no-print-directory coverage COVERAGE_ARGS=--raise
 
 # The build downloads libraries and fonts; the test runs with no network.
-# UI_ARCH=amd64 draws as CI does, on any computer.
+# UI_ARCH=amd64 draws as on an Intel computer. CI is arm64, as a Mac is.
 ESPHOME := ghcr.io/esphome/esphome:$(shell sed -n 's/^"pipx:esphome" = "\(.*\)"/\1/p' ../mise.toml)
 UI_ARCH ?= $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,amd64)
 UI_DIR := build/ui-$(UI_ARCH)
