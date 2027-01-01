@@ -37,8 +37,9 @@ class DialArt : public Component {
   // again. The screen must not show home() any more when this turns on. If the
   // block cannot be had again, home() stays nullptr and the next try comes later.
   void set_home_off(bool off);
-  // A download runs: it takes much RAM for a moment.
-  bool loading() const { return this->running_; }
+  // A download runs, or an update check or install has paused them: each takes
+  // much RAM for a moment.
+  bool loading() const { return this->running_ || this->paused_; }
 
   // The art URLs of the favorites. What is not in flash downloads in the
   // background, in this order.

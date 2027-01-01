@@ -157,7 +157,8 @@ void DialArt::set_home_off(bool off) {
     this->home_at_ = millis();
     this->home_failed_ = 0;
   }
-  if (!this->running_)
+  // In a pause it only gives the block back: loop() takes it after that.
+  if (!this->running_ && (off || !this->paused_))
     this->tend_home_px_();
 }
 

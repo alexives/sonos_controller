@@ -74,6 +74,27 @@ UI_TEST(art_home_off_for_a_moment) {
   CHECK(pixel(d.art.home(), 48, 48) == BLUE && chip::heap_blocks == with);
 }
 
+// A pause: the block can go back, but is not taken until the pause is over.
+UI_TEST(art_home_off_in_a_pause) {
+  chip::WebServer web;
+  web.on("one.png", picture(0xFF0000));
+  Device d;
+  const int with = heap_blocks();
+  d.home(ONE);
+  CHECK(d.soon([&] { return d.art.home() != nullptr && !d.art.loading(); }));
+  d.on_main([&] { d.art.set_paused(true); });
+  CHECK(d.art.loading() && !d.art.running());
+  off(d, true);
+  CHECK(d.art.home() == nullptr && chip::heap_blocks == with - 1);
+  off(d, false);
+  CHECK(chip::heap_blocks == with - 1);
+  d.later(61000);
+  CHECK(chip::heap_blocks == with - 1 && d.art.home() == nullptr && web.count("one.png") == 1);
+  d.on_main([&] { d.art.set_paused(false); });
+  CHECK(d.soon([&] { return d.art.home() != nullptr && !d.art.loading(); }));
+  CHECK(chip::heap_blocks == with && pixel(d.art.home(), 48, 48) == RED && web.count("one.png") == 2);
+}
+
 // The block is not there: no picture, and a try each minute.
 UI_TEST(art_home_block_is_missing) {
   chip::WebServer web;
