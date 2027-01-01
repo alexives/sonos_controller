@@ -468,6 +468,9 @@ class Album {
   void refuse(int64_t status = EXPIRED) {
     this->get_([&] { return this->refuse_ = true, this->status_ = status; });
   }
+  void allow() {
+    this->get_([&] { return this->refuse_ = false; });
+  }
 
  private:
   template<typename F> auto get_(F fn) -> decltype(fn()) {
@@ -778,11 +781,11 @@ UI_TEST(photos_end_after_five_bad_ones) {
   }
   CHECK(!photos_on() && web.count("photos.example.com") == 7);
   // Not again before the next list, and the screen dims.
-  pass(10 * MINUTE);
+  pass(50 * SECOND);
   CHECK(!photos_on() && brightness() < 0.5f && web.count("photos.example.com") == 7);
   CHECK(web.count(icloud::RESOLVE) == 1);
   serve(web, 2, "b", 2);
-  pass(2 * HOUR);
+  pass(5 * MINUTE);
   CHECK(t->until([&] { return web.count(icloud::QUERY) == 2 && web.idle(); }));
   pass(MINUTE + SECOND);
   CHECK(t->until([] { return photo().color >= 2; }));
@@ -816,16 +819,52 @@ UI_TEST(photos_end_if_icloud_refuses_all) {
   }
 }
 
-// An error of the server says nothing about the age of the list.
-UI_TEST(photos_keep_the_list_after_other_errors) {
+// The internet stops for 2 minutes: only the photos fail, or the list too. The
+// photos come back soon, not in 2 hours.
+void short_failure(bool list_too) {
   chip::WebServer web;
   Album album(web, 4, GOOD_FOR);
-  CHECK(album_ready() && open_photos(web) && on_for(web, 5 * MINUTE));
+  CHECK(album_ready() && open_photos(web) && on_for(web, 6 * MINUTE));
+  CHECK(album.lists() == 1);
   album.refuse(500);
-  pass(61 * SECOND);
-  for (int i = 0; i < 6; i++)
+  if (list_too)
+    web.on(icloud::RESOLVE, {.status = 500});
+  for (int i = 0; i < 30; i++) {
     pass(4 * SECOND);
-  CHECK(!photos_on() && album.refused() == 5 && album.lists() == 1);
+    CHECK(at_rest(web));
+  }
+  CHECK(!photos_on() && album.refused() >= 5);
+  album.allow();
+  web.on(icloud::RESOLVE, {.body = icloud::resolved()});
+  for (int i = 0; i < 5; i++) {
+    pass(MINUTE);
+    CHECK(at_rest(web));
+  }
+  CHECK(photos_on() && on_for(web, 20 * MINUTE));
+}
+
+UI_TEST(photos_back_after_a_short_failure) { short_failure(false); }
+UI_TEST(photos_back_after_a_short_failure_of_all) { short_failure(true); }
+
+// Lists come, but never a photo: each wait is twice as long as the last one.
+UI_TEST(photos_that_never_load_ask_less_often) {
+  chip::WebServer web;
+  Album album(web, 4, GOOD_FOR);
+  CHECK(album_ready() && open_photos(web) && on_for(web, 6 * MINUTE));
+  album.refuse(500);
+  // Short steps while they are on: a new try comes each 3 s.
+  for (uint32_t gone = 0; gone < 5 * HOUR;) {
+    const uint32_t step = photos_on() ? 4 * SECOND : 3 * MINUTE;
+    pass(step);
+    gone += step;
+    CHECK(at_rest(web));
+  }
+  const auto times = album.times();
+  CHECK(times.size() >= 6 && times.size() <= 9);
+  for (size_t i = 2; i < times.size(); i++)
+    CHECK(times[i] - times[i - 1] >= 5 * MINUTE);
+  CHECK(times.back() - times[times.size() - 2] >= HOUR);
+  CHECK(album.refused() <= 5 * int(times.size()));
 }
 
 // ---- Another link ----

@@ -959,6 +959,7 @@ void SonosUi::photo_done_(PictureResult result) {
   if (result == PictureResult::LOADED) {
     this->photo_errors_ = 0;
     this->photos_refused_ = 0;
+    this->photo_retry_ms_ = 60000;
     this->list_gave_photo_ = true;
     this->list_ended_ = false;
     this->album_broken_ = false;
@@ -987,6 +988,14 @@ void SonosUi::photo_done_(PictureResult result) {
     ESP_LOGW(TAG, "Photo album: 5 photos in a row did not load; no screensaver until the next listing");
     this->album_broken_ = true;
     this->close_saver_();
+    // The internet can be back soon: a new list then, not in 2 hours. Less
+    // often while no photo loads, and not if iCloud refused all of them.
+    if (this->photos_refused_ < this->photo_errors_) {
+      const uint32_t now = millis(), age = now - this->list_at_;
+      this->last_album_ = now;
+      this->album_wait_ms_ = std::max(this->photo_retry_ms_, age < LIST_AGAIN_MS ? LIST_AGAIN_MS - age : 0);
+      this->photo_retry_ms_ = std::min(this->photo_retry_ms_ * 2, ALBUM_EVERY_MS);
+    }
   }
   // A file the decoder refuses (a HEIC labelled image/jpeg): the next
   // photo in 3 s, not in a minute.
@@ -1802,6 +1811,7 @@ void SonosUi::check_album_(uint32_t now) {
     this->list_ended_ = false;
     this->album_wait_ms_ = 0;
     this->album_retry_ms_ = 60000;
+    this->photo_retry_ms_ = 60000;
     this->album_asked_ = false;
     if (this->saver_on_)
       this->close_saver_();

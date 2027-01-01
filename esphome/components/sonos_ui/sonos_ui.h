@@ -166,6 +166,7 @@ class SonosUi : public Component {
   uint32_t list_at_{0};             // when photo_urls_ came
   uint32_t album_wait_ms_{0};       // wait after a failed listing, 0 = the last one was good
   uint32_t album_retry_ms_{60000};  // the next album_wait_ms_: 1 min, doubling to 2 h
+  uint32_t photo_retry_ms_{60000};  // wait for a new list after 5 failed photos: 1 min, doubling to 2 h
   int photo_errors_{0};        // failed photos in a row
   int photos_refused_{0};      // the same, only those with an address that is too old
   bool list_gave_photo_{false};  // a photo of this list did load
