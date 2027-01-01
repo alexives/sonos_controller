@@ -33,6 +33,7 @@ void esphome::ui_test::add_speakers(fake::Network &net) {
 namespace panel {
 
 void settle() {
+  // real time: not looked at yet
   std::this_thread::sleep_for(std::chrono::milliseconds(350));
   t->on_main([] {});
 }

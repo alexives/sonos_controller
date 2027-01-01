@@ -126,6 +126,7 @@ int main(int argc, char **argv) {
       for (const auto &u : uuids) {
         net.play_track(u, next);
         if (path == "GET /each")
+          // real time: a program for a person, and no test
           std::this_thread::sleep_for(std::chrono::milliseconds(500));
       }
     } else if (path == "GET /rename") {

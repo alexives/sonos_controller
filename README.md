@@ -41,7 +41,7 @@ If you're fixing a bug, write the test that fails first. `make -C tests coverage
 
 ## Contributing
 
-New code needs tests, and that includes the screens. CI checks the coverage of every file and fails if one drops below its floor. If you add tests, run `make -C tests floor-all` (needs Docker) and commit the new floors, so we don't lose the ground you gained. If something really can't be tested off the device, say so in the PR and tell me how you tried it.
+New code needs tests, and that includes the screens. CI checks the coverage of every file and fails if one drops below its floor. If you add tests, run `make -C tests floor-all` (needs Docker) and commit the new floors, so we don't lose the ground you gained. Tests don't sleep or look at the real clock, so that they also pass on a busy computer: `make -C tests check` stops at one that does, unless a comment says why (`// real time: <why>`). If something really can't be tested off the device, say so in the PR and tell me how you tried it.
 
 Go for it! If it's something big, open an issue first so we can talk about it before you spend a bunch of time on it. Otherwise, branch from `main`, run the tests, and open a PR.
 

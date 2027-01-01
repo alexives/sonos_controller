@@ -43,6 +43,7 @@ bool press(const std::string &label) {
   std::vector<Point> at;
   const bool still = t->until([&] {
     const auto before = t->find(label);
+    // real time: looks again until the label stands still
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     at = t->find(label);
     return !at.empty() && !before.empty() && at[0].x == before[0].x && at[0].y == before[0].y;

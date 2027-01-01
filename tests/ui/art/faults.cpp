@@ -91,6 +91,7 @@ UI_TEST(art_fails_no_reply) {
   chip::http_timeout_ms = 200;
   chip::WebServer web;
   web.on("a.png", [](const chip::WebRequest &) {
+    // real time: a server that does not answer in time
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
     return picture(0x00FF00);
   });

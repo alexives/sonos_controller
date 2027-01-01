@@ -1,6 +1,7 @@
 # Every test that needs no hardware:
 #   make -C tests check       all of it, the three builds at the same time
 #   make -C tests site        the install site of a release (tools/release)
+#   make -C tests real-time   no test sleeps or looks at the real clock without a reason
 #   make -C tests page        the script of the settings page (needs Node.js)
 #   make -C tests asan        with address and undefined-behavior checks
 #   make -C tests tsan        with data race checks
@@ -63,11 +64,15 @@ SANITIZER ?= asan
 RECORDED := $(if $(wildcard fixtures/*.xml),fixtures) $(if $(wildcard replies/*.xml),replies)
 
 check:
-	@$(MAKE) --no-print-directory -j$(JOBS) site page asan tsan coverage
+	@$(MAKE) --no-print-directory -j$(JOBS) site real-time page asan tsan coverage
 	@echo "all tests passed"
 
 site:
 	python3 test_make_site.py
+
+real-time:
+	python3 test_check_real_time.py
+	python3 check_real_time.py
 
 page:
 	node test_page.js
@@ -180,4 +185,4 @@ lint:
 clean:
 	rm -rf build
 
-.PHONY: check programs-list site page fake scale chaos asan tsan coverage floor ui $(addprefix ui-,$(UI_BUILDS)) coverage-all report floor-all lint clean
+.PHONY: check programs-list site real-time page fake scale chaos asan tsan coverage floor ui $(addprefix ui-,$(UI_BUILDS)) coverage-all report floor-all lint clean

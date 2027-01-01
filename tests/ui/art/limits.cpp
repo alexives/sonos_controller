@@ -11,6 +11,7 @@ using namespace art;
 
 namespace {
 
+// real time: not looked at yet
 using Clock = std::chrono::steady_clock;
 
 const std::string PLAIN = "http://10.0.0.1/a.png", SECURE = "https://pictures.example/a.png";
@@ -55,6 +56,7 @@ std::vector<chip::WebReply> slow_ones() {
 // Dial. How long the Sonos task still waits, in ms.
 int after_a_press(Device &d, Hold &hold, const std::function<bool()> &started) {
   CHECK(d.until([&] { return hold.on && started(); }));
+  // real time: not looked at yet
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   CHECK(hold.on);
   const auto from = Clock::now();
@@ -153,6 +155,7 @@ UI_TEST(art_lookup_holds_nothing) {
     held += hold.on;
     lookups++;
     while (!go)
+      // real time: a lookup that hangs until the test ends it
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
   };
   d.favorites({SECURE});

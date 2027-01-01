@@ -159,6 +159,7 @@ class Pictures {
                   "\r\nContent-Length: " + std::to_string(file->second.second.size()) +
                   "\r\nConnection: close\r\n\r\n" + file->second.second;
       }
+      // real time: a slow server, on purpose
       std::this_thread::sleep_for(std::chrono::milliseconds(this->delay_ms_));
       fake::send_text(fd, reply);
       ::close(fd);
@@ -219,6 +220,7 @@ bool shows(const std::string &title, int rgb) {
 }
 
 // Time for requests that must not come.
+// real time: not looked at yet
 void wait_for_more() { std::this_thread::sleep_for(std::chrono::seconds(1)); }
 
 // Waits until so many requests came and the UI knows how the last one ended:

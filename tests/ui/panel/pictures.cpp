@@ -38,6 +38,7 @@ class Gate {
   std::function<WebReply(const WebRequest &)> before(WebReply reply) {
     return [open = this->open_, reply = std::move(reply)](const WebRequest &) {
       while (!*open)
+        // real time: a server that hangs until the test lets it go
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
       return reply;
     };
@@ -197,6 +198,7 @@ bool ended() {
 }
 
 // The longest time that the main loop did not answer, in one second.
+// real time: not looked at yet
 int longest_stop_ms() {
   using Clock = std::chrono::steady_clock;
   int longest = 0;
@@ -313,6 +315,7 @@ UI_TEST(pictures_from_a_slow_but_good_server) {
   const auto wait = [](const std::function<bool()> &shows) {
     for (int i = 0; i < 15; i++) {
       pass(SECOND);
+      // real time: not looked at yet
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
       if (shows())
         return false;  // too early for this test

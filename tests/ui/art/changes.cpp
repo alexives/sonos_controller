@@ -50,6 +50,7 @@ UI_TEST(art_song_changes_at_the_end) {
   d.home(ONE);
   d.on_main([&] { d.art.loop(); });
   CHECK(t->until([&] { return web.count("one.png") == 1 && web.idle(); }));
+  // real time: not looked at yet
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   d.on_main([&] {
     d.art.set_home(TWO);

@@ -24,6 +24,7 @@ const char *const TV = "\U000F0502", *const LINE_IN = "\U000F1542", *const OFFLI
 std::atomic<int64_t> later{0};
 int64_t core_clock() {
   using namespace std::chrono;
+  // real time: the clock of the controller runs, and the test can move it forward
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count() + later;
 }
 

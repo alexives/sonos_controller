@@ -20,6 +20,7 @@ inline BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name, 
 }
 inline uint32_t uxTaskGetStackHighWaterMark(void *) { return 0; }
 inline void vTaskDelete(void *) {}
+// real time: a tick of the chip is a millisecond
 inline void vTaskDelay(TickType_t ticks) {
   chip::slept_ms += ticks;
   do {

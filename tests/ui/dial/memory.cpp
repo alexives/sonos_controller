@@ -35,6 +35,7 @@ namespace {
 std::atomic<int64_t> skipped{0};
 int64_t moved_clock() {
   using namespace std::chrono;
+  // real time: the clock of the controller runs, and the test can move it forward
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count() + skipped;
 }
 
@@ -61,6 +62,7 @@ UI_TEST(large_home) {
   CHECK(block > 0 && block < 4096);
 }
 
+// real time: not looked at yet
 UI_TEST(low_memory) {
   sonos_core::clock_for_test = moved_clock;
   CHECK(t->until([] { return t->shown("Kitchen + 1") == 1 && t->shown("Ann") == 1; }));
@@ -94,6 +96,7 @@ UI_TEST(low_memory_at_start) {
   sonos_core::clock_for_test = moved_clock;
   CHECK(t->until([] { return t->shown("Looking for speakers") == 1; }));
   CHECK(t->shown(LOW) == 0);
+  // real time: not looked at yet
   std::this_thread::sleep_for(std::chrono::milliseconds(1000));
   skipped += 31000;
   CHECK(t->until([] { return t->shown(LOW) == 1 && t->shown("Trying again") == 1; }));

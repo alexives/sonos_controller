@@ -53,11 +53,14 @@ namespace {
 
 // Real time, plus what the test skips.
 std::atomic<int64_t> g_skip{0};
+// real time: a run that never ends must stop, and the threads act while the controller works
 int64_t real_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
+// real time: a run that never ends must stop, and the threads act while the controller works
 int64_t test_clock() { return real_ms() + g_skip; }
+// real time: a run that never ends must stop, and the threads act while the controller works
 void pause_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 std::atomic<int64_t> g_longest_step{0};  // of the whole run
@@ -312,6 +315,7 @@ class Home {
           CHECK(s.version >= version);
         version = s.version;
         this->take_changes_();
+        // real time: the threads of this test act while the controller works
         pause_ms(3);
       }
     });
@@ -382,6 +386,7 @@ class Home {
   }
 
   // Steps until `ok`, with the threads stopped.
+  // real time: the long limit of a wait for an event
   template<typename F> bool until(F ok) {
     const int64_t end = real_ms() + 180000;
     while (real_ms() < end) {
@@ -402,6 +407,7 @@ class Home {
     return c;
   }
 
+  // real time: says how long a step takes, and checks nothing
   void step_() {
     const int64_t t0 = real_ms();
     this->ctl.step();
@@ -440,6 +446,7 @@ class Home {
   bool settle_() {
     const bool ok = this->until([this] {
       if (!this->net.idle() || ControllerTest::commands(this->ctl) != 0) {
+        // real time: the long limit of a wait for an event
         pause_ms(1);
         return false;
       }
@@ -624,6 +631,7 @@ void random_actions(uint64_t seed, const Size &size, int rounds) {
     h.start_threads();
     for (int n = 0; n < size.actions; n++) {
       h.act();
+      // real time: the threads of this test act while the controller works
       pause_ms(static_cast<int>(wait() % static_cast<uint64_t>(size.pause)));
     }
     h.check();
@@ -661,6 +669,7 @@ void test_same_actions() {
 
 // ---- Fixed stories ----
 
+// real time: the threads of this test act while the controller works
 void test_power_cut() {
   Home h(1, Size{});
   h.start_threads();
@@ -677,6 +686,7 @@ void test_power_cut() {
   h.check();
 }
 
+// real time: the threads of this test act while the controller works
 void test_router_restart() {
   Home h(2, Size{});
   h.start_threads();
@@ -692,6 +702,7 @@ void test_router_restart() {
   h.check();
 }
 
+// real time: the long limit of a wait for an event
 void test_group_all_then_split() {
   Home h(3, Size{});
   h.start_threads();
@@ -729,6 +740,7 @@ void test_read_in_storm() {
     if (i % 10 == 3)
       h.skip(301000);
     h.actions->touch();
+    // real time: the threads of this test act while the controller works
     pause_ms(5);
   }
   h.check();
@@ -748,6 +760,7 @@ const Test TESTS[] = {
 
 // New seeds, in larger homes. Goes on after a failure: each seed that failed
 // is in the list at the end.
+// real time: the time that a person gives for a long run
 int long_run(int players, int64_t seconds, uint64_t seed) {
   const int64_t end = seconds > 0 ? real_ms() + seconds * 1000 : INT64_MAX;
   std::string failed;

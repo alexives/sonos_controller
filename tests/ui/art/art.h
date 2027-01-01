@@ -95,6 +95,7 @@ struct Device {
   int changes{0};
 
   // Runs its loop for 300 ms: for a check that something does not come.
+  // real time: not looked at yet
   void settle() {
     const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
     this->until([&] { return std::chrono::steady_clock::now() >= end; });

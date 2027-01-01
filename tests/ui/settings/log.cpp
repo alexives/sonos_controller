@@ -120,6 +120,7 @@ UI_TEST(settings_log_speakers_error) {
 
 // Its worker waits for the network, and gives the speakers the address of the
 // device to send events to.
+// real time: not looked at yet
 UI_TEST(settings_log_speakers_address) {
   Device d;
   d.start();

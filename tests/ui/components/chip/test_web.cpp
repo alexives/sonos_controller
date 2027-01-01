@@ -145,6 +145,7 @@ void WebServer::serve_(int fd) {
   const size_t size = std::min(reply.stop_after, reply.body.size());
   for (size_t sent = 0; sent < size;) {
     if (sent != 0 && reply.part_delay_ms != 0)
+      // real time: a slow server, on purpose
       std::this_thread::sleep_for(std::chrono::milliseconds(reply.part_delay_ms));
     std::string part = reply.body.substr(sent, std::min(reply.part, size - sent));
     sent += part.size();

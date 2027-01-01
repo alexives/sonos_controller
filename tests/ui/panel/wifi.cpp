@@ -24,6 +24,7 @@ UI_TEST(wifi_setup_page) {
 }
 
 // The worker does nothing while there is no network. A command waits for it.
+// real time: not looked at yet
 UI_TEST(wifi_gone_and_back) {
   CHECK(panel::home() && t->quiet());
   t->on_main([] { chip::online = false; });

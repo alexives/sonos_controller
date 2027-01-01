@@ -17,6 +17,7 @@ namespace {
 std::atomic<int64_t> skipped{0};
 int64_t moved_clock() {
   using namespace std::chrono;
+  // real time: the clock of the controller runs, and the test can move it forward
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count() + skipped;
 }
 
@@ -25,6 +26,7 @@ bool goes_offline(const std::string &message) {
   t->net.with(K, [](fake::Speaker &s) { s.dead = true; });
   for (int i = 0; i < 100 && t->shown(message) == 0; i++) {
     skipped += 5000;
+    // real time: not looked at yet
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   return see(message);
@@ -113,6 +115,7 @@ UI_TEST(room_offline) {
   t->net.with(K, [](fake::Speaker &s) { s.dead = false; });
   for (int i = 0; i < 100 && t->shown("Trying again") != 0; i++) {
     skipped += 5000;
+    // real time: not looked at yet
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
   CHECK(t->until([] { return t->shown_part("The U") == 1 && t->shown("Trying again") == 0; }));

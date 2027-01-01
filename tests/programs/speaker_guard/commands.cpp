@@ -87,6 +87,7 @@ struct Rig {
     for (auto &c : ctl.take_changes())
       changes.push_back(c);
   }
+  // real time: the long limit of a wait for an event
   void boot() {
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     do {

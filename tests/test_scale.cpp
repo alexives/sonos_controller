@@ -25,10 +25,12 @@ namespace {
 
 // Real time, plus what the test skips.
 std::atomic<int64_t> g_skip{0};
+// real time: this program measures, and is no test
 int64_t real_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
+// real time: this program measures, and is no test
 int64_t test_clock() { return real_ms() + g_skip; }
 
 struct Scale {
@@ -77,12 +79,14 @@ struct Scale {
     set_http_route_for_test(nullptr);
   }
 
+  // real time: this program measures, and is no test
   void step() {
     const int64_t t0 = real_ms();
     this->ctl.step();
     this->longest_step = std::max(this->longest_step, real_ms() - t0);
   }
   // Steps until `ok`; the time that took, or -1 after a minute.
+  // real time: this program measures, and is no test
   template<typename F> int64_t until(F ok) {
     const int64_t t0 = real_ms();
     while (real_ms() - t0 < 60000) {
@@ -115,6 +119,7 @@ struct Scale {
   }
 };
 
+// real time: this program measures, and is no test
 void run(int players, int reply_ms, int event_ms) {
   const size_t n = static_cast<size_t>(players), all = 2 * n;
   printf("2 x %d players, %d ms before each reply, a speaker waits %d ms\n", players, reply_ms, event_ms);

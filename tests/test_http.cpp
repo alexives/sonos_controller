@@ -324,6 +324,7 @@ struct Silent {
 #endif
 };
 
+// real time: the system waits here, and the limit is far more than that
 void test_connect_timeout() {
   Silent silent;
   HttpResponse resp;
@@ -655,6 +656,7 @@ struct EndlessSender {
           const int to = fd();
           bool open = fake::send_text(to, head);
           for (int i = 0; open && !this->gave_up; i++) {
+            // real time: a sender that is slow on purpose
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             open = fake::send_text(to, "x");
             this->gave_up = i == 12000;

@@ -158,6 +158,7 @@ int UiTest::shown_part(const std::string &text) {
   return n;
 }
 
+// real time: the long limit of a wait for an event
 bool UiTest::until(const std::function<bool()> &ok) {
   if (g_fail != 0)
     return ok();
@@ -174,6 +175,7 @@ bool UiTest::quiet() {
   size_t subscriptions = 0;
   int still = 0;
   return this->until([&] {
+    // real time: not looked at yet
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     const size_t now = this->net.subscriptions();
     still = now != 0 && now == subscriptions && this->net.idle() ? still + 1 : 0;
@@ -184,6 +186,7 @@ bool UiTest::quiet() {
 
 void UiTest::hold(int x, int y, int ms) {
   this->on_main([&] { this->touch_->finger(true, x, y); });
+  // real time: how long the finger stays down
   std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   this->on_main([&] { this->touch_->finger(false, x, y); });
 }
@@ -202,6 +205,7 @@ bool UiTest::tap(const std::string &text) {
   auto at = this->find(text);
   const bool still = this->until([&] {
     const auto before = at;
+    // real time: looks again until the label stands still
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     at = this->find(text);
     return at.empty() || (!before.empty() && at[0].x == before[0].x && at[0].y == before[0].y);
@@ -216,6 +220,7 @@ void UiTest::drag(int x0, int y0, int x1, int y1) {
   const int steps = 10;
   for (int i = 0; i <= steps; i++) {
     this->on_main([&] { this->touch_->finger(true, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps); });
+    // real time: a finger that moves
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
   this->on_main([&] { this->touch_->finger(false, x1, y1); });

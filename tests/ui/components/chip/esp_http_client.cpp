@@ -162,6 +162,7 @@ static uint16_t port_of(const std::string &host) {
 esp_err_t esp_http_client_open(esp_http_client_handle_t c, int write_len) {
   if (c->is_async && c->scheme == "https") {
     if (c->fd < 0) {
+      // real time: a slow connection, on purpose
       std::this_thread::sleep_for(std::chrono::milliseconds(chip::http_connect_ms));
       if (port_of(c->host) == 0 || (c->fd = fake::connect_local(port_of(c->host))) < 0)
         return ESP_ERR_HTTP_CONNECT;
@@ -174,6 +175,7 @@ esp_err_t esp_http_client_open(esp_http_client_handle_t c, int write_len) {
   }
   const bool async = c->is_async && c->scheme == "https";
   if (!async)
+    // real time: a slow connection, on purpose
     std::this_thread::sleep_for(std::chrono::milliseconds(chip::http_connect_ms));
   c->close();
   c->in.clear();

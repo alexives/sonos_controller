@@ -272,6 +272,7 @@ UI_TEST(album_cut_replies) {
   web.on(RESOLVE, {.body = resolved(), .stop_after = 40, .hang = true});
   CHECK(fails(fetch(), "Album is not public"));
   web.on(RESOLVE, [](const WebRequest &) {
+    // real time: a server that does not answer in time
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     return WebReply{.body = resolved()};
   });

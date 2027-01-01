@@ -122,6 +122,7 @@ void pass(uint32_t ms) {
   for (int i = 0; i < 2; i++)
     t->on_main([] {});
   for (int i = 0; i < 100 && chip::tasks != 0; i++)
+    // real time: not looked at yet
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   for (int i = 0; i < 2; i++)
     t->on_main([] {});

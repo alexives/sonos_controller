@@ -98,6 +98,7 @@ void set_timeout(int fd, int ms) {
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+// real time: the fake speakers send and try again in real time, as real ones
 int64_t steady_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -691,6 +692,7 @@ void Network::notify_(const Speaker &s, const std::string &service, const Vars &
     if (fault == EventFault::LOST)
       continue;
     if (fault == EventFault::LATE || fault == EventFault::OVERTAKEN)
+      // real time: the fake speakers send and try again in real time, as real ones
       n.not_before = steady_ms() + this->options.event_late_ms;
     n.overtaken = fault == EventFault::OVERTAKEN;
     n.twice = fault == EventFault::TWICE;
@@ -751,6 +753,7 @@ void Network::initial_event_(Speaker &s, const std::string &service, const std::
 }
 
 std::deque<Network::Notify>::iterator Network::next_event_(const std::string &uuid, int64_t &due) {
+  // real time: the fake speakers send and try again in real time, as real ones
   const int64_t now = steady_ms();
   std::vector<std::string> wait;  // subscriptions with a late event before this one
   for (auto it = this->out_.begin(); it != this->out_.end(); ++it) {
@@ -769,6 +772,7 @@ std::deque<Network::Notify>::iterator Network::next_event_(const std::string &uu
 
 // Threads of their own send the events, so that a speaker's own replies never
 // wait for the controller to read an event.
+// real time: the fake speakers send and try again in real time, as real ones
 void Network::send_loop_(const std::string &uuid) {
   std::unique_lock<std::mutex> g(this->lock_);
   while (true) {
@@ -907,6 +911,7 @@ void Network::handle_client_(const std::string &uuid, int fd) {
   }
   rq.body = buf.substr(head + 4, want);
   if (this->options.reply_delay_ms > 0)
+    // real time: a slow speaker, on purpose
     std::this_thread::sleep_for(std::chrono::milliseconds(this->options.reply_delay_ms));
 
   Reply rp;
@@ -1059,6 +1064,7 @@ Network::Reply Network::subscribe_(Speaker &s, const std::string &service, const
     sid = "uuid:" + s.uuid + "_sub" + std::to_string(this->next_sid_++);
     this->subs_.push_back({sid, s.uuid, service, cb.substr(8, colon - 8), cb.substr(slash, cb.size() - slash - 1),
                            static_cast<uint16_t>(atoi(cb.c_str() + colon + 1)), 0, ends_ms});
+    // real time: the fake speakers send and try again in real time, as real ones
     this->stats_.last_subscribe_ms = steady_ms();
     if (this->stats_.first_subscribe_ms == 0)
       this->stats_.first_subscribe_ms = this->stats_.last_subscribe_ms;

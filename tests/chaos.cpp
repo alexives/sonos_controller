@@ -10,6 +10,7 @@ namespace chaos {
 
 namespace {
 
+// real time: the threads of this test act while the controller works
 void pause_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 
 std::string join(const std::vector<std::string> &parts) {
@@ -335,6 +336,7 @@ std::string Actions::bad_message_() {
       case 0:
         fake::send_text(fd, head + "Content-Length: 10\r\n\r\n");
         for (int i = 0; i < 10; i++) {
+          // real time: the threads of this test act while the controller works
           pause_ms(slow / 10);
           if (!fake::send_text(fd, "x"))
             break;

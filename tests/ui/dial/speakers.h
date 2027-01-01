@@ -33,10 +33,12 @@ inline bool home() {
 }
 
 // For a check that nothing happens: time for the screen to change.
+// real time: not looked at yet
 inline void settle() { std::this_thread::sleep_for(std::chrono::milliseconds(400)); }
 
 // As t->until(), but less than the 8 s after which the Dial goes home by itself:
 // a screen that did not close must not pass as closed.
+// real time: not looked at yet
 inline bool soon(const std::function<bool()> &ok) {
   const auto start = std::chrono::steady_clock::now();
   return t->until(ok) && std::chrono::steady_clock::now() - start < std::chrono::seconds(5);

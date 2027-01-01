@@ -134,12 +134,14 @@ namespace {
 
 std::atomic<int64_t> g_now{1000000};
 int64_t test_clock() { return g_now; }
+// real time: not looked at yet
 int64_t real_ms() {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 // The same clock, but it runs: for hold(). Set g_started first.
 std::atomic<int64_t> g_started{0};
+// real time: not looked at yet
 int64_t running_clock() { return g_now + real_ms() - g_started; }
 
 const std::string H1 = "Sonos_H1", H2 = "Sonos_H2";
@@ -254,6 +256,7 @@ struct Rig {
       changes.push_back(c);
   }
   // Steps until `ok` is true; false after 10 s of real time.
+  // real time: the long limit of a wait for an event
   template<typename F> bool until(F ok) {
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < end) {
@@ -881,6 +884,7 @@ void test_renewal_command() {
 }
 
 // An event too, and no step waits for one while renewals are left.
+// real time: not looked at yet
 void test_renewal_event() {
   Rig r(TwoHouseholds{LARGE});
   r.boot();
@@ -1046,6 +1050,7 @@ void test_renewal_refused() {
 }
 
 // Nothing goes out while the controller holds, and the rest is renewed after it.
+// real time: not looked at yet
 void test_renewal_hold() {
   Rig r(TwoHouseholds{LARGE});
   r.boot();
@@ -1256,6 +1261,7 @@ void test_event_from_address() {
 // A sender that connects again and again with messages that are slow or not
 // complete. A command and the event of a speaker wait for no more than a few
 // short steps.
+// real time: not looked at yet
 void test_command_beside_broken_sender() {
   const std::string start = "NOTIFY /notify/1 HTTP/1.1\r\nSID: uuid:other\r\n";
   for (const std::string &message : {start + "Content-Length: 50000\r\n\r\n", start,
@@ -1434,8 +1440,10 @@ void test_full_read_hanging() {
   int reads = r.count(D, "GetTransportInfo");
   r.advance(300000);
   r.ctl.pause(K);
+  // real time: not looked at yet
   int64_t t0 = real_ms();
   r.step();
+  // real time: not looked at yet
   int64_t ms = real_ms() - t0;
   printf("  the step took %lld ms\n", static_cast<long long>(ms));
   CHECK(ms < 10000);  // the read, and at most one probe
@@ -1456,8 +1464,10 @@ void test_two_dead_rooms() {
   int64_t longest = 0;
   for (int i = 1; i <= 6; i++) {
     r.ctl.set_room_volume(K, i);
+    // real time: not looked at yet
     int64_t t0 = real_ms();
     r.step();
+    // real time: not looked at yet
     longest = std::max(longest, real_ms() - t0);
     CHECK(r.count(K, "SetVolume") == i);
   }
@@ -2106,6 +2116,7 @@ void test_typed_calls() {
 
 // ---- Threads ----
 
+// real time: not looked at yet
 void test_threads() {
   Rig r;
   r.boot();
@@ -2152,6 +2163,7 @@ void test_threads() {
 // set_room_hidden() runs on the UI thread, so it must not read the topology,
 // which the worker writes with no lock. Only the race checker sees it:
 // make tsan TEST=hide_race.
+// real time: not looked at yet
 void test_hide_race() {
   Rig r;
   r.boot();
@@ -2657,7 +2669,9 @@ void test_ram_event_body() {
   client.set_callback_host("127.0.0.1");
   CHECK(client.start(0) && client.subscribe("10.0.0.3", Service::GROUP_RENDERING_CONTROL));
   std::string sid;
+  // real time: not looked at yet
   auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  // real time: not looked at yet
   while (sid.empty() && std::chrono::steady_clock::now() < end)
     client.poll(100, [&](GenaEvent &ev) { sid = ev.sid; });
   CHECK(!sid.empty());
@@ -2748,6 +2762,7 @@ struct Search {
       while (!this->stop) {
         this->answer_(this->mdns_fd, this->mdns, mdns_to, this->mdns_asked);
         this->answer_(this->ssdp_fd, this->ssdp, ssdp_to, this->ssdp_asked);
+        // real time: not looked at yet
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
       }
     });

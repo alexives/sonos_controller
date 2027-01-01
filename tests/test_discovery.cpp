@@ -817,6 +817,7 @@ static std::string poll_until(SsdpListener &l, const std::string &last) {
   std::string out;
   for (const int64_t end = now_ms() + 60000; now_ms() < end && out.find(last) == std::string::npos;) {
     out += poll_once(l);
+    // real time: the long limit of a wait for an event
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   return out;
