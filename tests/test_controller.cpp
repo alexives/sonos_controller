@@ -1130,7 +1130,7 @@ void test_old_event_last() {
 // Sends one event for a subscription of this speaker and steps until it is read.
 void send_event(Rig &r, const std::string &uuid, const std::string &service, uint32_t seq, const std::string &values) {
   std::string body = "<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property>";
-  if (service == "ZoneGroupTopology" || service == "GroupRenderingControl")
+  if (service == "ZoneGroupTopology" || service == "GroupRenderingControl" || service == "ContentDirectory")
     body += values;
   else
     body += "<LastChange>" + xml_escape("<Event><InstanceID val=\"0\">" + values + "</InstanceID></Event>") + "</LastChange>";
@@ -1238,6 +1238,33 @@ void test_old_events_of_all() {
   send_event(r, D, "GroupRenderingControl", 8, "<GroupVolume>72</GroupVolume>");
   r.step();
   CHECK(r.group(D).group_volume == 20);  // what the speaker says
+}
+
+// An old event of the household only says that there is something to read, and
+// one of a group can be the first one that has the play modes.
+void test_old_event_means_read() {
+  Rig r;
+  r.net.with(D, [](fake::Speaker &s) { s.mute_events = true; });
+  r.boot();
+  const std::string lists = r.net.get(K).ip == ControllerTest::list_speaker(r.ctl, H1) ? K : B;
+  r.net.with(D, [](fake::Speaker &s) { s.name = "New"; });
+  send_event(r, lists, "ZoneGroupTopology", 9, "<ThirdPartyMediaServersX>1</ThirdPartyMediaServersX>");
+  send_event(r, lists, "ZoneGroupTopology", 8, "<ThirdPartyMediaServersX>1</ThirdPartyMediaServersX>");
+  r.step();
+  CHECK(r.room(D).label == "New");
+
+  send_event(r, lists, "ContentDirectory", 9, "<FavoritesUpdateID>RINCON_1,50</FavoritesUpdateID>");
+  r.settle();
+  const int reads = r.net.get(K).count("Browse") + r.net.get(B).count("Browse");
+  send_event(r, lists, "ContentDirectory", 8, "<FavoritesUpdateID>RINCON_1,49</FavoritesUpdateID>");
+  r.settle();
+  CHECK(r.net.get(K).count("Browse") + r.net.get(B).count("Browse") > reads);
+
+  send_event(r, D, "AVTransport", 9, "<CurrentCrossfadeMode val=\"0\"/>");
+  const bool shuffle = r.group(D).play_modes.shuffle;
+  send_event(r, D, "AVTransport", 8, std::string("<r:CurrentValidPlayModes val=\"") + (shuffle ? "" : "SHUFFLE") + "\"/>");
+  r.step();
+  CHECK(r.group(D).play_modes.shuffle != shuffle);
 }
 
 // The device starts again, and nobody ends its subscriptions from before that.
@@ -4989,6 +5016,7 @@ const Test TESTS[] = {
     {"event_numbers", test_event_numbers},
     {"old_event_says_more", test_old_event_says_more},
     {"old_events_of_all", test_old_events_of_all},
+    {"old_event_means_read", test_old_event_means_read},
     {"lost_after_restart", test_lost_after_restart},
     {"renewals_after_start", test_renewals_after_start},
     {"untold_changes", test_untold_changes},
