@@ -271,6 +271,7 @@ void PanelSettings::setup() {
         });
 #endif
   this->push_to_sonos_();
+  this->diagnostics_.setup(this->version_);
 }
 
 void PanelSettings::dump_config() {
@@ -322,6 +323,7 @@ void PanelSettings::loop() {
     this->check_auto_update_();
   }
 #endif
+  this->diagnostics_.loop();
   this->refresh_state_(new_order || !changes.empty());
   if (new_order) {
     // Last: the page then asks for the state, which must have the new order.
@@ -707,6 +709,7 @@ void PanelSettings::apply_(const std::string &key, const std::string &value) {
 #endif
   } else if (key == "reboot") {
     ESP_LOGI(TAG, "Firmware uploaded; restarting");
+    this->diagnostics_.update_done();
     this->set_timeout(500, []() { App.safe_reboot(); });
   }
 }
@@ -903,7 +906,8 @@ bool PanelSettings::canHandle(AsyncWebServerRequest *request) const {
   char buf[AsyncWebServerRequest::URL_BUF_SIZE];
   StringRef url = request->url_to(buf);
   if (request->method() == HTTP_GET)
-    return url == "/" || url == "/api/state" || url == "/api/log" || url == "/logout";
+    return url == "/" || url == "/api/state" || url == "/api/log" || url == "/api/diagnostics" ||
+           url == "/logout";
   if (request->method() == HTTP_POST) {
     if (url == "/api/firmware")
       return this->authed_(request);  // the body goes to flash: never unsigned
@@ -1086,6 +1090,11 @@ void PanelSettings::handleRequest(AsyncWebServerRequest *request) {
         text += l + "\n";
     }
     request->send(200, "text/plain; charset=utf-8", text.c_str());
+  } else if (url == "/api/diagnostics") {
+    const std::string text =
+        this->diagnostics_.text(this->dial_ ? "Sonos Dial" : "Sonos Panel", !this->dial_, this->sonos_);
+    request->send(text.empty() ? 503 : 200, "text/plain; charset=utf-8",
+                  text.empty() ? "Not enough RAM now. Try again." : text.c_str());
   } else if (url == "/api/set") {
     std::string k = request->arg("k"), v = request->arg("v");
     if (k.empty() || k.size() > 80 || v.size() > 199) {

@@ -26,6 +26,13 @@ extern "C" uint64_t __wrap__ZN7esphome9millis_64Ev() { return __real__ZN7esphome
 
 extern "C" void __wrap__ZN7esphome11Application11safe_rebootEv(void *) { chip::restarts++; }
 
+// Each variable with __NOINIT_ATTR (esp_attr.h): the linker knows where they are.
+extern "C" char __start_keeps_data[] __attribute__((weak)), __stop_keeps_data[] __attribute__((weak));
+void chip::lose_power() {
+  for (char *at = __start_keeps_data; at != __stop_keeps_data; at++)
+    *at = static_cast<char>(0xA5);
+}
+
 // ---------------------------------------------------------------- preferences
 
 using esphome::host::HostPreferenceBackend;

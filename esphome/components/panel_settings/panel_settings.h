@@ -16,6 +16,8 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/preferences.h"
 
+#include "diagnostics.h"
+
 #ifdef USE_OTA
 #include "esphome/components/ota/ota_backend_factory.h"
 #endif
@@ -52,6 +54,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
   void setup() override;
   void loop() override;
   void dump_config() override;
+  void on_shutdown() override { this->diagnostics_.on_shutdown(); }
   // Before WiFi and the sonos component: WiFi takes the AP password, and the
   // controller the hidden rooms, at their setup.
   float get_setup_priority() const override { return setup_priority::HARDWARE; }
@@ -162,6 +165,7 @@ class PanelSettings : public Component, public AsyncWebHandler {
   update::UpdateEntity *update_{nullptr};
   uint32_t last_update_check_{0};
 #endif
+  Diagnostics diagnostics_;
   ESPPreferenceObject pref_;
   ESPPreferenceObject album_pref_;
   ESPPreferenceObject display_pref_;

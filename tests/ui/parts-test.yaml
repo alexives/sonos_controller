@@ -5,6 +5,9 @@
 esphome:
   name: parts-test
   includes: [../check.h, ../fake_sonos.h, ../fake_sonos.cpp, ../pictures.h, parts, settings, art]
+  on_boot:
+    # Its loop would write to the flash of the tests: the list of restarts.
+    - lambda: id(unused_settings).mark_failed();
 
 host:
 
@@ -29,6 +32,7 @@ sonos:
 
 # So that the two are in the build. The tests do not use these ones.
 panel_settings:
+  id: unused_settings
 dial_art:
 
 display:

@@ -23,6 +23,9 @@ class Element {
   focus() { this.page.document.activeElement = this; }
   add() { this.length++; }
   setPointerCapture(id) { this.captured = id; }
+  select() { this.page.selected = this.value; }
+  setSelectionRange(from, to) { this.page.selected = this.value.slice(from, to); }
+  remove() { this.page.added = this.page.added.filter(e => e !== this); }
 }
 
 class Row extends Element {
@@ -69,16 +72,30 @@ class Page {
     this.scrolled = 0;
     this.keys = Array.from({length: count}, (_, i) => key(i));
     this.own = false;
+    this.added = [];     // elements that the script made
+    this.copies = true;  // the browser lets a page copy
+    this.selection = null;
     const page = this;
     this.document = {
       activeElement: null,
       getElementById: id => this.elements[id] ??= id === 'favs' ? new Favorites(this) : new Element(this),
       querySelector: () => new Element(this),
       querySelectorAll: () => [],
+      createElement: () => new Element(this),
+      body: {append: e => { this.added.push(e); }},
+      execCommand: what => {
+        assert.equal(what, 'copy');
+        assert.equal(this.added.length, 1);  // only what is on the page can be copied
+        if (this.copies)
+          this.copied = this.selected;
+        return this.copies;
+      },
     };
     this.window = vm.createContext({
       document: this.document,
       URLSearchParams,
+      navigator: {},  // no clipboard: the page is plain HTTP
+      getSelection: () => ({isCollapsed: !this.selection, selectAllChildren: e => { this.selection = e; }}),
       Option: class {},
       location: {reload: () => this.reloaded = true},
       innerHeight: SCREEN,
@@ -100,6 +117,7 @@ class Page {
   static async open(count) {
     const page = new Page(count);
     page.next('/api/log').answer(200, '');
+    page.next('/api/diagnostics').answer(200, '');
     await page.state();
     return page;
   }
@@ -483,6 +501,60 @@ const tests = {
     const request = page.next('/api/set');
     assert.equal(request.type, 'application/x-www-form-urlencoded');
     assert.equal(String(request.body), 'k=dim_after&v=60');
+  },
+
+  async copies_the_diagnostics() {
+    const page = await Page.open(), box = page.document.getElementById('diag');
+    const copy = () => page.document.getElementById('diag_btn').onclick();
+    await copy();
+    assert.equal(page.copied, undefined);  // nothing there yet
+    const text = 'Sonos Panel, version 1.4.0\n<b>Rooms: 8';
+    page.get('diag')();
+    page.next('/api/diagnostics').answer(200, text);
+    await settle();
+    assert.equal(box.textContent, text);
+    assert.equal(box.innerHTML, '');
+    await copy();
+    assert.equal(page.copied, text);
+    assert.equal(page.toast, 'Copied');
+    assert.equal(page.added.length, 0);
+    assert.equal(page.selection, null);
+  },
+
+  async selects_the_diagnostics_when_it_cannot_copy() {
+    const page = await Page.open(), box = page.document.getElementById('diag');
+    page.get('diag')();
+    page.next('/api/diagnostics').answer(200, 'text');
+    await settle();
+    page.copies = false;
+    await page.document.getElementById('diag_btn').onclick();
+    assert.equal(page.selection, box);
+    assert.match(page.toast, /^Not copied/);
+    // New text would take the selection away.
+    await page.get('diag')();
+    assert.equal(page.asked('/api/diagnostics'), 0);
+    page.selection = null;
+    page.get('diag')();
+    assert.equal(page.asked('/api/diagnostics'), 1);
+    // Another way to copy, where the browser has it.
+    page.window.navigator.clipboard = {writeText: async t => { page.copied = t; }};
+    await page.document.getElementById('diag_btn').onclick();
+    assert.equal(page.copied, 'text');
+    assert.equal(page.toast, 'Copied');
+  },
+
+  async keeps_the_diagnostics_after_a_failed_request() {
+    const page = await Page.open(), box = page.document.getElementById('diag');
+    page.get('diag')();
+    page.next('/api/diagnostics').answer(200, 'text');
+    await settle();
+    page.get('diag')();
+    page.next('/api/diagnostics').answer(503, 'Not enough RAM now. Try again.');
+    await settle();
+    page.get('diag')();
+    page.next('/api/diagnostics').fail(new Error('offline'));
+    await settle();
+    assert.equal(box.textContent, 'text');
   },
 };
 

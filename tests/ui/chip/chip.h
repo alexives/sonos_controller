@@ -30,7 +30,8 @@ inline std::atomic<uint32_t> ip{0};
 constexpr uint32_t EXAMPLE_IP = 192u << 24 | 0 << 16 | 2 << 8 | 10;  // 192.0.2.10 (RFC 5737)
 
 inline std::atomic<size_t> free_heap{1 << 20}, largest_block{1 << 20};
-inline std::atomic<size_t> free_psram{32 << 20};
+// free_psram: what a part asks for with MALLOC_CAP_SPIRAM. lowest_heap: since the start.
+inline std::atomic<size_t> free_psram{32 << 20}, lowest_heap{1 << 20};
 inline std::atomic<bool> no_memory{false};  // heap_caps_malloc() gives nullptr
 inline std::atomic<size_t> largest_malloc{SIZE_MAX};  // it gives nullptr for more than this
 inline std::atomic<bool> no_task{false};    // xTaskCreate() fails
@@ -38,6 +39,10 @@ inline std::atomic<int> tasks{0};           // how many run
 inline std::atomic<uint32_t> slept_ms{0};   // by vTaskDelay(), all tasks together
 inline std::atomic<int> semaphore_waits{0};  // xSemaphoreTake() calls that may wait
 inline std::atomic<int> restarts{0}, nvs_erased{0};  // the program goes on after both
+// esp_reset_reason(): 1 power, 3 the firmware itself, 4 a crash, 6 a watchdog.
+inline std::atomic<int> reset_reason{1};
+// What RAM with __NOINIT_ATTR has after the power was away: anything.
+void lose_power();
 
 // What is not given back yet: esp_http_client clients, and blocks of
 // heap_caps_malloc(). The program ends without the leak check of asan.

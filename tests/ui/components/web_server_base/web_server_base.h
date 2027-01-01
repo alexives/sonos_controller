@@ -33,6 +33,7 @@
 #define USE_OTA
 #define USE_OTA_PASSWORD
 #define USE_UPDATE
+#define USE_CRASH_REPORT
 #endif
 
 namespace esphome::web_server_base {

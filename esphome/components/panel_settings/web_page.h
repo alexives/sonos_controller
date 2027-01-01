@@ -75,6 +75,9 @@ static constexpr char PAGE_HEAD[] = R"HTML(<!doctype html><html lang="en"><head>
 // - A drag saves when it ends, the keys when they rest. Two saves never run at
 //   the same time, or the older one could arrive last.
 // - The device keeps 256 places (FavoriteOrder::MAX).
+// Copy: navigator.clipboard is only there on an HTTPS page, and this one is
+// plain HTTP. So copy() uses a text field, as browsers did before. If that
+// fails too, the text is selected for the user.
 static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <div><h1>Sonos panel</h1><div class="sub" id="info"></div></div>
 <section class="list" id="speakers"><h2>Speakers</h2>
@@ -129,6 +132,10 @@ static constexpr char PAGE_BODY[] = R"HTML(</style></head><body><main>
 <div class="msg" id="fw_msg"></div>
 <button type="button" id="fw_btn">Upload and restart</button>
 </section>
+<section><h2>Diagnostics</h2>
+<span class="note">If something is wrong, copy this text and send it to the person who helps you. It has no room names, passwords or network addresses. The device itself sends it to nobody.</span>
+<pre id="diag"></pre>
+<button type="button" id="diag_btn">Copy</button></section>
 <section><h2>Logs</h2><pre id="log"></pre></section>
 </main><div id="toast" role="status"></div>
 <script>
@@ -206,6 +213,12 @@ let last='';
 async function load(){if(held())return;const from=turn;try{const r=await fetch('/api/state');if(r.status==401){location.reload();return}
  const t=await r.text();if(from!=turn||held()||t==last||(document.activeElement&&document.activeElement.tagName=='SELECT'))return;last=t;render(JSON.parse(t))}catch(e){}}
 async function logs(){try{const r=await fetch('/api/log');if(r.ok){const e=$('log'),end=e.scrollTop+e.clientHeight>=e.scrollHeight-4;e.textContent=await r.text();if(end)e.scrollTop=e.scrollHeight}}catch(e){}}
+async function diag(){if(!getSelection().isCollapsed)return;try{const r=await fetch('/api/diagnostics');if(r.ok)$('diag').textContent=await r.text()}catch(e){}}
+function copy(t){const a=document.createElement('textarea');a.value=t;a.readOnly=true;a.style.cssText='position:fixed;top:0;opacity:0;font-size:16px';
+ document.body.append(a);a.select();a.setSelectionRange(0,t.length);let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();return ok}
+$('diag_btn').onclick=async()=>{const e=$('diag'),t=e.textContent;if(!t)return;let ok=copy(t);
+ if(!ok)try{await navigator.clipboard.writeText(t);ok=true}catch(x){}
+ if(!ok)getSelection().selectAllChildren(e);toast(ok?'Copied':'Not copied. Copy the selected text by hand')};
 $('album_btn').onclick=()=>{const v=$('album').value.trim();if(v){set('album',v);$('album').value='';setTimeout(load,800)}};
 $('album_rm').onclick=()=>{set('album','');setTimeout(load,800)};
 $('fav_sonos').onclick=()=>{order='sonos';far=false;turn++;save()};
@@ -221,7 +234,7 @@ $('fw_btn').onclick=async()=>{const f=$('fw').files[0],m=$('fw_msg');if(!f){m.cl
  try{const r=await fetch('/api/firmware',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});const t=await r.text();
   m.className='msg '+(r.ok?'ok':'err');m.textContent=r.ok?'Done. The panel restarts now.':t}catch(e){m.className='msg err';m.textContent='Upload failed.'}
  busy=false;$('fw_btn').disabled=false};
-load();logs();setInterval(load,5000);setInterval(logs,3000);
+load();logs();diag();setInterval(load,5000);setInterval(logs,3000);setInterval(diag,30000);
 </script></body></html>)HTML";
 
 static constexpr auto PAGE = join(PAGE_HEAD, STYLE, PAGE_BODY);
