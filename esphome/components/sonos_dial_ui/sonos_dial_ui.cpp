@@ -458,6 +458,7 @@ void SonosDialUi::read_state_() {
 
   this->fav_list_ = s.favorites;
   this->favs_more_ = s.favorites_more;
+  this->favs_short_ = s.list_short;
   this->favs_.clear();
   const std::string &household = s.room.household_id;
   std::vector<std::string> urls;
@@ -536,8 +537,8 @@ void SonosDialUi::select_(int index) {
 }
 
 // The list changed: the same favorite stays under the finger, at its new place.
-// If it is gone, the next one shows. A list that is empty for a moment, for
-// lack of RAM, changes nothing.
+// If it is gone, the next one shows. While a part of the list is missing for
+// lack of RAM, the next one shows too, but the favorite comes back with its part.
 void SonosDialUi::keep_selected_() {
   const int settings = this->favorite_count_() - 1;
   this->index_ = std::min(this->index_, settings);
@@ -550,7 +551,7 @@ void SonosDialUi::keep_selected_() {
       this->index_ = i;
       return;
     }
-  if (settings > 0)
+  if (settings > 0 && !this->favs_short_)
     this->select_(this->index_);
 }
 

@@ -215,6 +215,41 @@ void test_inputs_adapter() {
   CHECK(r.count(D, "description") == asked + 1 && titles(r, K) == (Labels{"Den"}));
 }
 
+// The router gives a speaker another address: it is asked there, with no restart.
+void test_inputs_new_address() {
+  for (bool follow : {false, true}) {
+    Rig r;
+    give_inputs(r.net);
+    if (follow)
+      r.ctl.follow_room(K);
+    boot_inputs(r);
+    r.net.with(D, [](fake::Speaker &s) { s.line_in = false; });
+    r.net.set_ip(D, "10.0.0.33");
+    r.net.send_topology(H1);
+    r.settle();
+    ask_all(r);
+    CHECK(r.count(D, "description") == 2 && r.count(L, "description") == 1);
+    CHECK(titles(r, K) == (Labels{"Living & Dining"}));
+  }
+}
+
+// It moves to the other system after the first of its two questions.
+void test_inputs_change_between_questions() {
+  Rig r;
+  give_inputs(r.net);
+  for (int i = 0; i < 2000 && r.count(D, "description") == 0; i++)
+    r.one();
+  CHECK(r.count(D, "description") == 1 && r.count(D, "GetAudioInputAttributes") == 0);
+  ControllerTest::list_moved(r.ctl, D, H2);
+  r.one();
+  CHECK(r.count(D, "description") == 2 && r.count(D, "GetAudioInputAttributes") == 0);
+  ask_all(r);
+  const State s = r.ctl.snapshot();
+  CHECK(titles(r, K) == (Labels{"Living & Dining"}));
+  CHECK(std::any_of(s.inputs.begin(), s.inputs.end(),
+                    [](const auto &i) { return i->uuid == D && i->household == system_hash(H2); }));
+}
+
 // A speaker that a device with one room does not follow, and that does not answer.
 void test_inputs_silent() {
   Rig r;
@@ -442,12 +477,14 @@ void test_inputs_events() {
   r.net.name_input(D, "Tape", "0");
   r.settle();
   CHECK(titles(r, K) == (Labels{"Living & Dining"}));
-  // A new read does not know it.
-  r.net.reboot(D);
-  r.net.send_topology(H1);
-  r.settle();
+  // A new read does not know it. No event says it again: the subscription stays.
+  const std::string sid = r.net.sid_of(D, "AudioIn");
+  r.net.with(D, [](fake::Speaker &s) { s.mute_events = true; });
+  minutes(r, 6 * 60 + 1);
   ask_all(r);
+  CHECK(r.net.sid_of(D, "AudioIn") == sid && r.count(D, "GetAudioInputAttributes") == asked + 1);
   CHECK(titles(r, K) == (Labels{"Living & Dining"}));
+  r.net.with(D, [](fake::Speaker &s) { s.mute_events = false; });
   r.net.name_input(D, "Tape", "1");
   r.settle();
   CHECK(titles(r, K).size() == 2);
@@ -475,6 +512,22 @@ void test_inputs_events_refused() {
   ask_all(r);
   minutes(r, 2);
   CHECK(tries() >= 2 && tries() <= 3 && r.group(D).subscribed && r.logged("Den: subscribed and read again"));
+}
+
+// "Not connected" goes with the events: nothing would say that the cable is back.
+void test_inputs_events_end() {
+  Rig r;
+  give_inputs(r.net);
+  r.ctl.follow_room(D);
+  boot_inputs(r);
+  r.net.name_input(D, "Tape", "0");
+  r.settle();
+  minutes(r, 1);
+  CHECK(r.net.sid_of(D, "AudioIn") != "" && titles(r, D) == (Labels{"Living & Dining"}));
+  r.ctl.follow_room(K);
+  r.step();
+  minutes(r, 1);
+  CHECK(r.net.sid_of(D, "AudioIn") == "" && titles(r, K) == (Labels{"Tape", "Living & Dining"}));
 }
 
 // Only from the speakers of the group.
@@ -589,6 +642,29 @@ void test_inputs_ram() {
   CHECK(titles(r, K).size() == 2 && r.ctl.view(K).favorites_more == 0);
 }
 
+// One that did not fit, and is no room any more, is not counted.
+void test_inputs_ram_of_a_gone_speaker() {
+  for (bool surround : {false, true}) {
+    Rig r;
+    give_inputs(r.net);
+    r.ctl.follow_room(K);
+    memory_for_test = [](size_t block, size_t) { return block != 512; };
+    boot_inputs(r);
+    CHECK(r.ctl.view(K).favorites_more == 2);
+    r.net.with(D, [&](fake::Speaker &s) { (surround ? s.satellite_of : s.household) = surround ? L : "Sonos_AWAY"; });
+    r.net.send_topology(H1);
+    r.settle();
+    ask_all(r);
+    if (!surround) {
+      r.advance(6 * 3600000 + 1000);
+      r.step();
+      ask_all(r);
+    }
+    CHECK(r.ctl.view(K).favorites_more == 1);
+    memory_for_test = nullptr;
+  }
+}
+
 // The inputs go with the list of the favorites, and come back with it.
 void test_inputs_given_up() {
   Ram ram;
@@ -596,7 +672,7 @@ void test_inputs_given_up() {
   give_inputs(r.net);
   r.ctl.follow_room(K);
   boot_inputs(r);
-  CHECK(titles(r, K).size() == 2);
+  CHECK(titles(r, K).size() == 2 && !r.ctl.view(K).list_short);
   Ram::set(6000, 14000);
   ControllerTest::discover_soon(r.ctl);
   for (int i = 0; i < 12 && r.ctl.given_up() < GiveUp::FAVORITES; i++) {
@@ -607,6 +683,7 @@ void test_inputs_given_up() {
   ask_all(r);
   const RoomView v = r.ctl.view(K);
   CHECK(r.ctl.given_up() >= GiveUp::FAVORITES && titles(r, K).empty() && v.favorites.size() + v.favorites_more == 8);
+  CHECK(v.list_short);
   // Only those with an input were asked again.
   CHECK(r.count(D, "description") == 2 && r.count(L, "description") == 2 && r.count(B, "description") == 1);
   Ram::all();
@@ -614,4 +691,5 @@ void test_inputs_given_up() {
   r.step();
   ask_all(r);
   CHECK(r.ctl.given_up() == GiveUp::NOTHING && titles(r, K).size() == 2 && r.ctl.view(K).favorites_more == 0);
+  CHECK(!r.ctl.view(K).list_short);
 }

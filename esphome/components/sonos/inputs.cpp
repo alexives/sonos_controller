@@ -227,6 +227,7 @@ void Controller::list_inputs_(const std::string &household, const Topology &list
   }
   for (const ListedPlayer &p : seen.players) {
     InputCheck *c = this->input_check_(p.uuid);
+    bool ask = true;
     if (!p.visible) {  // a part of another room now
       this->forget_input_(p.uuid);
       continue;
@@ -244,7 +245,12 @@ void Controller::list_inputs_(const std::string &household, const Topology &list
       c->due = now;
       c->tries = 0;
       c->silent &= c->listed;
+    } else {
+      ask = false;
     }
+    // Half of an answer from before the change is of no use.
+    if (ask && this->input_found_ != nullptr && system_hash(this->input_found_->uuid) == p.uuid)
+      this->input_found_.reset();
     if (c->household != hh)
       this->drop_input_(p.uuid);  // it is in another system now
     c->household = hh;
@@ -270,6 +276,7 @@ void Controller::forget_input_(uint32_t uuid) {
                                            [uuid](const InputCheck &c) { return c.uuid == uuid; }),
                             this->input_checks_.end());
   this->drop_input_(uuid);
+  this->count_inputs_left_out_();
 }
 
 // It said that it is there: a silent one is asked at once.
@@ -430,6 +437,7 @@ bool Controller::give_up_inputs_() {
   if (this->state_.inputs.empty())
     return false;
   this->state_.inputs = {};
+  this->state_.inputs_gone = true;
   this->state_.inputs_more = 0;
   this->ask_inputs_again_(false);
   this->input_changed_();
@@ -487,6 +495,37 @@ std::vector<std::string> Controller::input_event_ips_() const {
   return out;
 }
 
+// A line-in that said "not connected" is offered again when nothing would tell
+// that the cable is back: its room is not followed now, or it takes no
+// subscription.
+void Controller::check_inputs_cable_() {
+  for (const InputCheck &c : this->input_checks_) {
+    const auto old = this->input_(c.uuid);
+    if (old == nullptr || old->connected)
+      continue;
+    const std::string ip = ip_text(c.ip);
+    const auto follow = this->input_event_ips_();
+    if (this->gena_.is_subscribed(ip, Service::AUDIO_IN) || std::find(follow.begin(), follow.end(), ip) != follow.end())
+      continue;
+    Input next = *old;
+    next.connected = true;
+    this->put_input_(next);
+    return;  // the others in the next step
+  }
+}
+
+// Whether the inputs that were given up are all read again, or counted.
+void Controller::check_inputs_gone_() {
+  if (!this->state_.inputs_gone ||
+      std::any_of(this->input_checks_.begin(), this->input_checks_.end(), [this](const InputCheck &c) {
+        return c.has_input && !c.left_out && this->input_(c.uuid) == nullptr;
+      }))
+    return;
+  std::lock_guard<std::mutex> g(this->lock_);
+  this->state_.inputs_gone = false;
+  this->input_changed_();
+}
+
 void Controller::tend_inputs_() {
   // A system that is off or gone takes its inputs with it. A new room to
   // follow does not.
@@ -498,8 +537,8 @@ void Controller::tend_inputs_() {
       gone.push_back(c.uuid);
   for (uint32_t uuid : gone)
     this->forget_input_(uuid);
-  if (!gone.empty())
-    this->count_inputs_left_out_();
+  this->check_inputs_cable_();
+  this->check_inputs_gone_();
   if (this->inputs_changed_ == 0)
     return;
   const int64_t now = now_ms();

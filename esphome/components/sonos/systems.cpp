@@ -661,6 +661,7 @@ void Controller::drop_state_(const std::string &household) {
       this->note_(Change::FAVORITES, household);
     }
     this->state_.favorites_more = 0;
+    this->state_.favorites_gone = false;
     this->rebuild_layout_();
   }
   this->forget_gone_();

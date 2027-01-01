@@ -140,6 +140,7 @@ class SonosDialUi : public Component {
   std::vector<::sonos_core::FavoriteRow> favs_;  // and the inputs
   uint32_t favs_hash_{0};
   int favs_more_{0};  // these did not fit in the RAM
+  bool favs_short_{false};  // a part of the list is missing, for lack of RAM
 
   bool stale_{true};   // read the state again
   bool redraw_{true};  // draw again, from view_

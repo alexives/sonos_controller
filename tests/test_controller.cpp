@@ -159,6 +159,16 @@ struct ControllerTest {
   static std::mutex &lock(Controller &c) { return c.lock_; }
   static const RoomChoices &choices(Controller &c) { return c.choices_; }
   static void discover_soon(Controller &c) { c.read_soon_ = 0; }
+  // A room list that has the speaker in another system, with nothing else in it.
+  static void list_moved(Controller &c, const std::string &uuid, const std::string &household) {
+    for (const auto &hk : c.topology_)
+      if (const Room *r = hk.second.room(uuid)) {
+        Topology list;
+        list.rooms.push_back(*r);
+        c.list_inputs_(household, list);
+        return;
+      }
+  }
   // A speaker that can answer is still to be asked for its inputs.
   static bool asks_inputs(Controller &c) {
     const auto offline = c.offline_ips_();
@@ -5081,6 +5091,8 @@ const Test TESTS[] = {
     {"inputs_play_refused", test_inputs_play_refused},
     {"inputs_same_as_favorite", test_inputs_same_as_favorite},
     {"inputs_adapter", test_inputs_adapter},
+    {"inputs_new_address", test_inputs_new_address},
+    {"inputs_change_between_questions", test_inputs_change_between_questions},
     {"inputs_silent", test_inputs_silent},
     {"inputs_silent_gap", test_inputs_silent_gap},
     {"inputs_goodbye", test_inputs_goodbye},
@@ -5089,11 +5101,13 @@ const Test TESTS[] = {
     {"inputs_other_system", test_inputs_other_system},
     {"inputs_events", test_inputs_events},
     {"inputs_events_refused", test_inputs_events_refused},
+    {"inputs_events_end", test_inputs_events_end},
     {"inputs_events_one_room", test_inputs_events_one_room},
     {"inputs_names", test_inputs_names},
     {"inputs_changes", test_inputs_changes},
     {"inputs_room_to_follow", test_inputs_room_to_follow},
     {"inputs_ram", test_inputs_ram},
+    {"inputs_ram_of_a_gone_speaker", test_inputs_ram_of_a_gone_speaker},
     {"inputs_given_up", test_inputs_given_up},
     {"ram_layout", test_ram_layout},
     {"layout_keeps_values", test_layout_keeps_values},

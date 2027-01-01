@@ -244,6 +244,9 @@ struct RoomView {
   FavoriteList favorites;          // every household
   std::vector<FavoriteRow> inputs;  // that this room can play
   int favorites_more = 0;          // favorites and inputs that did not fit in the RAM
+  // Not all favorites and inputs are in the lists, for lack of RAM: one that
+  // is missing can still be there.
+  bool list_short = false;
   bool not_found = false;          // it is in no room list for some time
 };
 
@@ -258,6 +261,8 @@ struct State {
   std::string followed, shown_as;
   bool room_not_found = false;
   int favorites_more = 0, inputs_more = 0;
+  // Given up for lack of RAM, and not read again yet.
+  bool favorites_gone = false, inputs_gone = false;
   uint32_t version = 0;            // goes up on every change
 
   const RoomState *room(const std::string &uuid) const;

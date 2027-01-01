@@ -314,6 +314,7 @@ Controller::Read Controller::read_followed_favorites_(const std::string &househo
         if (more == 0 && !fits() && !dropped) {
           dropped = true;
           std::lock_guard<std::mutex> g(this->lock_);
+          this->state_.favorites_gone |= !this->state_.favorites.empty();
           this->state_.favorites = FavoriteList{};
           this->note_(Change::FAVORITES, household);
         }
@@ -359,6 +360,7 @@ Controller::Read Controller::read_followed_favorites_(const std::string &househo
   {
     std::lock_guard<std::mutex> g(this->lock_);
     this->state_.favorites_more = more + unread;
+    this->state_.favorites_gone = false;
     this->take_favorites_(household, std::move(found));
   }
   // Before some of them are left out for longer, the pictures go. A picture
@@ -411,6 +413,7 @@ bool Controller::give_up_(const char *why) {
       case GiveUp::FAVORITES: {
         std::lock_guard<std::mutex> g(this->lock_);
         freed = !this->state_.favorites.empty();
+        this->state_.favorites_gone |= freed;
         const bool inputs = this->give_up_inputs_();
         this->state_.favorites = FavoriteList{};
         this->favorites_read_ = {};

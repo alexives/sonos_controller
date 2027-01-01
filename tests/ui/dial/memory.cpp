@@ -144,6 +144,70 @@ UI_TEST(favorites_that_do_not_fit) {
   sonos_core::memory_for_test = nullptr;
 }
 
+// ---- The selection in a list that is short of RAM ----
+
+// The list with two favorites, Den's turntable, Kitchen's TV and Settings.
+// add_speakers() gives a test the inputs by its name.
+bool open_list() {
+  sonos_core::clock_for_test = moved_clock;
+  if (!home() || !t->quiet())
+    return false;
+  t->net.set_favorites(HOUSE, {{"FV:2/1", "Morning", "x-sonosapi-stream:s1"}, {"FV:2/2", "Evening", "x-sonosapi-stream:s2"}});
+  const bool all = t->until([] {
+    const auto v = t->sonos()->controller().view(K);
+    return v.favorites.size() == 2 && v.inputs.size() == 2 && !v.list_short;
+  });
+  swipe_up();
+  return all && see("Morning") && see("1 of 5");
+}
+
+// Waits for these numbers of favorites and inputs. `pass`: time passes at each
+// look; too much of it, and the controller only renews its subscriptions.
+bool has(size_t favorites, size_t inputs, int pass = 2000) {
+  return t->until([&] {
+    skipped += pass;
+    const auto v = t->sonos()->controller().view(K);
+    return v.favorites.size() == favorites && v.inputs.size() == inputs;
+  });
+}
+
+// No RAM for the favorites, and enough for all else.
+bool no_favorites(size_t block, size_t) { return block != 8 * sizeof(sonos_core::Favorite); }
+// The same for the inputs.
+bool no_inputs(size_t block, size_t) { return block != 512; }
+
+// The favorites are away for a moment, and the inputs stay.
+UI_TEST(inputs_keep_a_favorite_selected) {
+  CHECK(open_list());
+  t->turn(1);
+  CHECK(see("Evening") && see("2 of 5"));
+  sonos_core::memory_for_test = no_favorites;
+  t->net.set_favorites(HOUSE, {{"FV:2/1", "Morning", "x-sonosapi-stream:s1"}, {"FV:2/2", "Evening", "x-sonosapi-stream:s2"},
+                               {"FV:2/3", "Night", "x-sonosapi-stream:s3"}});
+  CHECK(has(0, 2) && gone("Evening"));
+  sonos_core::memory_for_test = nullptr;
+  CHECK(has(3, 2) && see("Evening") && see("2 of 6"));
+  t->press();
+  CHECK(t->until([] { return t->net.get(K).uri == "x-sonosapi-stream:s2"; }));
+}
+
+// All of it goes, and the favorites are back before the inputs.
+UI_TEST(inputs_stay_selected) {
+  CHECK(open_list());
+  t->turn(2);
+  CHECK(see("Turntable") && see("3 of 5"));
+  sonos_core::memory_for_test = no_memory;
+  t->net.rename(K, "Cookhouse");
+  CHECK(has(0, 0) && gone("Turntable"));
+  sonos_core::memory_for_test = no_inputs;
+  CHECK(has(2, 0) && see("Morning") && see("1 of 3+"));
+  sonos_core::memory_for_test = nullptr;
+  skipped += 301000;  // they are asked again after 5 minutes
+  CHECK(has(2, 2, 0) && see("Turntable") && see("4 of 5"));  // after the TV of Cookhouse
+  t->press();
+  CHECK(t->until([] { return t->net.get(K).uri == "x-rincon-stream:RINCON_D"; }));
+}
+
 // The controller hears of a picture that loads: that is no reason to give something up.
 UI_TEST(picture_loads) {
   sonos_core::clock_for_test = moved_clock;

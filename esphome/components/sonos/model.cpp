@@ -308,6 +308,7 @@ RoomView State::view(const std::string &chosen) const {
   RoomView v;
   v.favorites = this->favorites;
   v.favorites_more = this->favorites_more + this->inputs_more;
+  v.list_short = v.favorites_more != 0 || this->favorites_gone || this->inputs_gone;
   v.not_found = this->room_not_found;
   const std::string &room_uuid = chosen == this->followed && !this->shown_as.empty() ? this->shown_as : chosen;
   const RoomState *r = this->room(room_uuid);

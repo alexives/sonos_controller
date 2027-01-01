@@ -364,6 +364,8 @@ class Controller : private HttpObserver {
   bool refused_input_events_(const std::string &ip, Service service);
   std::vector<std::string> input_event_ips_() const;
   void tend_inputs_();
+  void check_inputs_cable_();
+  void check_inputs_gone_();
   void derive_input_(GroupState &g);  // lock held
 
   // Whether the RAM has room for the rooms and groups of this list.
