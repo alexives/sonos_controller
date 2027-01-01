@@ -1586,6 +1586,7 @@ void test_renewal_command() {
 }
 
 // An event too, and it does not change how many steps the renewals take.
+// That no step waits for one: renewals_do_not_wait in test_http.cpp.
 // real time: not looked at yet
 void test_renewal_event() {
   Rig r(TwoHouseholds{LARGE});
