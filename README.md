@@ -15,7 +15,7 @@ Both have a settings page you can open from your phone. That's where you hide th
 
 Plug it into your computer and go to the [install page](https://alexives.github.io/sonos_controller/). It's the same page for both, and it figures out which one you plugged in. You'll need Chrome, Edge or a recent Firefox, since Safari can't talk to USB.
 
-The touchscreen updates itself after that. The Dial doesn't yet, so you upload new versions on its settings page.
+Both update themselves after that.
 
 ## Building it
 
@@ -49,7 +49,7 @@ The repo is public, so please don't commit WiFi passwords, album links, or raw r
 
 If you see `.prompts`, `.worktrees`, or folders like `docs/plans` in the `.gitignore`, those are my local notes, Claude prompts, and extra checkouts for working on a few things at once.
 
-To release the firmware for both, push a tag like `v0.2.0`. People's touchscreens update themselves, so try it on a real one first.
+To release the firmware for both, push a tag like `v0.2.0`. People's touchscreens and Dials update themselves, so try it on real ones first.
 
 ## License
 

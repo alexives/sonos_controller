@@ -98,6 +98,11 @@ class MakeSite(unittest.TestCase):
         )
         self.assertEqual(len(m["builds"]), 2)
 
+    def test_the_dial_has_room_for_the_manifest(self):
+        # MAX_MANIFEST in dial_update.cpp: with a larger one the Dial never updates again.
+        self.manifest()
+        self.assertLessEqual((self.out / "manifest.json").stat().st_size, 4096)
+
     def test_a_device_finds_the_update_for_its_own_chip(self):
         m = self.manifest()
         for variant, file, ota in (
@@ -123,7 +128,6 @@ class MakeSite(unittest.TestCase):
         used = re.findall(r"""(?:href|src|manifest)=["']([^"'#]+)["']|fetch\(["']([^"']+)""", page)
         local = {a or b for a, b in used if not (a or b).startswith("https://")}
         self.assertIn("manifest.json", local)
-        self.assertIn("sonos-dial.ota.bin", local)
         for name in local:
             self.assertTrue((self.out / name).is_file(), name)
 

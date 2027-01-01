@@ -1,8 +1,8 @@
 # Release: a tag v<version> builds esphome/release.yaml (the Panel) and
 # esphome/dial-release.yaml (the Dial), attaches the firmware of both to a
 # GitHub release, and publishes the install page with one manifest.json for
-# both on GitHub Pages. Panels in the field read that manifest for
-# updates, so the Pages deploy waits for approval in the "github-pages"
+# both on GitHub Pages. Panels and Dials in the field read that manifest
+# for updates, so the Pages deploy waits for approval in the "github-pages"
 # environment (set a required reviewer in the repository settings).
 name: Release
 
@@ -66,7 +66,6 @@ jobs:
           key: ccache-${{ matrix.config }}-2026.12.3-${{ github.sha }}
           restore-keys: ccache-${{ matrix.config }}-2026.12.3-
 
-      # The Dial does not look for updates, so it does not use manifest_url.
       - name: Build
         working-directory: esphome
         run: >
@@ -95,9 +94,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Each artifact goes to a folder with its name.
+      # Each artifact goes to a folder with its name. The tests have others.
       - uses: actions/download-artifact@v8
         with:
+          pattern: sonos-*
           path: firmware
 
       - name: Make the install site
