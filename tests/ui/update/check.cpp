@@ -34,6 +34,27 @@ UI_TEST(update_check_finds_a_version) {
   CHECK(!d.runs_after(HOUR));
 }
 
+// millis() is negative as a signed number after 25 days, and starts again after 49.
+UI_TEST(update_check_of_a_dial_that_stays_on) {
+  chip::WebServer web;
+  web.on("manifest.json", {.body = manifest("1.0.0")});
+  Device d;
+  CHECK(d.runs_after(2 * MINUTE) && d.done());
+  for (int check = 1; check <= 60 * 4; check++) {
+    if (!d.runs_after(6 * HOUR) || !d.done()) {
+      printf("    no check after %d hours\n", check * 6);
+      CHECK(false);
+      break;
+    }
+  }
+  // The same with no network for 30 days.
+  chip::online = false;
+  CHECK(!d.runs_after(15 * 24 * HOUR) && !d.runs_after(15 * 24 * HOUR));
+  chip::online = true;
+  CHECK(d.runs_after(0) && d.done());
+  CHECK(web.count("manifest.json") == 1 + 60 * 4 + 1);
+}
+
 // No version, and another try after 30 minutes.
 void fails(const chip::WebReply &reply) {
   chip::WebServer web;
@@ -128,6 +149,13 @@ UI_TEST(update_check_redirects) {
   }
   // It gives up a circle after five.
   CHECK(web.count("updates.example") == 1 + 1 + 5 + 1 && web.count("moved.example") == 1);
+
+  // The second server does not say where to go: not back to the address of the first.
+  web.on("updates.example", to("https://lost.example/manifest.json"));
+  web.on("lost.example", chip::WebReply{.status = 302});
+  Device last;
+  CHECK(last.checked() && last.state() == UPDATE_STATE_UNKNOWN && clean());
+  CHECK(web.count("updates.example") == 1 + 1 + 5 + 1 + 1 && web.count("lost.example") == 1);
 }
 
 UI_TEST(update_check_stops_for_a_press) {

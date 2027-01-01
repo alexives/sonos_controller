@@ -64,10 +64,12 @@ class DialUpdate : public update::UpdateEntity, public Component {
   std::function<bool()> alarm_;
   std::string source_, version_;
 
-  uint32_t next_check_{0};     // millis() of the next check
-  uint32_t look_again_{0};     // not before this, for a check and an install
+  // millis_64(): a Dial can stay on for months, and millis() starts again
+  // after 49 days.
+  uint64_t next_check_{0};
+  uint64_t look_again_{0};     // not before this, for a check and an install
   bool install_wanted_{false};
-  uint32_t give_up_at_{0};     // the wanted install
+  uint64_t give_up_at_{0};     // the wanted install
   bool low_heap_logged_{false};
   bool restarting_{false};
 

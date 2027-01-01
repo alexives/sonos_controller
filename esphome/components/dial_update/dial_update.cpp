@@ -44,8 +44,6 @@ static const size_t MAX_MANIFEST = 4096;
 
 static size_t free_heap() { return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
 static size_t largest_block() { return heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
-// millis() starts again at 0 after 49 days.
-static bool reached(uint32_t now, uint32_t at) { return static_cast<int32_t>(now - at) >= 0; }
 
 void DialUpdate::set_sonos(sonos::SonosComponent *sonos) {
   this->hold_ = [sonos](bool on) { return sonos->controller().hold(on); };
@@ -60,7 +58,7 @@ void DialUpdate::set_sonos(sonos::SonosComponent *sonos) {
 }
 
 void DialUpdate::setup() {
-  this->look_again_ = millis();
+  this->look_again_ = millis_64();
   this->next_check_ = this->look_again_ + FIRST_MS;
 }
 
@@ -72,14 +70,14 @@ void DialUpdate::dump_config() {
                 this->source_.c_str(), this->version_.c_str());
 }
 
-void DialUpdate::check() { this->next_check_ = this->look_again_ = millis(); }
+void DialUpdate::check() { this->next_check_ = this->look_again_ = millis_64(); }
 
 void DialUpdate::perform(bool force) {
   if (this->install_wanted_ || this->restarting_ || this->update_info_.firmware_url.empty() ||
       (this->state_ != update::UPDATE_STATE_AVAILABLE && !force))
     return;
   this->install_wanted_ = true;
-  this->look_again_ = millis();
+  this->look_again_ = millis_64();
   this->give_up_at_ = this->look_again_ + GIVE_UP_MS;
   this->state_ = update::UPDATE_STATE_INSTALLING;
   this->publish_state();
@@ -99,15 +97,15 @@ void DialUpdate::loop() {
       this->cancel_ = true;  // the Sonos task waits for it, and with it what the user asked for
     return;
   }
-  const uint32_t now = millis();
-  if (this->install_wanted_ && reached(now, this->give_up_at_)) {
+  const uint64_t now = millis_64();
+  if (this->install_wanted_ && now >= this->give_up_at_) {
     ESP_LOGW(TAG, "Version %s is not installed: the Dial was busy for 10 minutes",
              this->update_info_.latest_version.c_str());
     this->install_wanted_ = false;
     this->state_ = update::UPDATE_STATE_AVAILABLE;
     this->publish_state();
   }
-  if ((!this->install_wanted_ && !reached(now, this->next_check_)) || !reached(now, this->look_again_))
+  if ((!this->install_wanted_ && now < this->next_check_) || now < this->look_again_)
     return;
   if (!network::is_connected() || this->art_->in_use() || this->art_->running())
     return;
@@ -137,7 +135,7 @@ void DialUpdate::start_(bool install) {
   // The task goes away after each run: its stack is RAM too.
   if (xTaskCreate(&DialUpdate::task_, "dial_update", 10240, this, 1, nullptr) != pdPASS) {
     ESP_LOGW(TAG, "No memory for the update task");
-    this->look_again_ = millis() + WAIT_MS;
+    this->look_again_ = millis_64() + WAIT_MS;
     return;
   }
   this->running_ = true;
@@ -151,7 +149,7 @@ void DialUpdate::finish_() {
   this->art_->set_paused(false);
   if (this->busy_) {
     ESP_LOGD(TAG, "The Sonos task is busy; trying again");
-    this->look_again_ = millis() + WAIT_MS;
+    this->look_again_ = millis_64() + WAIT_MS;
   } else if (this->install_) {
     this->end_install_();
   } else if (this->ok_ || !this->cancel_) {
@@ -163,10 +161,10 @@ void DialUpdate::finish_() {
 void DialUpdate::end_check_() {
   if (!this->ok_) {
     ESP_LOGW(TAG, "Update check failed: %s", this->error_.c_str());
-    this->next_check_ = millis() + FAILED_MS;
+    this->next_check_ = millis_64() + FAILED_MS;
     return;
   }
-  this->next_check_ = millis() + CHECK_MS;
+  this->next_check_ = millis_64() + CHECK_MS;
   this->update_info_ = std::move(this->job_);
   this->update_info_.current_version = this->version_;
   if (this->update_info_.latest_version == this->version_) {
@@ -189,7 +187,7 @@ void DialUpdate::end_install_() {
     return;
   }
   ESP_LOGW(TAG, "Version %s is not installed: %s", this->job_.latest_version.c_str(), this->error_.c_str());
-  this->next_check_ = millis() + INSTALL_FAILED_MS;
+  this->next_check_ = millis_64() + INSTALL_FAILED_MS;
   this->state_ = update::UPDATE_STATE_AVAILABLE;
   this->publish_state();
 }
